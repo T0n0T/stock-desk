@@ -58,3 +58,25 @@ def test_ohlcv_panel_guard(con):
     with pytest.raises(sc.DataLayerError):
         sc.ohlcv_panel(con, [f"{i:06d}.SZ" for i in range(301)],
                        dt.date(2026, 1, 1), dt.date(2026, 11, 27))
+
+
+def test_backtest_uses_real_capital_not_fixed_lots(con):
+    """回归测试：仓位必须按资金比例建立，不能硬编码 100 股。
+
+    历史 bug：早期 quantity=100，10 只票只动用本金 1.8%，总收益被摊成 0.61%，
+    回撤率分母也被压小，指标全部失真。
+    """
+    from qr.backtest import engine
+
+    day = sc.latest_trade_date(con)
+    r = sc.momentum_screen(con, day, lookback=20, min_gain=0.15, top_n=10)
+    syms = r["ts_code"].to_list()
+    res = engine.run_buy_and_hold(syms, day - dt.timedelta(days=365), day)
+
+    assert res.capital_utilization_pct > 70, (
+        f"资金使用率仅 {res.capital_utilization_pct:.1f}%，说明又在按固定股数下单"
+    )
+    manual = (res.final_value / res.initial_value - 1) * 100
+    assert abs(manual - res.total_return_pct) < 0.5, (
+        f"总收益与期末/期初市值不一致：报告 {res.total_return_pct}，手算 {manual}"
+    )

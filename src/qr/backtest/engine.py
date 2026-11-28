@@ -33,6 +33,7 @@ class BacktestResult:
     total_return_pct: float
     annualized_return: float
     max_drawdown_pct: float
+    max_drawdown: float
     sharpe_ratio: float
     sortino_ratio: float
     calmar_ratio: float
@@ -40,6 +41,9 @@ class BacktestResult:
     exposure_time_pct: float
     open_positions: int
     total_commission: float
+    initial_value: float
+    final_value: float
+    capital_utilization_pct: float
     equity_curve: tuple[float, ...]
 
     def as_dict(self) -> dict:
@@ -54,6 +58,9 @@ class BacktestResult:
             "exposure_time_pct": round(self.exposure_time_pct, 4),
             "open_positions": self.open_positions,
             "total_commission": round(self.total_commission, 2),
+            "initial_value": round(self.initial_value, 2),
+            "final_value": round(self.final_value, 2),
+            "capital_utilization_pct": round(self.capital_utilization_pct, 4),
         }
 
 
@@ -69,11 +76,19 @@ def run_buy_and_hold(
     start: dt.date,
     end: dt.date,
     initial_cash: float = 1_000_000.0,
+    position_pct: float = 0.95,
 ) -> BacktestResult:
     """对给定标的做等权买入持有回测，用于比较不同投资人的选股结果。
 
-    这是第一阶段的最小可用回测：只回答"如果按这个池子等权买入，
-    到期末收益/回撤如何"，不涉及择时。
+    仓位建模
+    --------
+    **按资金比例下单，不是固定 100 股。** 早期版本硬编码 ``quantity=100``，
+    结果 10 只股票只动用约 1.8 万，占 100 万本金的 1.8%，总收益被摊成 0.61%，
+    看起来像策略无效——实际是仓位没建起来。这里改为把 ``position_pct``
+    的可用资金等分给每只标的，按首根 bar 的收盘价折算整手数量。
+
+    ``capital_utilization_pct`` 会如实报出实际动用比例，便于一眼看出
+    仓位是否按预期建立。
     """
     if not symbols:
         raise BacktestError("symbols 为空")
@@ -82,6 +97,8 @@ def run_buy_and_hold(
             f"标的数 {len(symbols)} 超过上限 {MAX_SYMBOLS}。"
             "全市场粗算请先用 SQL 聚合，不要直接喂给 akquant。"
         )
+    if not 0 < position_pct <= 1:
+        raise BacktestError(f"position_pct 必须在 (0, 1]，收到 {position_pct}")
 
     with sc.connect() as con:
         df = sc.ohlcv_panel(con, symbols, start, end)
@@ -92,10 +109,25 @@ def run_buy_and_hold(
     df = df.with_columns(pl.col("date").cast(pl.Datetime("ms")))
     present = sorted(df["symbol"].unique().to_list())
 
+    # 每只标的的首根收盘价，用于把资金折算成股数
+    first_close: dict[str, float] = {}
+    for sym, sub in df.sort("date").group_by("symbol", maintain_order=True):
+        first_close[str(sym[0]) if isinstance(sym, tuple) else str(sym)] = float(
+            sub["close"][0]
+        )
+    n = len(present)
+    per_name_cash = initial_cash * position_pct / n if n else 0.0
+    lots: dict[str, int] = {}
+    for s in present:
+        px = first_close.get(s) or 0.0
+        qty = int(per_name_cash // (px * 100)) * 100 if px > 0 else 0
+        lots[s] = qty
+
     class BuyAndHold(Strategy):
         def on_bar(self, bar):
-            if self.get_position(bar.symbol) == 0:
-                self.buy(symbol=bar.symbol, quantity=100)
+            qty = lots.get(bar.symbol, 0)
+            if qty > 0 and self.get_position(bar.symbol) == 0:
+                self.buy(symbol=bar.symbol, quantity=qty)
 
     r = aq.run_backtest(
         data=df,
@@ -113,10 +145,16 @@ def run_buy_and_hold(
         except Exception:
             curve = ()
 
+    init_v = _metric(md, "initial_market_value", initial_cash)
+    final_v = _metric(md, "end_market_value", initial_cash)
+    invested = sum(q * (first_close.get(s) or 0.0) for s, q in lots.items())
+    util = (invested / initial_cash * 100) if initial_cash else 0.0
+
     return BacktestResult(
         total_return_pct=_metric(md, "total_return_pct"),
         annualized_return=_metric(md, "annualized_return"),
         max_drawdown_pct=_metric(md, "max_drawdown_pct"),
+        max_drawdown=_metric(md, "max_drawdown"),
         sharpe_ratio=_metric(md, "sharpe_ratio"),
         sortino_ratio=_metric(md, "sortino_ratio"),
         calmar_ratio=_metric(md, "calmar_ratio"),
@@ -124,5 +162,8 @@ def run_buy_and_hold(
         exposure_time_pct=_metric(md, "exposure_time_pct"),
         open_positions=int(_metric(md, "open_position_count")),
         total_commission=_metric(md, "total_commission"),
+        initial_value=init_v,
+        final_value=final_v,
+        capital_utilization_pct=util,
         equity_curve=curve,
     )
