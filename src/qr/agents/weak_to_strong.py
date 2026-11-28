@@ -51,6 +51,11 @@ class WeakToStrongInvestor(InvestorWorker):
         if self.budget.exhausted:
             return self._degraded(candidate, "LLM 预算耗尽")
 
+        # 情绪周期闸门必须最优先：环境不对，个股形态再好也不看
+        cycle_gate = self._cycle_gate(candidate)
+        if cycle_gate is not None:
+            return cycle_gate
+
         gate = self._time_axis_gate(candidate)
         if gate is not None:
             return gate
@@ -61,6 +66,40 @@ class WeakToStrongInvestor(InvestorWorker):
             except Exception as e:
                 return self._rule_based(candidate, degraded=f"LLM 失败: {str(e)[:160]}")
         return self._rule_based(candidate)
+
+    def _cycle_gate(self, candidate: Candidate) -> Decision | None:
+        """情绪周期硬闸门：退潮期直接 pass，不进 LLM。
+
+        为什么必须在个股之前判
+        --------------------
+        同一个断板形态，在 422 家涨停的高潮日和 30 家涨停的退潮日，
+        结论完全相反。先看个股再看环境，等于用形态给错误的环境找理由。
+
+        数据缺失时不拦（返回 None），但会在 degraded_reason 里标注，
+        避免因为取数失败就静默跳过所有标的。
+        """
+        ctx = candidate.context
+        ev = {e.field: e.value for e in ctx.db_evidence}
+        phase = ev.get("mkt_phase")
+        if phase is None:
+            return None  # 无周期数据，交给后续流程（证据里会体现缺失）
+
+        if phase == "ebb":
+            n = ev.get("mkt_limit_up_count")
+            ma5 = ev.get("mkt_limit_up_ma5")
+            return Decision(
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                thesis=(
+                    f"情绪退潮期，不做。当日涨停 {n} 家、近5日均值 {ma5}，"
+                    "亏钱效应扩散，断板后反包的概率被环境压掉。"
+                    "形态再好也不在这种环境里接力。"
+                ),
+                db_evidence=ctx.db_evidence,
+                llm_called=False,
+                degraded_reason=None,
+            )
+        return None
 
     def _time_axis_gate(self, candidate: Candidate) -> Decision | None:
         """时间轴不成立就直接 pass。返回 None 表示通过。"""

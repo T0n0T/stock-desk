@@ -156,9 +156,12 @@ def momentum_screen(
         SELECT c.ts_code, b.name, b.industry,
                c.close_qfq AS close, c.vol,
                r.c_ref AS close_ref,
-               c.close_qfq / r.c_ref - 1 AS gain
+               c.close_qfq / r.c_ref - 1 AS gain,
+               f.pe_ttm, f.pb, f.dv_ttm, f.total_mv, f.turnover_rate
         FROM cur c
         JOIN ref r ON r.ts_code = c.ts_code
+        LEFT JOIN stock_stk_factor_pro f
+               ON f.ts_code = c.ts_code AND f.trade_date = ?
         LEFT JOIN stock_basic b ON b.ts_code = c.ts_code
         WHERE r.c_ref > 0 AND c.vol > 0
           AND c.close_qfq / r.c_ref - 1 > ?
@@ -167,7 +170,7 @@ def momentum_screen(
         ORDER BY gain DESC
         LIMIT ?
         """,
-        [as_of, need, as_of, need, min_gain, top_n],
+        [as_of, need, as_of, need, as_of, min_gain, top_n],
     )
 
 

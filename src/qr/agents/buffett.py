@@ -195,21 +195,32 @@ class BuffettInvestor(InvestorWorker):
             )
 
         close = next((e.value for e in ev if e.field == "close_qfq"), None)
-        gain = next((e.value for e in ev if e.field == "gain_20d"), None)
+        pe_ttm = next((e.value for e in ev if e.field == "pe_ttm"), None)
+        pb = next((e.value for e in ev if e.field == "pb"), None)
 
         reasons: list[str] = []
         score = 50
-        if isinstance(gain, (int, float)):
-            g = float(gain)
-            if g > 0.5:
-                score -= 25
-                reasons.append(f"20日涨幅 {g:.1%}，短期过热，不符合长期买入的价格要求")
-            elif g > 0.2:
+        # 贵不贵看估值，不看涨幅。用 20 日涨幅判"过热"是动量逻辑，
+        # 属于趋势派的口径，放进价值派里会得出方向错误的结论。
+        if isinstance(pe_ttm, (int, float)):
+            v = float(pe_ttm)
+            if v <= 0:
+                score -= 15
+                reasons.append(f"PE(TTM) {v:.2f} ≤ 0（亏损），无估值锚")
+            elif v < 15:
+                score += 15
+                reasons.append(f"PE(TTM) {v:.1f}，估值偏低")
+            elif v < 30:
+                score += 5
+                reasons.append(f"PE(TTM) {v:.1f}，估值合理")
+            elif v < 60:
                 score -= 10
-                reasons.append(f"20日涨幅 {g:.1%}，估值已被推高")
+                reasons.append(f"PE(TTM) {v:.1f}，估值偏高")
             else:
-                score += 10
-                reasons.append(f"20日涨幅 {g:.1%}，价格波动温和")
+                score -= 20
+                reasons.append(f"PE(TTM) {v:.1f}，估值过高")
+        if isinstance(pb, (int, float)):
+            reasons.append(f"PB {float(pb):.2f}")
         if close is not None:
             reasons.append(f"收盘价 {close}")
 

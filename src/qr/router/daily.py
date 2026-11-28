@@ -68,6 +68,21 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
             )
             hits.append(FilterHit(condition="close_qfq / close_qfq_20d_ago - 1 > 阈值",
                                   passed=True, observed=round(float(gain), 6)))
+        # 估值：价值派判断"贵不贵"必须用这些，不能用涨幅
+        for fld, note in (
+            ("pe_ttm", "市盈率 TTM"),
+            ("pb", "市净率"),
+            ("dv_ttm", "股息率 TTM（%）"),
+            ("total_mv", "总市值（万元）"),
+            ("turnover_rate", "换手率（%）"),
+        ):
+            v = row.get(fld)
+            if v is not None:
+                evidence.append(
+                    DbEvidence(table="stock_stk_factor_pro", field=fld,
+                               value=round(float(v), 4), trade_date=trade_date,
+                               note=note)
+                )
         score = float(gain or 0.0)
 
     elif pool_name == "broken_limit_up":
@@ -97,6 +112,11 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
         score = 1.0 - abs(float(dist or 0.0))  # 越贴近 5 日线分越高
     else:
         score = 0.0
+
+    # 情绪周期：全员共享的市场环境证据。
+    # 断板战法必须先看环境，但价值派也用得上（极端情绪日估值会被扭曲）。
+    if ctx_base.get("cycle_evidence"):
+        evidence.extend(ctx_base["cycle_evidence"])
 
     ctx = MarketContext(
         trade_date=trade_date,
@@ -137,6 +157,24 @@ def run_daily_signal(
             raise RuntimeError(f"{trade_date} 行情未就绪，拒绝生成报告（避免用旧数据冒充当日）")
         universe = sc.tradable_universe(con, trade_date)
         ctx_base = {"universe_size": universe.height}
+
+        # 市场情绪周期：一次算好，全员共用
+        from qr.factors import sentiment_cycle as cyc
+
+        cycle = cyc.assess(con, trade_date)
+        if cycle is not None:
+            ctx_base["cycle_evidence"] = [
+                DbEvidence(
+                    table="stock_limit_list_ths", field=f,
+                    value=(v if isinstance(v, (int, float)) else str(v)),
+                    trade_date=trade_date, note=note,
+                )
+                for f, v, note in cycle.as_evidence()
+            ]
+            ctx_base["cycle_phase"] = cycle.phase
+        else:
+            ctx_base["cycle_evidence"] = []
+            ctx_base["cycle_phase"] = None
         # 每个投资人用自己的池子——选股逻辑不同，池子不能共用一个
         pools_by_agent: dict[str, list[Candidate]] = {}
         for worker in all_investors():
