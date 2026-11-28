@@ -150,6 +150,11 @@ class BuffettInvestor(InvestorWorker):
         else:
             lines += ["", "# 财报证据", "- 无（未取到已公告财报或该股无财报数据）"]
 
+        # 舆情：公告/研报/互动易。一手二手已标注，不许混为一谈
+        senti = self._sentiment_block(sec.ts_code, ctx.trade_date)
+        if senti:
+            lines += ["", senti]
+
         if ctx.filter_hits:
             lines += ["", "# 筛选条件"]
             for h in ctx.filter_hits:
@@ -160,6 +165,22 @@ class BuffettInvestor(InvestorWorker):
             lines += ["", m]
         lines += ["", "请按你的方法论给出结论，只输出 JSON。"]
         return "\n".join(lines)
+
+    def _sentiment_block(self, ts_code: str, trade_date) -> str:
+        """舆情块。取不到就明说，不许当成"没有消息"。"""
+        try:
+            from qr.data import sentiment as sent
+
+            ok, _ = sent.available()
+            if not ok:
+                return "# 舆情\n- 不可用（tushare 未配置或无权限）"
+            bundle = sent.collect(ts_code, trade_date, lookback_days=30)
+            if not bundle.items and not bundle.failed_sources:
+                return "# 舆情\n- 近 30 天无公告/研报/互动易记录"
+            body = sent.format_for_prompt(bundle)
+            return "# 舆情（务必区分一手披露与二手观点）\n" + body
+        except Exception as e:
+            return f"# 舆情\n- 取数失败：{type(e).__name__}"
 
     # ───────────── 规则兜底 ─────────────
     def _rule_based(self, candidate: Candidate, degraded: str | None = None) -> Decision:

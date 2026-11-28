@@ -77,11 +77,31 @@ def _path(investor: str, ts_code: str) -> Path:
     return MEMORY_DIR / investor / f"{ts_code.replace('.', '_')}.jsonl"
 
 
-def remember(entry: MemoryEntry) -> None:
+def remember(entry: MemoryEntry) -> bool:
+    """追加一条记忆。**同一天同一结论不重复写**，返回是否写入。
+
+    为什么要去重：同一天多次运行（重跑、重试、多进程）会写入重复条目，
+    导致 recall 返回一堆一样的东西，复盘时也会重复计数，
+    "命中率"这类统计会被悄悄放大。
+    """
     p = _path(entry.investor, entry.ts_code)
     p.parent.mkdir(parents=True, exist_ok=True)
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                old = MemoryEntry.from_json(json.loads(line))
+            except (json.JSONDecodeError, KeyError, ValueError):
+                continue
+            if (old.trade_date == entry.trade_date
+                    and old.stance == entry.stance
+                    and old.thesis == entry.thesis):
+                return False
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry.to_json(), ensure_ascii=False) + "\n")
+    return True
 
 
 def recall(investor: str, ts_code: str, *, before: dt.date | None = None,

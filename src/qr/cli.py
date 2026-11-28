@@ -57,7 +57,59 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 def cmd_investors(_: argparse.Namespace) -> int:
     for w in all_investors():
-        print(f"{w.name:16s} {w.display_name:10s} 关注: {w.focus}")
+        print(f"{w.name:16s} {w.display_name:10s} 关注: {w.focus}  [池 {w.pool}]")
+    return 0
+
+
+def cmd_reflect(args: argparse.Namespace) -> int:
+    """回看历史判断，判定对错并写回教训。"""
+    from qr.agents import reflect as rf
+    from qr.agents.base import list_investors
+    from qr.agents.memory import MEMORY_DIR
+
+    as_of = _parse_date(args.date) or dt.date.today()
+    investors = [args.investor] if args.investor else list_investors()
+    total = {"judged": 0, "correct": 0, "wrong": 0, "unlucky": 0, "insufficient": 0}
+    for inv in investors:
+        d = MEMORY_DIR / inv
+        if not d.exists():
+            continue
+        for f in sorted(d.glob("*.jsonl")):
+            code = f.stem.replace("_", ".")
+            rs = rf.reflect(code, inv, as_of, horizon=args.horizon)
+            if not rs:
+                continue
+            s = rf.summary(rs)
+            for k in total:
+                total[k] += s.get(k, 0) or 0
+            wrong = [r for r in rs if r.verdict == "wrong"]
+            if wrong:
+                print(f"{inv} / {code}: 判定 {s['judged']} 条，其中判错 {len(wrong)} 条")
+                for r in wrong:
+                    ret = f"{r.actual_return:+.2%}" if r.actual_return is not None else "N/A"
+                    print(f"  {r.entry.trade_date} {r.entry.stance} 信心{r.entry.conviction} → {ret}")
+                    if r.lesson:
+                        print(f"    {r.lesson[:120]}")
+    print()
+    print(f"总计: {total}")
+    return 0
+
+
+def cmd_sentiment(args: argparse.Namespace) -> int:
+    """查某只股票的公告/研报/互动易。"""
+    from qr.data import sentiment as sent
+
+    ok, msg = sent.available()
+    if not ok:
+        print(f"tushare 不可用: {msg}")
+        return 1
+    day = _parse_date(args.date) or dt.date.today()
+    b = sent.collect(args.code, day, lookback_days=args.days)
+    print(f"{args.code} 截至 {day} 近 {args.days} 天：{len(b.items)} 条")
+    if b.failed_sources:
+        print(f"  取数失败: {b.failed_sources}")
+    print()
+    print(sent.format_for_prompt(b))
     return 0
 
 
@@ -83,6 +135,18 @@ def main(argv: list[str] | None = None) -> int:
 
     i = sub.add_parser("investors", help="列出投资人插槽")
     i.set_defaults(func=cmd_investors)
+
+    r = sub.add_parser("reflect", help="复盘历史判断，判定对错")
+    r.add_argument("--date", help="截止日，缺省今天")
+    r.add_argument("--horizon", type=int, default=5, help="验证窗口（交易日）")
+    r.add_argument("--investor", help="只复盘某个投资人")
+    r.set_defaults(func=cmd_reflect)
+
+    s = sub.add_parser("sentiment", help="查公告/研报/互动易")
+    s.add_argument("code", help="股票代码，如 600519.SH")
+    s.add_argument("--date", help="截止日，缺省今天")
+    s.add_argument("--days", type=int, default=14, help="回溯天数")
+    s.set_defaults(func=cmd_sentiment)
 
     args = p.parse_args(argv)
     return args.func(args)
