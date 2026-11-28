@@ -22,7 +22,7 @@ from pydantic import Field
 from qr.agents.base import InvestorWorker, register
 from qr.agents.memory import MemoryEntry, format_memory, recall, remember
 from qr.contracts import Candidate, Decision, Frozen, KbClaim, Stance
-from qr.data import financials
+from qr.data import fundamentals
 
 
 class _LlmKbClaim(Frozen):
@@ -88,7 +88,7 @@ class BuffettInvestor(InvestorWorker):
 
         # 财报缺失时才封顶。现在财报走 TSP API，通常有数据；
         # 若取不到（服务不可达 / 该股无财报），信心必须降下来，不许装作有依据。
-        has_fund = bool(financials.evidence_for_prompt(
+        has_fund = bool(fundamentals.evidence_for_prompt(
             candidate.security.ts_code, ctx.trade_date))
         conviction = out.conviction
         if not has_fund:
@@ -136,19 +136,26 @@ class BuffettInvestor(InvestorWorker):
                 + f"  [来源 {e.table}]"
             )
 
-        # 财报：来自 TSP(扶摇) API，已按 announce_date <= 交易日 过滤
-        fin_rows = financials.evidence_for_prompt(sec.ts_code, ctx.trade_date)
-        if fin_rows:
-            lines += ["", "# 财报证据（已公告口径，只含 <= 交易日的报告）"]
-            for name, val, note in fin_rows:
+        # 财报：走 tushare（TSP 只有 income，缺 balance_sheet/cash_flow）。
+        # 七条门槛需要 ROE 5年序列、自由现金流、资产负债率、分红、PE分位，
+        # 全部来自 fundamentals。
+        fund_rows = fundamentals.evidence_for_prompt(sec.ts_code, ctx.trade_date)
+        if fund_rows:
+            lines += ["", "# 基本面证据（tushare，已按公告日过滤未来）"]
+            for name, val, note in fund_rows:
                 lines.append(f"- {name} = {val}（{note}）")
-            if any("net_income" in n for n, _, _ in fin_rows):
-                lines.append(
-                    "- 注意：净利同比为负增长时，亏损收窄也会显示为正，"
-                    "请结合净利润绝对值判断，不要只看同比。"
-                )
+            lines += [
+                "- 七条门槛请逐条对照上面字段："
+                "①fund_roe_5y_pass ②fund_fcf_yi "
+                "③护城河（用毛利率/净利率稳定性判断）"
+                "④fund_netprofit_margin_pct ⑤fund_debt_to_assets_pct "
+                "⑥fund_pe_quantile_5y ⑦fund_dividend_years",
+                "- fund_pe_quantile_5y 为「不适用」时，说明当前亏损，"
+                "**不要据此说便宜或贵**，改用 PB 和现金流判断。",
+                "- 缺的项写「缺」，不要用别的指标替代。",
+            ]
         else:
-            lines += ["", "# 财报证据", "- 无（未取到已公告财报或该股无财报数据）"]
+            lines += ["", "# 基本面证据", "- 无（tushare 不可用或该股无数据）"]
 
         # 舆情：公告/研报/互动易。一手二手已标注，不许混为一谈
         senti = self._sentiment_block(sec.ts_code, ctx.trade_date)

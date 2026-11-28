@@ -70,9 +70,9 @@ def test_llm_conviction_capped_when_no_financials(monkeypatch):
     验证封顶逻辑仍然生效（不许在没证据时过度自信）。
     """
     from qr.agents.buffett import BuffettInvestor
-    from qr.data import financials as fin_mod
+    from qr.data import fundamentals as fu_mod
 
-    monkeypatch.setattr(fin_mod, "evidence_for_prompt", lambda *a, **k: [])
+    monkeypatch.setattr(fu_mod, "evidence_for_prompt", lambda *a, **k: [])
     payload = {"stance": "bullish", "conviction": 90,
                "thesis": "涨得好", "risks": [], "kb_claims": []}
     w = get_investor("buffett", llm=FakeLlm(payload))

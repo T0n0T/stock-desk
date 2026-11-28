@@ -110,6 +110,23 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
         hits.append(FilterHit(condition="T+0 涨停 且 T+1 未涨停（断板）",
                               passed=True, observed=None))
         score = 1.0 - abs(float(dist or 0.0))  # 越贴近 5 日线分越高
+
+        # 题材主线：养家体系"只做主线"的落地。
+        # 题材标签来自 T+0 涨停那天的 lu_desc，不是断板日——
+        # 断板日不在涨停池，取不到标签。
+        if ctx_base.get("themes"):
+            info = ctx_base["themes"].get(row["ts_code"])
+            if info is not None:
+                for f, v, note in info.as_evidence():
+                    evidence.append(
+                        DbEvidence(
+                            table="stock_limit_list_ths", field=f,
+                            value=(v if isinstance(v, (int, float)) else str(v)),
+                            trade_date=trade_date, note=note,
+                        )
+                    )
+                if info.is_mainline:
+                    score += 0.5  # 主线内优先
     else:
         score = 0.0
 
@@ -175,6 +192,14 @@ def run_daily_signal(
         else:
             ctx_base["cycle_evidence"] = []
             ctx_base["cycle_phase"] = None
+
+        # 题材主线：取 T+0（观察日往前 2 个交易日）的涨停题材标签。
+        # 断板日不在涨停池，取不到标签，所以必须用 T+0 那一天。
+        from qr.factors import themes as th
+
+        t0_day = sc.prev_trade_date(con, trade_date, 2)
+        ctx_base["themes"] = {}
+        ctx_base["mainline"] = th.market_mainline(con, t0_day)
         # 每个投资人用自己的池子——选股逻辑不同，池子不能共用一个
         pools_by_agent: dict[str, list[Candidate]] = {}
         for worker in all_investors():
@@ -183,6 +208,12 @@ def run_daily_signal(
                                     top_n=top_n, min_gain=min_gain)
             except TypeError:  # 该池不接受 min_gain
                 df = pools.pool_for(worker.name, con, trade_date, top_n=top_n)
+            # 断板池：为每只候选算题材归属（用 T+0 那天的标签）
+            if worker.pool == "broken_limit_up" and not df.is_empty():
+                for code in df["ts_code"].to_list():
+                    info = th.assess(con, t0_day, code)
+                    if info is not None:
+                        ctx_base["themes"][code] = info
             pools_by_agent[worker.name] = [
                 _build_candidate(dict(zip(df.columns, r)), trade_date, ctx_base,
                                  worker.pool)

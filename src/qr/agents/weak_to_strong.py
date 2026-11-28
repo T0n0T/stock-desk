@@ -179,6 +179,25 @@ class WeakToStrongInvestor(InvestorWorker):
             lines += ["", "# 筛选条件"]
             for h in ctx.filter_hits:
                 lines.append(f"- {'通过' if h.passed else '未通过'}：{h.condition}")
+        # 题材主线是养家的硬条件，单独提示，避免模型淹没在证据列表里
+        ev_map = {e.field: e.value for e in ctx.db_evidence}
+        main_line = ev_map.get("theme_is_mainline")
+        if main_line is not None:
+            lines += ["", "# 题材主线（养家体系硬条件）"]
+            lines.append(f"- 是否属于当日主线：{main_line}")
+            if ev_map.get("theme_matched"):
+                lines.append(f"- 命中题材：{ev_map['theme_matched']}")
+            if ev_map.get("theme_tags"):
+                lines.append(f"- 该股题材标签：{ev_map['theme_tags']}")
+            if ev_map.get("theme_top5"):
+                lines.append(f"- 当日主线排行：{ev_map['theme_top5']}")
+            if main_line is True:
+                lines.append("- 主线内，可以按形态正常判断。")
+            else:
+                lines.append(
+                    "- **不在主线上。** 养家的规矩：不在主线的票不做——"
+                    "没有资金合力，形态再好也接不住。这一条优先于 5 日线。"
+                )
         m = format_memory(mem)
         if m:
             lines += ["", m]
