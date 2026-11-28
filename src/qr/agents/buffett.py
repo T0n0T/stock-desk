@@ -1,16 +1,44 @@
-"""巴菲特式投资人：重质地、重护城河、要求可验证的财务证据。
+"""巴菲特式投资人：规则兜底 + LLM 主判 + 投资记忆。
 
-核心纪律
+三层人格
 --------
-* 只认可从数据库能查到的财务/价格证据（db_evidence）。
-* "行业龙头""护城河"这类判断属于模型知识，必须标为 kb_claim 并给置信度。
-* 拿不到足够证据就下调 conviction，绝不用知识冒充数据。
+soul   → personas/buffett.soul.md     我是谁、怎么想、怎么说
+skill  → personas/buffett.skill.md    分析流程与纪律
+memory → data/memory/buffett/*.jsonl  我在这只票上的历史判断
+
+工作方式
+--------
+1. 有 LLM：把证据 + 记忆喂给模型，要它按契约输出。
+2. 无 LLM / 预算耗尽 / 校验失败：退回规则层，**并如实标记 degraded**。
+   **绝不在降级时假装分析过。**
 """
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
+
 from qr.agents.base import InvestorWorker, register
-from qr.contracts import Candidate, Decision, EvidenceKind, KbClaim, Stance
+from qr.agents.memory import MemoryEntry, format_memory, recall, remember
+from qr.contracts import Candidate, Decision, Frozen, KbClaim, Stance
+
+
+class _LlmKbClaim(Frozen):
+    claim: str = Field(max_length=200)
+    confidence: Literal["high", "medium", "low"]
+    basis: str = Field(max_length=200)
+
+
+class _LlmDecision(Frozen):
+    """给模型的输出契约。刻意比 Decision 窄——不让模型碰 agent/日期等字段。"""
+
+    stance: Literal["bullish", "neutral", "bearish", "pass"]
+    conviction: int = Field(ge=0, le=100)
+    thesis: str = Field(min_length=2, max_length=400,
+                        description="核心逻辑，必须引用我给的证据数字")
+    risks: list[str] = Field(default_factory=list, max_length=4)
+    kb_claims: list[_LlmKbClaim] = Field(default_factory=list, max_length=3)
 
 
 @register
@@ -19,56 +47,150 @@ class BuffettInvestor(InvestorWorker):
     pool = "momentum"
     display_name = "巴菲特式价值"
     focus = "护城河 / 现金流 / 长期质地"
+    model = "opencode-go/deepseek-v4.1-flash"
 
-    #: 缺乏财务证据时的信心上限
+    #: 缺乏财务证据时的信心上限（规则层与 LLM 层共用）
     CAP_WITHOUT_FUNDAMENTALS = 35
 
+    # ───────────── 主入口 ─────────────
     def judge(self, candidate: Candidate) -> Decision:
         if self.budget.exhausted:
             return self._degraded(candidate, "LLM 预算耗尽")
 
+        if self.llm is not None:
+            try:
+                return self._judge_with_llm(candidate)
+            except Exception as e:
+                # LLM 任何失败都不许静默吞掉，退规则层并写明原因
+                return self._rule_based(candidate, degraded=f"LLM 失败: {str(e)[:160]}")
+        return self._rule_based(candidate)
+
+    # ───────────── LLM 路径 ─────────────
+    def _judge_with_llm(self, candidate: Candidate) -> Decision:
+        ctx = candidate.context
+        if not ctx.db_evidence:
+            return Decision(
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                thesis="本日无可用数据证据，按纪律不给出观点。",
+                llm_called=False, degraded_reason="缺少 db_evidence",
+            )
+
+        mem = recall(self.name, candidate.security.ts_code, before=ctx.trade_date)
+        user = self._build_user_prompt(candidate, mem)
+
+        out = self.llm.complete_json(
+            model=self.model,
+            system=self.build_system_prompt(),
+            user=user,
+            schema=_LlmDecision,
+        )
+
+        # 证据不足时强制封顶，防止模型过分自信
+        has_fund = any(
+            "roe" in e.field.lower() or "cashflow" in e.field.lower()
+            for e in ctx.db_evidence
+        )
+        conviction = out.conviction
+        if not has_fund:
+            conviction = min(conviction, self.CAP_WITHOUT_FUNDAMENTALS)
+
+        d = Decision(
+            agent=self.name,
+            ts_code=candidate.security.ts_code,
+            trade_date=ctx.trade_date,
+            stance=Stance(out.stance),
+            conviction=conviction,
+            thesis=out.thesis,
+            risks=tuple(out.risks),
+            db_evidence=ctx.db_evidence,
+            kb_claims=tuple(
+                KbClaim(claim=k.claim, confidence=k.confidence, basis=k.basis)
+                for k in out.kb_claims
+            ),
+            llm_called=True,
+            # degraded_reason 只表达"没做成"，不表达"做了但保守"。
+            # 信心封顶是有意为之的纪律，不是降级，用 risks 表达就够了。
+            degraded_reason=None,
+        )
+        remember(MemoryEntry(
+            investor=self.name, ts_code=d.ts_code, trade_date=d.trade_date,
+            stance=d.stance.value, conviction=d.conviction, thesis=d.thesis,
+        ))
+        return d
+
+    def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
+        ctx = candidate.context
+        sec = candidate.security
+        lines = [
+            f"# 今日标的：{sec.name}（{sec.ts_code}）",
+            f"行业：{sec.industry or '未知'}",
+            f"交易日：{ctx.trade_date}",
+            f"当日全市场可交易 {ctx.universe_size} 只，本标的从筛选中进入候选池。",
+            "",
+            "# 数据库证据（这是你唯一可用的数字）",
+        ]
+        for e in ctx.db_evidence:
+            lines.append(
+                f"- {e.field} = {e.value}"
+                + (f"（{e.note}）" if e.note else "")
+                + f"  [来源 {e.table}]"
+            )
+        if ctx.filter_hits:
+            lines += ["", "# 筛选条件"]
+            for h in ctx.filter_hits:
+                obs = f"观测值 {h.observed}" if h.observed is not None else ""
+                lines.append(f"- {'通过' if h.passed else '未通过'}：{h.condition} {obs}")
+        m = format_memory(mem)
+        if m:
+            lines += ["", m]
+        lines += ["", "请按你的方法论给出结论，只输出 JSON。"]
+        return "\n".join(lines)
+
+    # ───────────── 规则兜底 ─────────────
+    def _rule_based(self, candidate: Candidate, degraded: str | None = None) -> Decision:
         ctx = candidate.context
         ev = ctx.db_evidence
         if not ev:
-            # 无数据证据时不硬凑观点
             return Decision(
-                agent=self.name,
-                ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date,
-                stance=Stance.PASS,
-                conviction=0,
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
                 thesis="本日无可用数据证据，按纪律不给出观点。",
-                llm_called=False,
-                degraded_reason="缺少 db_evidence，拒绝用知识替代数据",
+                llm_called=False, degraded_reason=degraded or "缺少 db_evidence",
             )
 
-        # 规则层：只做可复现的机械判断，判断理由逐条可追溯
         close = next((e.value for e in ev if e.field == "close_qfq"), None)
         gain = next((e.value for e in ev if e.field == "gain_20d"), None)
 
         reasons: list[str] = []
         score = 50
         if isinstance(gain, (int, float)):
-            if gain > 0.5:
+            g = float(gain)
+            if g > 0.5:
                 score -= 25
-                reasons.append(f"20日涨幅 {gain:.1%}，短期过热，不符合长期买入的价格要求")
-            elif gain > 0.2:
+                reasons.append(f"20日涨幅 {g:.1%}，短期过热，不符合长期买入的价格要求")
+            elif g > 0.2:
                 score -= 10
-                reasons.append(f"20日涨幅 {gain:.1%}，估值已被推高")
+                reasons.append(f"20日涨幅 {g:.1%}，估值已被推高")
             else:
                 score += 10
-                reasons.append(f"20日涨幅 {gain:.1%}，价格波动温和")
+                reasons.append(f"20日涨幅 {g:.1%}，价格波动温和")
         if close is not None:
             reasons.append(f"收盘价 {close}")
 
-        has_fundamentals = any("roe" in e.field.lower() or "cashflow" in e.field.lower()
-                               for e in ev)
+        has_fundamentals = any(
+            "roe" in e.field.lower() or "cashflow" in e.field.lower() for e in ev
+        )
         if not has_fundamentals:
             score = min(score, self.CAP_WITHOUT_FUNDAMENTALS)
             reasons.append("库内无 ROE/现金流证据，信心按纪律封顶")
 
-        score = max(0, min(100, score))
-        stance = Stance.BULLISH if score >= 70 else Stance.NEUTRAL if score >= 40 else Stance.BEARISH
+        score = max(0, min(100, int(round(score))))
+        stance = (
+            Stance.BULLISH if score >= 70
+            else Stance.NEUTRAL if score >= 40
+            else Stance.BEARISH
+        )
 
         return Decision(
             agent=self.name,
@@ -79,9 +201,8 @@ class BuffettInvestor(InvestorWorker):
             thesis="；".join(reasons),
             risks=("未做基本面深挖，仅价格维度",) if not has_fundamentals else (),
             db_evidence=ev,
-            # 不自动生成 kb_claim：没有数据依据的"规模优势"判断属于编造，
-            # 违反"宁可不写，也不写没有数据来源的观点"。需要时由 LLM 层显式产出。
+            # 不自动生成 kb_claim：没有数据依据的判断属于编造
             kb_claims=(),
             llm_called=False,
-            degraded_reason=None,
+            degraded_reason=degraded or "未配置 LLM，走规则兜底",
         )

@@ -14,9 +14,12 @@
 from __future__ import annotations
 
 import abc
+from pathlib import Path
 from typing import ClassVar
 
 from qr.contracts import Budget, Candidate, Decision
+
+PERSONA_DIR = Path(__file__).parent / "personas"
 
 
 class WorkerError(RuntimeError):
@@ -35,6 +38,14 @@ class InvestorWorker(abc.ABC):
     * ``judge`` 必须返回 Decision，且把 db_evidence / kb_claims 分开填。
     * 不允许在 worker 内直接查数据库——上下文由 router 备好传进来。
     * 不允许编造数据：拿不到证据就给低 conviction 或 stance=pass。
+
+    三层人格
+    --------
+    * ``soul``   — 我是谁、怎么想问题、怎么说（personas/<name>.soul.md）
+    * ``skill``  — 分析流程与纪律（personas/<name>.skill.md）
+    * ``memory`` — 我在这只票上的历史判断（qr.agents.memory）
+
+    三者拼成 system prompt。**soul 和 skill 是文件，改人格不用改代码。**
     """
 
     #: 唯一标识，用于 job_id 幂等键与结果归档
@@ -45,10 +56,42 @@ class InvestorWorker(abc.ABC):
     focus: ClassVar[str] = ""
     #: 使用哪个候选池（见 qr.factors.pools.POOLS），决定证据字段结构
     pool: ClassVar[str] = "momentum"
+    #: 决策层用的模型（必须带 opencode-go/ 前缀才走套餐额度）
+    model: ClassVar[str] = "opencode-go/deepseek-v4.1-flash"
 
     def __init__(self, llm=None, budget: Budget | None = None) -> None:
         self.llm = llm
         self.budget = budget or Budget()
+
+    # ── 人格文件 ──
+    def _persona_file(self, kind: str) -> str:
+        p = PERSONA_DIR / f"{self.name}.{kind}.md"
+        if not p.exists():
+            return ""
+        text = p.read_text(encoding="utf-8")
+        # 去掉 YAML frontmatter，只把正文给模型
+        if text.startswith("---"):
+            parts = text.split("---", 2)
+            if len(parts) >= 3:
+                text = parts[2]
+        return text.strip()
+
+    def build_system_prompt(self) -> str:
+        soul = self._persona_file("soul")
+        skill = self._persona_file("skill")
+        blocks = [f"你是「{self.display_name}」这个投资人。"]
+        if soul:
+            blocks.append(soul)
+        if skill:
+            blocks.append(skill)
+        blocks.append(
+            "# 硬约束\n"
+            "- 你只能使用我提供给你的证据，不许回忆或推断数据库里没有的数字。\n"
+            "- 数据事实与你的经验判断必须分开：经验判断一律放 kb_claims 并标注置信度。\n"
+            "- 证据不足就降低 conviction 或用 stance=pass，**不许编造**。\n"
+            "- 不预测股价点位，不给出买卖建议。"
+        )
+        return "\n\n".join(blocks)
 
     @abc.abstractmethod
     def judge(self, candidate: Candidate) -> Decision:

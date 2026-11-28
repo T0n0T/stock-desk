@@ -113,10 +113,23 @@ def run_daily_signal(
     top_n: int = 10,
     min_gain: float = 0.15,
     write: bool = True,
+    use_llm: bool = True,
+    max_llm_calls: int = 60,
 ) -> RunReport:
-    """跑一次每日信号。固定流程，无 LLM 参与判断（第一阶段）。"""
+    """跑一次每日信号。
+
+    ``use_llm=False`` 时全部走规则兜底（可复现、零成本，用于回归对比）。
+    ``max_llm_calls`` 是硬闸门，超了就降级并如实标记。
+    """
     run_id = f"daily-{uuid.uuid4().hex[:12]}"
     started = dt.datetime.now().isoformat(timespec="seconds")
+
+    budget = Budget(max_llm_calls=max_llm_calls if use_llm else 0)
+    llm = None
+    if use_llm:
+        from qr.llm.client import LlmClient
+
+        llm = LlmClient(budget=budget)
 
     with sc.connect() as con:
         trade_date = sc.latest_trade_date(con, as_of)
@@ -138,17 +151,18 @@ def run_daily_signal(
                 for r in df.iter_rows()
             ]
 
-    budget = Budget()
     decisions: list[Decision] = []
     errors: list[str] = []
-    for worker in all_investors(budget=budget):
+    for worker in all_investors(llm=llm, budget=budget):
         for cand in pools_by_agent.get(worker.name, []):
             try:
                 decisions.append(worker.judge(cand))
             except Exception as e:  # 单个失败不拖垮整轮
                 errors.append(f"{worker.name}/{cand.security.ts_code}: {e}")
+        # worker 内部可能更新过预算（Budget 是 frozen，需回读 client 上的）
+        if llm is not None:
+            budget = llm.budget
 
-    all_cands = [c for v in pools_by_agent.values() for c in v]
     report = RunReport(
         run_id=run_id,
         trade_date=trade_date,
@@ -166,20 +180,26 @@ def run_daily_signal(
         out = REPORT_DIR / f"{trade_date}_{report.run_id}.json"
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         md = out.with_suffix(".md")
-        md.write_text(render_markdown(report, pools_by_agent), encoding="utf-8")
+        stats = llm.stats if llm is not None else None
+        md.write_text(render_markdown(report, pools_by_agent, stats), encoding="utf-8")
 
     return report
 
 
-def render_markdown(report: RunReport, pools_by_agent: dict[str, list[Candidate]]) -> str:
+def render_markdown(report: RunReport, pools_by_agent: dict[str, list[Candidate]],
+                    stats=None) -> str:
     """落到本地 Markdown。不含任何交易指令，只陈述观察与依据。"""
+    llm_line = f"- LLM 调用: {report.budget.used_llm_calls} / 上限 {report.budget.max_llm_calls}"
+    if stats is not None:
+        llm_line += (f"（实际请求 {stats.calls} 次，缓存命中 {stats.cache_hits} 次，"
+                     f"{stats.tokens} tokens，{stats.seconds:.1f}s）")
     lines = [
         f"# 每日信号 {report.trade_date}",
         "",
         f"- 运行 ID: `{report.run_id}`",
         f"- 状态: **{report.status.value}**",
         f"- 生成时间: {report.finished_at}",
-        f"- LLM 调用: {report.budget.used_llm_calls} / 上限 {report.budget.max_llm_calls}",
+        llm_line,
         "",
         "## 候选池（SQL 筛出，未经人工判断）",
         "",

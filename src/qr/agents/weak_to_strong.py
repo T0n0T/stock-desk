@@ -1,19 +1,41 @@
-"""游资弱转强投资人：关注涨停后断板、次日承接。
+"""游资弱转强投资人：规则兜底 + LLM 主判 + 投资记忆。
 
 战法纪律（与用户既定口径一致，不得擅自放宽）
 -------------------------------------------
 * 时间轴固定：T+0 涨停 → T+1 断板 → T+2 才是观察日。
-* **绝不在 T+1 断板日选股**。
+* **绝不在 T+1 断板日选股。**
 * 站在 5 日线附近优先；跌破 5 日线必须硬减分，跌破越深扣分越多。
 * T+1 长下影、T+1 低开高走均减分。
 
-数据来源：stock_limit_list_ths（涨停/跌停明细）+ stock_stk_factor_pro（价格量能）。
+硬前置（LLM 也不能绕过）
+------------------------
+时间轴不成立（T+0 未涨停 / T+1 仍涨停）时**直接 pass，不进 LLM**。
+这是战法的门槛，不是可以商量的判断。
 """
 
 from __future__ import annotations
 
+from typing import Literal
+
+from pydantic import Field
+
 from qr.agents.base import InvestorWorker, register
-from qr.contracts import Candidate, Decision, KbClaim, Stance
+from qr.agents.memory import MemoryEntry, format_memory, recall, remember
+from qr.contracts import Candidate, Decision, Frozen, KbClaim, Stance
+
+
+class _LlmKbClaim(Frozen):
+    claim: str = Field(max_length=200)
+    confidence: Literal["high", "medium", "low"]
+    basis: str = Field(max_length=200)
+
+
+class _LlmDecision(Frozen):
+    stance: Literal["bullish", "neutral", "bearish", "pass"]
+    conviction: int = Field(ge=0, le=100)
+    thesis: str = Field(min_length=2, max_length=400)
+    risks: list[str] = Field(default_factory=list, max_length=4)
+    kb_claims: list[_LlmKbClaim] = Field(default_factory=list, max_length=3)
 
 
 @register
@@ -22,48 +44,116 @@ class WeakToStrongInvestor(InvestorWorker):
     pool = "broken_limit_up"
     display_name = "游资弱转强"
     focus = "涨停断板 / 5 日线承接 / 弱转强确认"
+    model = "opencode-go/deepseek-v4.1-flash"
 
+    # ───────────── 主入口 ─────────────
     def judge(self, candidate: Candidate) -> Decision:
         if self.budget.exhausted:
             return self._degraded(candidate, "LLM 预算耗尽")
 
+        gate = self._time_axis_gate(candidate)
+        if gate is not None:
+            return gate
+
+        if self.llm is not None:
+            try:
+                return self._judge_with_llm(candidate)
+            except Exception as e:
+                return self._rule_based(candidate, degraded=f"LLM 失败: {str(e)[:160]}")
+        return self._rule_based(candidate)
+
+    def _time_axis_gate(self, candidate: Candidate) -> Decision | None:
+        """时间轴不成立就直接 pass。返回 None 表示通过。"""
         ctx = candidate.context
         ev = {e.field: e.value for e in ctx.db_evidence}
-
-        # 关键前置：没有断板信号就直接 pass，绝不臆测
         lu_t0 = ev.get("limit_up_t0")
         broken_t1 = ev.get("broken_t1")
+
         if lu_t0 is None or broken_t1 is None:
             return Decision(
-                agent=self.name,
-                ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date,
-                stance=Stance.PASS,
-                conviction=0,
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
                 thesis="缺少 T+0 涨停 / T+1 断板证据，按战法纪律不参与（可能不是断板标的）。",
-                llm_called=False,
-                degraded_reason="无断板序列证据",
+                llm_called=False, degraded_reason="无断板序列证据",
             )
-
-        score = 60
-        reasons: list[str] = []
-
-        if lu_t0:
-            reasons.append("T+0 涨停成立")
-        if broken_t1:
-            reasons.append("T+1 断板成立，进入 T+2 观察日")
-            score += 5
-        else:
-            # T+1 仍涨停 → 不是断板，本轮不选
+        if not broken_t1:
             return Decision(
-                agent=self.name,
-                ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date,
-                stance=Stance.PASS,
-                conviction=0,
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
                 thesis="T+1 仍涨停，未断板，不属于弱转强观察对象。",
                 llm_called=False,
             )
+        return None
+
+    # ───────────── LLM 路径 ─────────────
+    def _judge_with_llm(self, candidate: Candidate) -> Decision:
+        ctx = candidate.context
+        mem = recall(self.name, candidate.security.ts_code, before=ctx.trade_date)
+        user = self._build_user_prompt(candidate, mem)
+
+        out = self.llm.complete_json(
+            model=self.model,
+            system=self.build_system_prompt(),
+            user=user,
+            schema=_LlmDecision,
+        )
+
+        d = Decision(
+            agent=self.name,
+            ts_code=candidate.security.ts_code,
+            trade_date=ctx.trade_date,
+            stance=Stance(out.stance),
+            conviction=out.conviction,
+            thesis=out.thesis,
+            risks=tuple(out.risks),
+            db_evidence=ctx.db_evidence,
+            kb_claims=tuple(
+                KbClaim(claim=k.claim, confidence=k.confidence, basis=k.basis)
+                for k in out.kb_claims
+            ),
+            llm_called=True,
+            degraded_reason=None,
+        )
+        remember(MemoryEntry(
+            investor=self.name, ts_code=d.ts_code, trade_date=d.trade_date,
+            stance=d.stance.value, conviction=d.conviction, thesis=d.thesis,
+        ))
+        return d
+
+    def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
+        ctx = candidate.context
+        sec = candidate.security
+        lines = [
+            f"# 今日标的：{sec.name}（{sec.ts_code}）",
+            f"行业：{sec.industry or '未知'}",
+            f"交易日：{ctx.trade_date}（这是 T+2 观察日）",
+            "",
+            "# 数据库证据（这是你唯一可用的数字）",
+        ]
+        for e in ctx.db_evidence:
+            lines.append(
+                f"- {e.field} = {e.value}"
+                + (f"（{e.note}）" if e.note else "")
+                + f"  [来源 {e.table}]"
+            )
+        if ctx.filter_hits:
+            lines += ["", "# 筛选条件"]
+            for h in ctx.filter_hits:
+                lines.append(f"- {'通过' if h.passed else '未通过'}：{h.condition}")
+        m = format_memory(mem)
+        if m:
+            lines += ["", m]
+        lines += ["", "请按你的战法纪律给出结论，只输出 JSON。"]
+        return "\n".join(lines)
+
+    # ───────────── 规则兜底 ─────────────
+    def _rule_based(self, candidate: Candidate, degraded: str | None = None) -> Decision:
+        ctx = candidate.context
+        ev = {e.field: e.value for e in ctx.db_evidence}
+
+        score = 60
+        reasons: list[str] = ["T+0 涨停成立", "T+1 断板成立，进入 T+2 观察日"]
+        score += 5
 
         # 距 5 日线：越近越好，跌破硬减分（dist 是小数，如 -0.0985 表示低 9.85%）
         dist = ev.get("dist_ma5_pct")
@@ -73,9 +163,7 @@ class WeakToStrongInvestor(InvestorWorker):
                 depth_pct = abs(dist) * 100  # 转成百分点
                 penalty = min(45.0, 10.0 + depth_pct * 3.0)
                 score -= penalty
-                reasons.append(
-                    f"收盘低于 5 日线 {depth_pct:.2f}%，硬减分 -{penalty:.0f}"
-                )
+                reasons.append(f"收盘低于 5 日线 {depth_pct:.2f}%，硬减分 -{penalty:.0f}")
             elif dist < 0.03:
                 score += 10
                 reasons.append(f"贴近 5 日线（+{dist:.2%}），承接良好")
@@ -83,7 +171,6 @@ class WeakToStrongInvestor(InvestorWorker):
                 score -= 5
                 reasons.append(f"偏离 5 日线 {dist:.2%}，追高风险")
 
-        # T+1 长下影 / 低开高走 减分
         if ev.get("t1_long_lower_shadow"):
             score -= 12
             reasons.append("T+1 长下影，抛压未消")
@@ -92,7 +179,11 @@ class WeakToStrongInvestor(InvestorWorker):
             reasons.append("T+1 低开高走，形态偏弱")
 
         score = max(0, min(100, int(round(score))))
-        stance = Stance.BULLISH if score >= 70 else Stance.NEUTRAL if score >= 45 else Stance.BEARISH
+        stance = (
+            Stance.BULLISH if score >= 70
+            else Stance.NEUTRAL if score >= 45
+            else Stance.BEARISH
+        )
 
         return Decision(
             agent=self.name,
@@ -111,4 +202,5 @@ class WeakToStrongInvestor(InvestorWorker):
                 ),
             ),
             llm_called=False,
+            degraded_reason=degraded or "未配置 LLM，走规则兜底",
         )

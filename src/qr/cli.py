@@ -24,7 +24,9 @@ def _parse_date(s: str | None) -> dt.date | None:
 
 def cmd_daily(args: argparse.Namespace) -> int:
     report = run_daily_signal(_parse_date(args.date), top_n=args.top_n,
-                              min_gain=args.min_gain, write=not args.dry_run)
+                              min_gain=args.min_gain, write=not args.dry_run,
+                              use_llm=not args.no_llm,
+                              max_llm_calls=args.max_llm_calls)
     print(f"交易日 {report.trade_date}  状态 {report.status.value}")
     print(f"决策 {len(report.decisions)} 条  错误 {len(report.errors)} 条")
     if report.errors:
@@ -68,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--top-n", type=int, default=10)
     d.add_argument("--min-gain", type=float, default=0.15)
     d.add_argument("--dry-run", action="store_true", help="不落盘")
+    d.add_argument("--no-llm", action="store_true", help="全部走规则兜底（零成本、可复现）")
+    d.add_argument("--max-llm-calls", type=int, default=60, help="LLM 调用硬上限")
     d.set_defaults(func=cmd_daily)
 
     b = sub.add_parser("backtest", help="对筛选结果做等权买入持有回测")
