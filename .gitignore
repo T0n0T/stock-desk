@@ -16,3 +16,6 @@ data/*.parquet
 # 投资记忆与 LLM 缓存（运行时数据）
 data/memory/
 data/llm_cache.sqlite
+
+# 财报缓存（运行时）
+data/fin_cache/

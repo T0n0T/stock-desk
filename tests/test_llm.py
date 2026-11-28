@@ -63,14 +63,20 @@ def test_llm_path_marks_llm_called():
     assert d.stance is Stance.NEUTRAL
 
 
-def test_llm_conviction_capped_without_fundamentals():
-    """模型给 90 分，但库内无财务证据时必须压到纪律上限。"""
+def test_llm_conviction_capped_when_no_financials(monkeypatch):
+    """财报取不到时，模型给 90 分也必须压到纪律上限。
+
+    现在财报走 TSP API，正常情况有数据；这里模拟"取不到"，
+    验证封顶逻辑仍然生效（不许在没证据时过度自信）。
+    """
+    from qr.agents.buffett import BuffettInvestor
+    from qr.data import financials as fin_mod
+
+    monkeypatch.setattr(fin_mod, "evidence_for_prompt", lambda *a, **k: [])
     payload = {"stance": "bullish", "conviction": 90,
                "thesis": "涨得好", "risks": [], "kb_claims": []}
     w = get_investor("buffett", llm=FakeLlm(payload))
     d = w.judge(_cand({"gain_20d": 0.1}))
-    from qr.agents.buffett import BuffettInvestor
-
     assert d.conviction <= BuffettInvestor.CAP_WITHOUT_FUNDAMENTALS
 
 
