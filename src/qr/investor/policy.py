@@ -274,11 +274,11 @@ def _roe(f: _Facts):
         if not isinstance(row, dict):
             return None
         year, value = row.get("year"), strict_number(row.get("value"))
-        if type(year) is not int or year < 1900 or year > f.context.as_of.year or value is None:
+        if type(year) is not int or year < 1900 or year >= f.context.as_of.year or value is None:
             return None
         if row.get("available_on") is not None:
             available = _date(row["available_on"])
-            if available is None or available > f.context.as_of:
+            if available is None or available > f.context.as_of or available.year <= year:
                 return None
         years.append(year)
         values.append(value)
@@ -420,7 +420,7 @@ def _buffett(f: _Facts) -> list[RuleResult]:
     streak = None
     if (
         isinstance(dividend, (tuple, list))
-        and all(type(y) is int and 1900 <= y <= f.context.as_of.year for y in dividend)
+        and all(type(y) is int and 1900 <= y < f.context.as_of.year for y in dividend)
         and len(set(dividend)) == len(dividend)
         and f.boolean("dividends_implemented") is True
     ):
@@ -655,8 +655,15 @@ def _research(f, investor):
         weak = _weak(f)
         results.append(next(r for r in weak if r.rule_id == "weak_to_strong.shape"))
         stance, conviction = f.value("stance"), f.number("conviction")
-        valid_stance = isinstance(stance, str) and stance in {"bullish", "neutral", "bearish", "pass"}
-        valid_conviction = conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+        valid_stance = isinstance(stance, str) and stance in {
+            "bullish",
+            "neutral",
+            "bearish",
+            "pass",
+        }
+        valid_conviction = (
+            conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+        )
         if not valid_stance or not valid_conviction:
             gate = False
         elif stance in {"bearish", "pass"}:

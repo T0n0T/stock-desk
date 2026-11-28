@@ -704,3 +704,19 @@ def test_policy_output_identifiers_reject_path_like_values(field):
     values[field] = "../forged"
     with pytest.raises(ValidationError):
         ActionCheck(**values)
+
+
+def test_annual_roe_and_dividend_years_must_be_completed_before_as_of_year():
+    rows = [{"year": year, "value": 17, "available_on": DAY} for year in range(2022, 2027)]
+    check = evaluate(buffett_context(roe_5y=rows, dividend_years=list(range(2022, 2027))))
+    assert rule(check, "buffett.roe_5y").status == "unknown"
+    assert rule(check, "buffett.dividend_streak").status == "unknown"
+
+
+def test_annual_roe_row_availability_must_follow_its_completed_calendar_year():
+    rows = [
+        {"year": year, "value": 17, "available_on": dt.date(year, 6, 30)}
+        for year in range(2021, 2026)
+    ]
+    check = evaluate(buffett_context(roe_5y=rows))
+    assert rule(check, "buffett.roe_5y").status == "unknown"
