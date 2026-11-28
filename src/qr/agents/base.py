@@ -1,0 +1,111 @@
+"""Worker 基类与插槽注册。
+
+为什么 worker 是独立实现而不是 skill
+------------------------------------
+1. 回测要跑上千次调用（5 年 × 多投资人），不能每次靠读 prompt 现想。
+2. 输出必须可校验（Pydantic），否则无法横向比较哪个投资人更强。
+3. 换模型/换 prompt 不得改代码结构。
+
+加一个新投资人只需要两步（见 tests/test_agents.py 的示例）：
+    @register
+    class MyInvestor(InvestorWorker): ...
+"""
+
+from __future__ import annotations
+
+import abc
+from typing import ClassVar
+
+from qr.contracts import Budget, Candidate, Decision
+
+
+class WorkerError(RuntimeError):
+    pass
+
+
+class BudgetExhausted(WorkerError):
+    """LLM 预算耗尽。必须降级并显式标记，不得静默假装分析过。"""
+
+
+class InvestorWorker(abc.ABC):
+    """决策层投资人的统一接口。子类只需实现 ``judge``。
+
+    约定
+    ----
+    * ``judge`` 必须返回 Decision，且把 db_evidence / kb_claims 分开填。
+    * 不允许在 worker 内直接查数据库——上下文由 router 备好传进来。
+    * 不允许编造数据：拿不到证据就给低 conviction 或 stance=pass。
+    """
+
+    #: 唯一标识，用于 job_id 幂等键与结果归档
+    name: ClassVar[str] = ""
+    #: 中文显示名
+    display_name: ClassVar[str] = ""
+    #: 该投资人关注的核心维度，用于报告分组
+    focus: ClassVar[str] = ""
+    #: 使用哪个候选池（见 qr.factors.pools.POOLS），决定证据字段结构
+    pool: ClassVar[str] = "momentum"
+
+    def __init__(self, llm=None, budget: Budget | None = None) -> None:
+        self.llm = llm
+        self.budget = budget or Budget()
+
+    @abc.abstractmethod
+    def judge(self, candidate: Candidate) -> Decision:
+        """对单个候选给出结论。"""
+
+    def _degraded(self, candidate: Candidate, reason: str, *, stance=None) -> Decision:
+        """预算耗尽/LLM 不可用时走规则兜底，并如实标记。"""
+        from qr.contracts import Stance
+
+        return Decision(
+            agent=self.name,
+            ts_code=candidate.security.ts_code,
+            trade_date=candidate.context.trade_date,
+            stance=stance or Stance.NEUTRAL,
+            conviction=0,
+            thesis=f"未调用 LLM（{reason}），本结论由规则兜底，仅供占位。",
+            llm_called=False,
+            degraded_reason=reason,
+            db_evidence=candidate.context.db_evidence,
+        )
+
+
+_REGISTRY: dict[str, type[InvestorWorker]] = {}
+
+
+def register(cls: type[InvestorWorker]) -> type[InvestorWorker]:
+    """把投资人登记进插槽表。
+
+    同一个类重复导入（模块被重复加载）不应报错——那会让插件系统很脆。
+    只有**不同的类抢同一个名字**才报错。
+    """
+    if not cls.name:
+        raise WorkerError(f"{cls.__name__} 必须定义 name")
+    existing = _REGISTRY.get(cls.name)
+    if existing is not None and existing is not cls:
+        raise WorkerError(f"投资人名重复: {cls.name}（已被 {existing.__name__} 占用）")
+    _REGISTRY[cls.name] = cls
+    return cls
+
+
+def get_investor(name: str, **kwargs) -> InvestorWorker:
+    _load_builtin()
+    if name not in _REGISTRY:
+        raise WorkerError(f"未注册的投资人: {name}；已注册: {sorted(_REGISTRY)}")
+    return _REGISTRY[name](**kwargs)
+
+
+def list_investors() -> list[str]:
+    _load_builtin()
+    return sorted(_REGISTRY)
+
+
+def _load_builtin() -> None:
+    """导入内置投资人以触发注册。新增投资人需在此加一行。"""
+    from qr.agents import buffett, weak_to_strong  # noqa: F401
+
+
+def all_investors(**kwargs) -> list[InvestorWorker]:
+    _load_builtin()
+    return [get_investor(n, **kwargs) for n in sorted(_REGISTRY)]

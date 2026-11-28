@@ -1,0 +1,24 @@
+[project]
+name = "quant-research"
+version = "0.1.0"
+description = "A股量化投研系统：router 编排 + 分析/决策/回测三层 worker"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "duckdb>=2.0",
+    "polars>=2.0",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "akquant==0.4.6",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
