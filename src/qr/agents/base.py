@@ -14,6 +14,9 @@
 from __future__ import annotations
 
 import abc
+import datetime as dt
+import hashlib
+import json
 import warnings
 from pathlib import Path
 from typing import ClassVar
@@ -64,11 +67,72 @@ class InvestorWorker(abc.ABC):
     model: ClassVar[str] = "opencode-go/deepseek-v4.1-flash"
 
     def __init__(
-        self, llm=None, budget: Budget | None = None, *, write_memory: bool = True
+        self, llm=None, budget: Budget | None = None, *, write_memory: bool = True, tools=None
     ) -> None:
         self.llm = llm
         self.budget = budget or Budget()
         self.write_memory = write_memory
+        self.tools = None
+        if tools is not None:
+            self.bind_tools(tools)
+
+    def bind_tools(self, tools):
+        definition = tools.definition
+        if (definition.investor, definition.strategy_version, definition.mode) != (
+            self.name,
+            self.strategy_version,
+            self.strategy_mode,
+        ):
+            raise ValueError("tool binding does not match worker identity/version/mode")
+        self.tools = tools
+        return self
+
+    def tool_context(self, ts_code):
+        if self.tools is None:
+            return ""
+        return "# 宿主绑定的自身历史与状态\n" + json.dumps(
+            {
+                "state": self.tools.state().model_dump(mode="json"),
+                "history": self.tools.history(ts_code).model_dump(mode="json"),
+            },
+            ensure_ascii=False,
+        )
+
+    def research_memory(self, ts_code, before):
+        if self.tools is not None:
+            if self.tools.as_of != before:
+                raise ValueError("tool binding date does not match candidate")
+            return self.tools.legacy_history(ts_code)
+        from qr.agents.memory import recall
+
+        return recall(self.name, ts_code, before=before)
+
+    def remember_decision(self, decision):
+        if not self.write_memory:
+            return
+        if self.tools is not None:
+            # Live tools never backdate records or write the old mutable JSONL.
+            if self.tools.as_of != dt.datetime.now(dt.UTC).date():
+                return
+            self.tools.append_note(
+                decision.ts_code,
+                decision.model_dump_json(),
+                idempotency_key="judgment-"
+                + hashlib.sha256(decision.model_dump_json().encode()).hexdigest(),
+            )
+            return
+        from qr.agents.memory import MemoryEntry, remember
+
+        remember(
+            MemoryEntry(
+                investor=self.name,
+                ts_code=decision.ts_code,
+                trade_date=decision.trade_date,
+                stance=decision.stance.value,
+                conviction=decision.conviction,
+                thesis=decision.thesis,
+            )
+        )
 
     # ── 人格文件 ──
     def _persona_file(self, kind: str) -> str:
@@ -116,6 +180,14 @@ class InvestorWorker(abc.ABC):
             "- 证据不足就降低 conviction 或用 stance=pass，**不许编造**。\n"
             "- 不预测股价点位，不给出买卖建议。"
         )
+        if self.tools is not None:
+            blocks.append(
+                "# 宿主工具边界\n"
+                "仅可读取自身状态/历史，追加笔记、关注、假设与条件预案；先检查动作再记录意图。"
+                "缺证据保留未知，定性判断待核实；意图不等于成交。"
+                "工具由 Python/CLI 宿主调用，当前 JSON completion 没有模型工具调用循环。\n"
+                + self.tools.state().model_dump_json()
+            )
         return "\n\n".join(blocks)
 
     @abc.abstractmethod

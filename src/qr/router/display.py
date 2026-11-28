@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from qr.contracts import AnalysisBrief, Decision
-from qr.router.models import RouterReport
+from qr.router.models import RouterReport, RouterReportV1
 
 
 def _provenance(item: AnalysisBrief | Decision) -> list[str]:
@@ -87,6 +87,30 @@ class MarkdownDisplaySkill(DisplaySkill):
                         f"{w.intervals} 个估值间隔 / {w.total_return:+.2%}"
                     )
                 ]
+            if isinstance(report, RouterReportV1) or not investor.tools_available:
+                lines += ["- 投资人工具：未接入（只读旧版或缺少新表）"]
+            else:
+                lines += [
+                    "- 投资人工具：已接入；关注：" + ("、".join(investor.watchlist) or "暂无")
+                ]
+                if investor.checker_unavailable:
+                    lines += [f"- 策略检查器不可用：{investor.checker_unavailable}"]
+                lines += ["", "### 动作意图与独立自查", ""]
+                for audit in investor.actions:
+                    action = audit.action
+                    lines += [
+                        f"- 动作 `{action.action_id}` {action.ts_code} / {action.action}：{action.reason}",
+                        f"  - 来源：{'；'.join(action.source_refs)}；修订自：{audit.supersedes_action_id or '无'}",
+                    ]
+                    lines += _check(audit.check)
+                for check in investor.research_audits:
+                    lines += [f"- 原始研究独立审计 `{check.action_id}`"] + _check(check)
+                lines += ["", "### 研究与假设变更", ""]
+                for event in investor.research_events:
+                    lines += [
+                        f"- `{event.event_id}` {event.ts_code} / {event.kind}：{event.body}",
+                        f"  - 来源：{'；'.join(event.source_refs) or '无'}；修订自：{event.supersedes_id or '无'}",
+                    ]
             lines += ["", "### 每日条件预案", ""]
             if not investor.plans:
                 lines += ["尚未提供条件预案。", ""]
@@ -131,3 +155,19 @@ class MarkdownDisplaySkill(DisplaySkill):
             lines += ["## 运行错误", ""] + [f"- {e}" for e in source.errors] + [""]
         lines += ["复盘阈值是可配置的运维条件；收益来源为模拟盘净值记录。"]
         return "\n".join(lines) + "\n"
+
+
+def _check(check) -> list[str]:
+    lines = [
+        f"  - 检查：**{check.status}** / revision `{check.checker_revision}`",
+        f"  - 输入哈希 `{check.input_hash}`；规则哈希 `{check.rules_hash}`",
+        "  - 适用规则：" + "、".join(r.rule_id for r in check.results),
+        "  - 不适用规则：" + ("、".join(check.not_applicable) or "无"),
+    ]
+    for result in check.results:
+        lines += [f"  - `{result.rule_id}` {result.status}：{result.reason}"]
+        if result.evidence_refs:
+            lines += [f"    - 证据：{'；'.join(result.evidence_refs)}"]
+        if result.remediation:
+            lines += [f"    - 补证/修订：{result.remediation}"]
+    return lines

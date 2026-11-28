@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, model_validator
 
 from qr.contracts import Decision, Frozen, RunReport
+from qr.investor.models import ActionAudit, ActionCheck, ResearchEvent
 
 Text = Annotated[str, Field(min_length=1)]
 Number = Annotated[float, Field(allow_inf_nan=False)]
@@ -132,7 +133,7 @@ class OptimizationRequest(RouterModel):
         return self
 
 
-class InvestorReport(RouterModel):
+class InvestorReportV1(RouterModel):
     definition: InvestorDefinition
     status: InvestorStatus
     decisions: tuple[Decision, ...] = ()
@@ -141,7 +142,37 @@ class InvestorReport(RouterModel):
     requests: tuple[OptimizationRequest, ...] = ()
 
 
+class RouterReportV1(RouterModel):
+    source_run: RunReport
+    investors: tuple[InvestorReportV1, ...]
+    preview: bool = False
+
+
+class InvestorReport(InvestorReportV1):
+    tools_available: bool = False
+    watchlist: tuple[Text, ...] = ()
+    research_events: tuple[ResearchEvent, ...] = ()
+    thesis_changes: tuple[ResearchEvent, ...] = ()
+    actions: tuple[ActionAudit, ...] = ()
+    research_audits: tuple[ActionCheck, ...] = ()
+    checker_unavailable: str | None = None
+
+
 class RouterReport(RouterModel):
+    schema_version: Literal[2] = 2
     source_run: RunReport
     investors: tuple[InvestorReport, ...]
     preview: bool = False
+
+
+def parse_router_report(payload: str | bytes | dict) -> RouterReport | RouterReportV1:
+    """Read each historical schema explicitly; never relabel old reports."""
+    import json
+
+    data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
+    version = data.get("schema_version")
+    if version == 1:
+        return RouterReportV1.model_validate(data)
+    if version == 2:
+        return RouterReport.model_validate(data)
+    raise ValueError(f"unsupported RouterReport schema version: {version}")

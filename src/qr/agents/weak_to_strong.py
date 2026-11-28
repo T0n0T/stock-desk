@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import Field
 
 from qr.agents.base import InvestorWorker, register
-from qr.agents.memory import MemoryEntry, format_memory, recall, remember
+from qr.agents.memory import MemoryEntry, format_memory
 from qr.contracts import Candidate, Decision, Frozen, KbClaim, Stance
 
 
@@ -68,7 +68,7 @@ class WeakToStrongInvestor(InvestorWorker):
         if self.llm is not None:
             try:
                 return self._judge_with_llm(candidate)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
                 return self._rule_based(candidate, degraded=f"LLM 失败: {str(e)[:160]}")
         return self._rule_based(candidate)
 
@@ -188,8 +188,10 @@ class WeakToStrongInvestor(InvestorWorker):
     # ───────────── LLM 路径 ─────────────
     def _judge_with_llm(self, candidate: Candidate) -> Decision:
         ctx = candidate.context
-        mem = recall(self.name, candidate.security.ts_code, before=ctx.trade_date)
+        mem = self.research_memory(candidate.security.ts_code, ctx.trade_date)
         user = self._build_user_prompt(candidate, mem)
+        if self.tools is not None:
+            user += "\n\n" + self.tool_context(candidate.security.ts_code)
 
         out = self.llm.complete_json(
             model=self.model,
@@ -214,17 +216,7 @@ class WeakToStrongInvestor(InvestorWorker):
             llm_called=True,
             degraded_reason=None,
         )
-        if self.write_memory:
-            remember(
-                MemoryEntry(
-                    investor=self.name,
-                    ts_code=d.ts_code,
-                    trade_date=d.trade_date,
-                    stance=d.stance.value,
-                    conviction=d.conviction,
-                    thesis=d.thesis,
-                )
-            )
+        self.remember_decision(d)
         return d
 
     def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
@@ -300,7 +292,7 @@ class WeakToStrongInvestor(InvestorWorker):
         try:
             bundle = macro.collect(ctx.trade_date, keywords=kw,
                                    policy_days=30, news_days=5)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
             return f"# 政策环境\n- 取数失败：{type(e).__name__}（不等于没有政策）"
 
         rows = macro.evidence_for_prompt(bundle)
@@ -357,7 +349,7 @@ class WeakToStrongInvestor(InvestorWorker):
             score -= 8
             reasons.append("T+1 低开高走，形态偏弱")
 
-        score = max(0, min(100, int(round(score))))
+        score = max(0, min(100, round(score)))
         stance = (
             Stance.BULLISH if score >= 70
             else Stance.NEUTRAL if score >= 45

@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import Field
 
 from qr.agents.base import InvestorWorker, register
-from qr.agents.memory import MemoryEntry, format_memory, recall, remember
+from qr.agents.memory import MemoryEntry, format_memory
 from qr.contracts import Candidate, Decision, Frozen, KbClaim, Stance
 from qr.data import fundamentals
 
@@ -61,7 +61,7 @@ class BuffettInvestor(InvestorWorker):
         if self.llm is not None:
             try:
                 return self._judge_with_llm(candidate)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
                 # LLM 任何失败都不许静默吞掉，退规则层并写明原因
                 return self._rule_based(candidate, degraded=f"LLM 失败: {str(e)[:160]}")
         return self._rule_based(candidate)
@@ -77,8 +77,10 @@ class BuffettInvestor(InvestorWorker):
                 llm_called=False, degraded_reason="缺少 db_evidence",
             )
 
-        mem = recall(self.name, candidate.security.ts_code, before=ctx.trade_date)
+        mem = self.research_memory(candidate.security.ts_code, ctx.trade_date)
         user = self._build_user_prompt(candidate, mem)
+        if self.tools is not None:
+            user += "\n\n" + self.tool_context(candidate.security.ts_code)
         out = self.llm.complete_json(
             model=self.model,
             system=self.build_system_prompt(),
@@ -112,17 +114,7 @@ class BuffettInvestor(InvestorWorker):
             # 信心封顶是有意为之的纪律，不是降级，用 risks 表达就够了。
             degraded_reason=None,
         )
-        if self.write_memory:
-            remember(
-                MemoryEntry(
-                    investor=self.name,
-                    ts_code=d.ts_code,
-                    trade_date=d.trade_date,
-                    stance=d.stance.value,
-                    conviction=d.conviction,
-                    thesis=d.thesis,
-                )
-            )
+        self.remember_decision(d)
         return d
 
     def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
@@ -152,13 +144,13 @@ class BuffettInvestor(InvestorWorker):
             for name, val, note in fund_rows:
                 lines.append(f"- {name} = {val}（{note}）")
             lines += [
-                "- 七条门槛请逐条对照上面字段："
+                ("- 七条门槛请逐条对照上面字段："
                 "①fund_roe_5y_pass ②fund_fcf_yi "
                 "③护城河（用毛利率/净利率稳定性判断）"
                 "④fund_netprofit_margin_pct ⑤fund_debt_to_assets_pct "
-                "⑥fund_pe_quantile_5y ⑦fund_dividend_years",
-                "- fund_pe_quantile_5y 为「不适用」时，说明当前亏损，"
-                "**不要据此说便宜或贵**，改用 PB 和现金流判断。",
+                "⑥fund_pe_quantile_5y ⑦fund_dividend_years"),
+                ("- fund_pe_quantile_5y 为「不适用」时，说明当前亏损，"
+                "**不要据此说便宜或贵**，改用 PB 和现金流判断。"),
                 "- 缺的项写「缺」，不要用别的指标替代。",
             ]
         else:
@@ -199,7 +191,7 @@ class BuffettInvestor(InvestorWorker):
             return ""
         try:
             bundle = macro.collect(trade_date, keywords=keywords or [])
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
             return f"# 宏观环境\n- 取数失败：{type(e).__name__}"
 
         rows = macro.evidence_for_prompt(bundle)
@@ -237,7 +229,7 @@ class BuffettInvestor(InvestorWorker):
                 return "# 舆情\n- 近 30 天无公告/研报/互动易记录"
             body = sent.format_for_prompt(bundle)
             return "# 舆情（务必区分一手披露与二手观点）\n" + body
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
             return f"# 舆情\n- 取数失败：{type(e).__name__}"
 
     # ───────────── 规则兜底 ─────────────
@@ -289,7 +281,7 @@ class BuffettInvestor(InvestorWorker):
             score = min(score, self.CAP_WITHOUT_FUNDAMENTALS)
             reasons.append("库内无 ROE/现金流证据，信心按纪律封顶")
 
-        score = max(0, min(100, int(round(score))))
+        score = max(0, min(100, round(score)))
         stance = (
             Stance.BULLISH if score >= 70
             else Stance.NEUTRAL if score >= 40

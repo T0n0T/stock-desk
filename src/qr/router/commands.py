@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 from pathlib import Path
 
@@ -36,6 +37,19 @@ def summarize_run(
         )
     plans = tuple(read_list(args.plans_file, DailyPlan)) if args.plans_file else ()
     with StateStore(args.state_db, read_only=args.dry_run) as store:
+        if not args.dry_run and run.trade_date == dt.datetime.now(dt.UTC).date():
+            from qr.investor.models import InvestorScope
+            from qr.investor.store import InvestorRepository
+
+            repository = InvestorRepository(store)
+            for definition in definitions:
+                scope = InvestorScope(
+                    investor=definition.investor,
+                    account_id=definition.account_id,
+                    strategy_version=definition.strategy_version,
+                )
+                for code in {d.ts_code for d in run.decisions if d.agent == definition.investor}:
+                    repository.import_run(run, scope, code)
         report = build_report(run, definitions, store, plans=plans, persist=not args.dry_run)
     md = MarkdownDisplaySkill().render(report)
     if not args.dry_run:

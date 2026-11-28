@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 import uuid
 from pathlib import Path
 
@@ -152,12 +151,28 @@ def run_daily_signal(
     write: bool = True,
     use_llm: bool = True,
     max_llm_calls: int = 60,
+    definitions=None,
+    tools_factory=None,
 ) -> RunReport:
     """跑一次每日信号。
 
     ``use_llm=False`` 时全部走规则兜底（可复现、零成本，用于回归对比）。
     ``max_llm_calls`` 是硬闸门，超了就降级并如实标记。
     """
+    pool_workers = all_investors()
+    if definitions is not None:
+        configured = {d.investor: d for d in definitions}
+        if len(configured) != len(definitions) or set(configured) != {w.name for w in pool_workers}:
+            raise ValueError("daily definitions must match registered workers")
+        for worker in pool_workers:
+            selected = configured[worker.name]
+            if (selected.strategy_version, selected.mode) != (
+                worker.strategy_version,
+                worker.strategy_mode,
+            ):
+                raise ValueError(
+                    f"daily definition does not match {worker.name} worker version/mode"
+                )
     run_id = f"daily-{uuid.uuid4().hex[:12]}"
     started = dt.datetime.now().isoformat(timespec="seconds")
 
@@ -170,6 +185,14 @@ def run_daily_signal(
 
     with sc.connect() as con:
         trade_date = sc.latest_trade_date(con, as_of)
+        live_workers = all_investors(llm=llm, budget=budget, write_memory=write)
+        for worker in live_workers:
+            if tools_factory is not None:
+                worker.bind_tools(tools_factory(worker, trade_date))
+                if worker.tools.as_of != trade_date:
+                    raise ValueError("tool binding date does not match daily trade date")
+                # Historical live runs and previews may read tools, but cannot append events.
+                worker.write_memory = write and trade_date == dt.datetime.now(dt.UTC).date()
         if not sc.data_is_ready(con, trade_date):
             raise RuntimeError(f"{trade_date} 行情未就绪，拒绝生成报告（避免用旧数据冒充当日）")
         universe = sc.tradable_universe(con, trade_date)
@@ -182,9 +205,11 @@ def run_daily_signal(
         if cycle is not None:
             ctx_base["cycle_evidence"] = [
                 DbEvidence(
-                    table="stock_limit_list_ths", field=f,
+                    table="stock_limit_list_ths",
+                    field=f,
                     value=(v if isinstance(v, (int, float)) else str(v)),
-                    trade_date=trade_date, note=note,
+                    trade_date=trade_date,
+                    note=note,
                 )
                 for f, v, note in cycle.as_evidence()
             ]
@@ -202,10 +227,9 @@ def run_daily_signal(
         ctx_base["mainline"] = th.market_mainline(con, trade_date)
         # 每个投资人用自己的池子——选股逻辑不同，池子不能共用一个
         pools_by_agent: dict[str, list[Candidate]] = {}
-        for worker in all_investors():
+        for worker in pool_workers:
             try:
-                df = pools.pool_for(worker.name, con, trade_date,
-                                    top_n=top_n, min_gain=min_gain)
+                df = pools.pool_for(worker.name, con, trade_date, top_n=top_n, min_gain=min_gain)
             except TypeError:  # 该池不接受 min_gain
                 df = pools.pool_for(worker.name, con, trade_date, top_n=top_n)
             # 断板池：为每只候选算题材归属
@@ -217,18 +241,20 @@ def run_daily_signal(
                     if info is not None:
                         ctx_base["themes"][code] = info
             pools_by_agent[worker.name] = [
-                _build_candidate(dict(zip(df.columns, r)), trade_date, ctx_base,
-                                 worker.pool)
+                _build_candidate(dict(zip(df.columns, r)), trade_date, ctx_base, worker.pool)
                 for r in df.iter_rows()
             ]
 
     decisions: list[Decision] = []
     errors: list[str] = []
-    for worker in all_investors(llm=llm, budget=budget, write_memory=write):
+    for worker in live_workers:
         for cand in pools_by_agent.get(worker.name, []):
             try:
-                decisions.append(worker.judge(cand))
-            except Exception as e:  # 单个失败不拖垮整轮
+                decision = worker.judge(cand)
+                decisions.append(decision)
+                if worker.tools is not None:
+                    worker.remember_decision(decision)
+            except Exception as e:  # noqa: BLE001 - isolate each worker failure with an explicit report error
                 errors.append(f"{worker.name}/{cand.security.ts_code}: {e}")
         # worker 内部可能更新过预算（Budget 是 frozen，需回读 client 上的）
         if llm is not None:

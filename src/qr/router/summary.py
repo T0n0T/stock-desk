@@ -6,6 +6,11 @@ import hashlib
 import json
 
 from qr.contracts import RunReport
+from qr.investor.evidence import context_from_run
+from qr.investor.models import ActionIntent, InvestorScope
+from qr.investor.policy import canonical_hash, evaluate_research, get_policy
+from qr.investor.store import InvestorRepository
+from qr.investor.tools import InvestorTools
 from qr.router.health import evaluate_health
 from qr.router.models import (
     DailyPlan,
@@ -63,6 +68,7 @@ def build_report(
             raise ValueError("plan identity/date/run does not match report")
 
     investors = []
+    repository = InvestorRepository(store)
     with store.transaction(write=persist):
         for definition in definitions:
             snapshots = store.snapshots(definition, run.trade_date)
@@ -118,12 +124,50 @@ def build_report(
                 requests.append(req)
             if persist:
                 store.save_status(definition, status)
+            scope = InvestorScope(
+                investor=definition.investor,
+                account_id=definition.account_id,
+                strategy_version=definition.strategy_version,
+            )
+            events = tuple(repository.events(scope, run.trade_date, current=True))
+            actions = tuple(repository.actions(scope, run.trade_date, current=True))
+            own_decisions = tuple(d for d in run.decisions if d.agent == definition.investor)
+            audits, checker_unavailable = [], None
+            try:
+                policy = get_policy(scope)
+            except ValueError as exc:
+                checker_unavailable = str(exc)
+            else:
+                for decision in own_decisions:
+                    context = context_from_run(run, scope, decision.ts_code)
+                    intent = ActionIntent(
+                        action_id="research-"
+                        + canonical_hash([run.run_id, scope, decision.ts_code])[:40],
+                        scope=scope,
+                        ts_code=decision.ts_code,
+                        as_of=run.trade_date,
+                        action="observe",
+                        reason="independent original research audit",
+                        source_refs=(f"decision:{run.run_id}:{scope.investor}:{decision.ts_code}",),
+                    )
+                    audits.append(evaluate_research(intent, context, policy))
+            stored_plans = tuple(
+                DailyPlan.model_validate_json(e.body) for e in events if e.kind == "plan"
+            )
             investors.append(
                 InvestorReport(
                     definition=definition,
                     status=status,
-                    decisions=tuple(d for d in run.decisions if d.agent == definition.investor),
-                    plans=tuple(p for p in plans if p.investor == definition.investor),
+                    decisions=own_decisions,
+                    plans=tuple(p for p in plans if p.investor == definition.investor)
+                    + stored_plans,
+                    tools_available=repository.available,
+                    watchlist=InvestorTools(definition, run.trade_date, store).state().watchlist,
+                    research_events=events,
+                    thesis_changes=tuple(e for e in events if e.kind == "thesis_review"),
+                    actions=actions,
+                    research_audits=tuple(audits),
+                    checker_unavailable=checker_unavailable,
                     latest_snapshot=snapshots[-1] if snapshots else None,
                     requests=tuple(requests),
                 )

@@ -12,6 +12,7 @@ import argparse
 import datetime as dt
 import sqlite3
 import sys
+from contextlib import ExitStack
 
 from qr.agents.base import all_investors
 from qr.backtest import engine
@@ -55,14 +56,37 @@ def cmd_daily(args: argparse.Namespace) -> int:
                     f"investor {live.investor} config does not match live worker "
                     f"(worker version={live.strategy_version}, mode={live.mode})"
                 )
-    report = run_daily_signal(
-        _parse_date(args.date),
-        top_n=args.top_n,
-        min_gain=args.min_gain,
-        write=not args.dry_run,
-        use_llm=not args.no_llm,
-        max_llm_calls=args.max_llm_calls,
-    )
+    from qr.investor.tools import InvestorTools
+    from qr.router.state import StateStore
+    from qr.router.summary import builtin_definitions
+
+    active_definitions = definitions if definitions is not None else builtin_definitions()
+    selected = {d.investor: d for d in active_definitions}
+    with ExitStack() as stack:
+        stores = {}
+
+        def tools_factory(worker, day):
+            readonly = args.dry_run or day != dt.datetime.now(dt.UTC).date()
+            if readonly not in stores:
+                stores[readonly] = stack.enter_context(
+                    StateStore(args.state_db, read_only=readonly)
+                )
+            from qr.agents.memory import MEMORY_DIR
+
+            return InvestorTools(
+                selected[worker.name], day, stores[readonly], memory_dir=MEMORY_DIR
+            )
+
+        report = run_daily_signal(
+            _parse_date(args.date),
+            top_n=args.top_n,
+            min_gain=args.min_gain,
+            write=not args.dry_run,
+            use_llm=not args.no_llm,
+            max_llm_calls=args.max_llm_calls,
+            definitions=active_definitions if definitions is not None else None,
+            tools_factory=tools_factory,
+        )
     if args.format == "markdown":
         print(f"交易日 {report.trade_date}  状态 {report.status.value}")
         print(f"决策 {len(report.decisions)} 条  错误 {len(report.errors)} 条")
@@ -203,6 +227,9 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(func=cmd_sentiment)
 
     register_commands(sub)
+    from qr.investor.commands import register_commands as register_investor_commands
+
+    register_investor_commands(sub)
 
     args = p.parse_args(argv)
     try:
