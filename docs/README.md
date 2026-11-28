@@ -11,6 +11,8 @@
 | [02-路线图.md](02-路线图.md) | 接下来改什么？为什么先改这个？ |
 | [03-目标形态.md](03-目标形态.md) | 最终这个项目长什么样？怎么用？ |
 | [04-router与投资人状态.md](04-router与投资人状态.md) | 怎么汇总、导入净值、配置投资人和回答低收益追问？ |
+| [投资人工具与自查设计](superpowers/specs/2026-11-29-investor-tools-design.md) | 下一阶段如何约束动作、管理自身历史？（设计待审，尚未实现） |
+| [参考仓库调查](research/2026-11-29-investor-self-management-references.md) | AI Berkshire 与 UZI 的哪些方法值得采用，哪些边界需要保留？ |
 
 ## 一句话现状（2026-11-29）
 
@@ -29,6 +31,9 @@
 
 用户已确认先推进领域契约、router 汇总展示、投资人状态与低收益追问，
 取代旧路线图中 router 延后的建议。设计见 [已批准设计](superpowers/specs/2026-11-29-investor-router-design.md)。
+
+最新需求补充投资人自主记录工具与代码化策略自查；设计已整理，实施状态仍以能力矩阵为准。
+项目协作约束见根目录 [AGENTS.md](../AGENTS.md)，领域术语见 [GLOSSARY.md](../GLOSSARY.md)。
 
 ## 历史代码规模（2026-11-28 实测，新增 router 前）
 
