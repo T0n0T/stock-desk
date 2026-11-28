@@ -1,0 +1,435 @@
+"""Host repository for immutable investor records and trusted evidence imports.
+
+This object is a host capability, not part of an investor's tool collection.
+The host alone imports numeric facts and chooses historical source availability.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Callable
+
+from pydantic import Field, model_validator
+
+from qr.contracts import RunReport
+from qr.investor.evidence import context_from_run
+from qr.investor.models import (
+    AccountContext,
+    ActionAudit,
+    EvidenceFact,
+    Frozen,
+    Identifier,
+    InvestorScope,
+    MoatAssessment,
+    PolicyContext,
+    ResearchEvent,
+    Text,
+)
+from qr.investor.policy import canonical_hash
+from qr.investor.schema import TABLES
+from qr.router.models import DailyPlan, InvestorDefinition
+from qr.router.state import StateStore
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def scope_key(scope: InvestorScope) -> tuple[str, str, str]:
+    return scope.investor, scope.account_id, scope.strategy_version
+
+
+def record_id(kind: str, scope: InvestorScope, key: str) -> str:
+    if not isinstance(key, str) or not key.strip() or len(key) > 256:
+        raise ValueError("idempotency_key must be nonempty and at most 256 characters")
+    return f"{kind}-{canonical_hash([scope, key])[:40]}"
+
+
+class EvidencePackage(Frozen):
+    package_id: Identifier
+    scope: InvestorScope
+    ts_code: Text
+    context: PolicyContext
+    source_refs: tuple[Text, ...] = Field(min_length=1)
+    business_date: dt.date
+    available_on: dt.date
+    recorded_at: dt.datetime
+    content_hash: Identifier
+
+    @model_validator(mode="after")
+    def consistent(self):
+        if self.context.scope != self.scope or self.context.as_of != self.business_date:
+            raise ValueError("evidence context identity/date mismatch")
+        if self.available_on < self.business_date:
+            raise ValueError("evidence availability precedes business date")
+        return self
+
+
+class InvestorAssessment(Frozen):
+    """Investor judgments only. Scores are qualitative, never financial facts."""
+
+    ability_circle_understood: bool | None = Field(default=None, strict=True)
+    ability_circle_explanation: Text | None = None
+    moat: MoatAssessment | None = None
+
+    @model_validator(mode="after")
+    def meaningful(self):
+        if (self.ability_circle_understood is None) != (self.ability_circle_explanation is None):
+            raise ValueError("ability-circle judgment needs both boolean and explanation")
+        if self.ability_circle_understood is None and self.moat is None:
+            raise ValueError("assessment is empty")
+        return self
+
+    def facts(self, event: ResearchEvent) -> tuple[EvidenceFact, ...]:
+        values = {}
+        if self.ability_circle_understood is not None:
+            values.update(
+                ability_circle_understood=self.ability_circle_understood,
+                ability_circle_explanation=self.ability_circle_explanation,
+            )
+        if self.moat is not None:
+            values["moat_dimensions"] = self.moat.model_dump(mode="python")["dimensions"]
+        return tuple(
+            EvidenceFact(
+                field=field,
+                value=value,
+                source_ref=f"event:{event.event_id}",
+                trade_date=event.business_date,
+                available_on=event.available_on,
+                source_hash=canonical_hash(event),
+            )
+            for field, value in values.items()
+        )
+
+
+def _merge_account(current: AccountContext, candidate: AccountContext) -> AccountContext:
+    """Keep complementary known fields; reject contradictory same-date sources."""
+    if not candidate.source_refs or candidate.as_of is None:
+        return current
+    if not current.source_refs or current.as_of is None:
+        return candidate.model_copy(update={"paused": current.paused})
+    updates = {"paused": current.paused}
+    for known, value in (("cash_known", "cash"), ("position_known", "has_position")):
+        if not getattr(candidate, known):
+            continue
+        if (
+            getattr(current, known)
+            and current.as_of == candidate.as_of
+            and getattr(current, value) != getattr(candidate, value)
+        ):
+            raise ValueError(f"conflicting account evidence: {value}")
+        if not getattr(current, known) or candidate.as_of >= current.as_of:
+            updates.update({known: True, value: getattr(candidate, value)})
+    updates.update(
+        as_of=min(current.as_of, candidate.as_of),
+        source_refs=tuple(sorted(set(current.source_refs + candidate.source_refs))),
+        nav_known=current.nav_known or candidate.nav_known,
+    )
+    return current.model_copy(update=updates)
+
+
+class InvestorRepository:
+    def __init__(self, store: StateStore):
+        self.store = store
+
+    @property
+    def available(self) -> bool:
+        names = {
+            row[0]
+            for row in self.store.con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        return set(TABLES) <= names
+
+    def existing(self, table, scope, key, request):
+        """Compare caller payload only, excluding service timestamps and IDs."""
+        if table not in TABLES:
+            raise ValueError("invalid record table")
+        if not self.available:
+            return None
+        row = self.store.con.execute(
+            f"SELECT request_hash,payload FROM {table} "
+            "WHERE investor=? AND account=? AND version=? AND idempotency_key=?",
+            (*scope_key(scope), key),
+        ).fetchone()
+        if row and row[0] != canonical_hash(request):
+            raise ValueError("idempotency conflict")
+        return row[1] if row else None
+
+    def _insert(self, table, record, key, request):
+        if not self.available:
+            raise ValueError("investor tools unavailable: schema v2 is not installed")
+        if table == "action_audits":
+            identifier, scope, stock = (
+                record.action.action_id,
+                record.action.scope,
+                record.action.ts_code,
+            )
+            business, available = record.action.as_of, record.recorded_at.date()
+        else:
+            identifier = record.event_id if table == "research_events" else record.package_id
+            scope, stock = record.scope, record.ts_code
+            business, available = record.business_date, record.available_on
+        self.store.con.execute(
+            f"INSERT INTO {table} VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                identifier,
+                *scope_key(scope),
+                stock,
+                str(business),
+                str(available),
+                key,
+                canonical_hash(request),
+                record.model_dump_json(),
+            ),
+        )
+
+    def _rows(self, table, scope, as_of, stock=None):
+        if not self.available:
+            return []
+        sql = f"SELECT payload FROM {table} WHERE investor=? AND account=? AND version=? "
+        args = [*scope_key(scope), str(as_of), str(as_of)]
+        sql += "AND business_date<=? AND available_on<=? "
+        if stock is not None:
+            sql += "AND stock=? "
+            args.append(stock)
+        return [
+            row[0] for row in self.store.con.execute(sql + "ORDER BY business_date,rowid", args)
+        ]
+
+    def events(self, scope, as_of, ts_code=None, *, current=False) -> list[ResearchEvent]:
+        events = [
+            ResearchEvent.model_validate_json(row)
+            for row in self._rows("research_events", scope, as_of, ts_code)
+        ]
+        if current:
+            replaced = {event.supersedes_id for event in events}
+            events = [event for event in events if event.event_id not in replaced]
+        return events
+
+    def actions(self, scope, as_of, ts_code=None, *, current=False) -> list[ActionAudit]:
+        actions = [
+            ActionAudit.model_validate_json(row)
+            for row in self._rows("action_audits", scope, as_of, ts_code)
+        ]
+        if current:
+            replaced = {audit.supersedes_action_id for audit in actions}
+            actions = [audit for audit in actions if audit.action.action_id not in replaced]
+        return actions
+
+    def packages(self, scope, as_of, ts_code=None) -> list[EvidencePackage]:
+        return [
+            EvidencePackage.model_validate_json(row)
+            for row in self._rows("evidence_packages", scope, as_of, ts_code)
+        ]
+
+    def reference(self, ref, scope, stock, as_of):
+        """Resolve exact same-scope, same-stock, business-and-availability-visible refs."""
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError("empty reference")
+        prefix, _, identifier = ref.partition(":")
+        if prefix in {"event", "plan"}:
+            matches = [
+                e
+                for e in self.events(scope, as_of, stock)
+                if e.event_id == identifier and (prefix != "plan" or e.kind == "plan")
+            ]
+        elif prefix == "action":
+            matches = [
+                a for a in self.actions(scope, as_of, stock) if a.action.action_id == identifier
+            ]
+        else:
+            matches = [
+                p
+                for p in self.packages(scope, as_of, stock)
+                if ref == f"evidence:{p.package_id}" or ref in p.source_refs
+            ]
+        if len(matches) != 1:
+            raise ValueError(f"reference not uniquely visible in this scope/stock: {ref}")
+        return matches[0]
+
+    def validate_refs(self, refs, scope, stock, as_of, *, strict=False):
+        for ref in refs:
+            if strict or ref.partition(":")[0] in {
+                "event",
+                "plan",
+                "action",
+                "evidence",
+                "run",
+                "decision",
+            }:
+                self.reference(ref, scope, stock, as_of)
+
+    def append_event(self, event: ResearchEvent, *, idempotency_key, request, dry_run=False):
+        """Host append primitive; investor input validation lives in InvestorTools."""
+        old = self.existing("research_events", event.scope, idempotency_key, request)
+        if old:
+            return ResearchEvent.model_validate_json(old)
+        self.validate_refs(event.source_refs, event.scope, event.ts_code, event.business_date)
+        if event.supersedes_id:
+            previous = self.reference(
+                f"event:{event.supersedes_id}", event.scope, event.ts_code, event.business_date
+            )
+            if previous.kind != event.kind:
+                raise ValueError("supersession must retain event type")
+            if previous.event_id not in {
+                e.event_id
+                for e in self.events(event.scope, event.business_date, event.ts_code, current=True)
+            }:
+                raise ValueError("event already superseded")
+        if not dry_run:
+            self._insert("research_events", event, idempotency_key, request)
+        return event
+
+    def import_evidence(
+        self,
+        context: PolicyContext,
+        ts_code: str,
+        *,
+        source_refs,
+        idempotency_key: str,
+        available_on=None,
+        clock: Callable[[], dt.datetime] = utc_now,
+        dry_run=False,
+    ) -> EvidencePackage:
+        """Trusted host API. No caller-provided package IDs or content hashes."""
+        context = PolicyContext.model_validate(context.model_dump(mode="python"))
+        # Reuse the security code validator without constructing an investor action.
+        ResearchEvent.valid_code(ts_code)
+        dates = [
+            context.as_of,
+            *(
+                value
+                for f in (*context.facts, *context.assessments)
+                for value in (f.available_on, f.trade_date)
+                if value is not None
+            ),
+        ]
+        availability = max(dates) if available_on is None else available_on
+        if availability < max(dates):
+            raise ValueError("package availability precedes contained evidence")
+        if context.account.as_of and context.account.as_of > availability:
+            raise ValueError("account view is from the future")
+        request = {
+            "context": context,
+            "ts_code": ts_code,
+            "source_refs": tuple(source_refs),
+            "available_on": availability,
+        }
+        with self.store.transaction(write=not dry_run):
+            old = self.existing("evidence_packages", context.scope, idempotency_key, request)
+            if old:
+                return EvidencePackage.model_validate_json(old)
+            package = EvidencePackage(
+                package_id=record_id("evidence", context.scope, idempotency_key),
+                scope=context.scope,
+                ts_code=ts_code,
+                context=context,
+                source_refs=tuple(source_refs),
+                business_date=context.as_of,
+                available_on=availability,
+                recorded_at=clock(),
+                content_hash=canonical_hash(request),
+            )
+            if not dry_run:
+                self._insert("evidence_packages", package, idempotency_key, request)
+            return package
+
+    def import_run(
+        self, report: RunReport, scope: InvestorScope, ts_code: str, *, clock=utc_now, dry_run=False
+    ) -> EvidencePackage:
+        context = context_from_run(report, scope, ts_code)
+        # Empty fact sets still need the report's actual publication timestamp.
+        dates = [dt.datetime.fromisoformat(report.started_at).date()]
+        if report.finished_at:
+            dates.append(dt.datetime.fromisoformat(report.finished_at).date())
+        dates.extend(f.available_on for f in context.facts if f.available_on)
+        return self.import_evidence(
+            context,
+            ts_code,
+            source_refs=(
+                f"run:{report.run_id}",
+                f"decision:{report.run_id}:{scope.investor}:{ts_code}",
+            ),
+            idempotency_key=f"run:{report.run_id}:{ts_code}",
+            available_on=max(dates),
+            clock=clock,
+            dry_run=dry_run,
+        )
+
+    def account_context(self, definition, as_of):
+        snapshots = self.store.snapshots(definition, as_of)
+        latest = snapshots[-1] if snapshots else None
+        if latest is None:
+            return AccountContext(paused=definition.paused)
+        return AccountContext(
+            as_of=latest.trade_date,
+            source_refs=(latest.source_ref,),
+            paused=definition.paused,
+            cash_known=True,
+            cash=latest.cash,
+            nav_known=True,
+        )
+
+    def resolve_context(
+        self, scope, ts_code, as_of, source_refs, *, definition: InvestorDefinition, assessments=()
+    ) -> PolicyContext:
+        if scope_key(scope) != (
+            definition.investor,
+            definition.account_id,
+            definition.strategy_version,
+        ):
+            raise ValueError("definition scope mismatch")
+        packages, plans, assessment_events = {}, {}, {}
+        for ref in source_refs:
+            record = self.reference(ref, scope, ts_code, as_of)
+            if isinstance(record, EvidencePackage):
+                packages[record.package_id] = record
+            elif isinstance(record, ResearchEvent) and record.kind == "plan":
+                plans[record.event_id] = record
+            elif isinstance(record, ResearchEvent) and record.kind == "assessment":
+                assessment_events[record.event_id] = record
+        if len(plans) > 1:
+            raise ValueError("multiple plan references are ambiguous")
+        facts, judgments = {}, {}
+        account = self.account_context(definition, as_of)
+        for package in packages.values():
+            for fact in package.context.facts:
+                if fact.field in facts and facts[fact.field] != fact:
+                    raise ValueError(f"conflicting evidence field: {fact.field}")
+                facts[fact.field] = fact
+            for fact in package.context.assessments:
+                if fact.field in judgments and judgments[fact.field] != fact:
+                    raise ValueError(f"conflicting assessment field: {fact.field}")
+                judgments[fact.field] = fact
+            candidate = package.context.account
+            account = _merge_account(account, candidate)
+        for event in assessment_events.values():
+            for assessment in InvestorAssessment.model_validate_json(event.body).facts(event):
+                if assessment.field in judgments or assessment.field in facts:
+                    raise ValueError(f"conflicting assessment field: {assessment.field}")
+                judgments[assessment.field] = assessment
+        for assessment in assessments:
+            if assessment.field in judgments or assessment.field in facts:
+                raise ValueError(f"conflicting assessment field: {assessment.field}")
+            judgments[assessment.field] = assessment
+        observation, invalidation = (), ()
+        if plans:
+            plan = DailyPlan.model_validate_json(next(iter(plans.values())).body)
+            observation, invalidation = plan.observation_conditions, plan.invalidation_conditions
+        return PolicyContext(
+            scope=scope,
+            as_of=as_of,
+            facts=tuple(facts.values()),
+            assessments=tuple(judgments.values()),
+            account=account,
+            plan_observation=observation,
+            plan_invalidation=invalidation,
+        )
+
+    def append_action(self, audit, *, idempotency_key, request, dry_run=False):
+        old = self.existing("action_audits", audit.action.scope, idempotency_key, request)
+        if old:
+            return ActionAudit.model_validate_json(old)
+        if not dry_run:
+            self._insert("action_audits", audit, idempotency_key, request)
+        return audit

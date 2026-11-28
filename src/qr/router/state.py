@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
+from qr.investor.schema import upgrade
 from qr.router.models import (
     InvestorDefinition,
     InvestorStatus,
@@ -38,9 +40,17 @@ def identity(definition: InvestorDefinition) -> tuple[str, str, str]:
 
 
 class StateStore:
-    def __init__(self, path: Path = DEFAULT_DB, *, read_only: bool = False):
+    def __init__(
+        self, path: Path = DEFAULT_DB, *, read_only: bool = False, temporary_replay: bool = False
+    ):
         self.read_only = read_only
         path = Path(path)
+        self.temporary_replay = temporary_replay
+        if temporary_replay and (
+            path.resolve() == DEFAULT_DB.resolve()
+            or not path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+        ):
+            raise ValueError("replay requires an explicit temporary store")
         if read_only and path.exists():
             self.con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         else:
@@ -52,15 +62,21 @@ class StateStore:
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
             if tables:
-                if ("metadata",) not in tables or self.con.execute(
-                    "SELECT version FROM metadata"
-                ).fetchall() != [(1,)]:
+                versions = (
+                    self.con.execute("SELECT version FROM metadata").fetchall()
+                    if ("metadata",) in tables
+                    else []
+                )
+                if versions not in ([(1,)], [(2,)]):
                     raise ValueError("unsupported router state schema version")
             elif not read_only or not path.exists():
                 self.con.executescript(SCHEMA)
             else:
                 raise ValueError("unsupported router state schema version")
             self.con.execute("PRAGMA foreign_keys=ON")
+            if not read_only:
+                with self.transaction():
+                    upgrade(self.con)
         except (ValueError, sqlite3.Error):
             self.con.close()
             raise
