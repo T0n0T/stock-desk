@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Callable
+from typing import Literal
 
 from pydantic import Field, model_validator
 
@@ -55,6 +56,7 @@ class EvidencePackage(Frozen):
     available_on: dt.date
     recorded_at: dt.datetime
     content_hash: Identifier
+    purpose: Literal["source", "action_input"] = "source"
 
     @model_validator(mode="after")
     def consistent(self):
@@ -222,10 +224,39 @@ class InvestorRepository:
         return actions
 
     def packages(self, scope, as_of, ts_code=None) -> list[EvidencePackage]:
-        return [
+        packages = [
             EvidencePackage.model_validate_json(row)
             for row in self._rows("evidence_packages", scope, as_of, ts_code)
         ]
+        # Archived resolved inputs must never become active source facts.
+        return [package for package in packages if package.purpose == "source"]
+
+    def audit_context(self, scope, action_id, as_of) -> PolicyContext:
+        """Read the exact immutable input of a visible audit, independent of live state.
+
+        The deterministic sidecar alias is ``action-input:<action_id>``. It is
+        intentionally excluded from packages()/reference(), so a later action
+        cannot treat an archived account view as a fresh source package.
+        """
+        audits = [
+            audit for audit in self.actions(scope, as_of) if audit.action.action_id == action_id
+        ]
+        if len(audits) != 1:
+            raise ValueError("audit is not visible in this scope")
+        audit = audits[0]
+        packages = [
+            EvidencePackage.model_validate_json(row)
+            for row in self._rows("evidence_packages", scope, as_of, audit.action.ts_code)
+        ]
+        matches = [
+            package
+            for package in packages
+            if package.purpose == "action_input"
+            and package.source_refs == (f"action-input:{action_id}",)
+        ]
+        if len(matches) != 1:
+            raise ValueError("archived audit input is unavailable")
+        return matches[0].context
 
     def reference(self, ref, scope, stock, as_of):
         """Resolve exact same-scope, same-stock, business-and-availability-visible refs."""
@@ -431,10 +462,31 @@ class InvestorRepository:
             plan_invalidation=invalidation,
         )
 
-    def append_action(self, audit, *, idempotency_key, request, dry_run=False):
-        old = self.existing("action_audits", audit.action.scope, idempotency_key, request)
-        if old:
-            return ActionAudit.model_validate_json(old)
-        if not dry_run:
-            self._insert("action_audits", audit, idempotency_key, request)
-        return audit
+    def append_action(
+        self, audit, *, context: PolicyContext, idempotency_key, request, dry_run=False
+    ):
+        """Atomically archive the resolved context and append the recomputed audit."""
+        with self.store.transaction(write=not dry_run):
+            old = self.existing("action_audits", audit.action.scope, idempotency_key, request)
+            if old:
+                return ActionAudit.model_validate_json(old)
+            if context.scope != audit.action.scope or context.as_of != audit.action.as_of:
+                raise ValueError("audit context scope/date mismatch")
+            alias = f"action-input:{audit.action.action_id}"
+            archived_input = {"action_id": audit.action.action_id, "context": context}
+            package = EvidencePackage(
+                package_id=record_id("evidence", audit.action.scope, alias),
+                scope=audit.action.scope,
+                ts_code=audit.action.ts_code,
+                context=context,
+                source_refs=(alias,),
+                business_date=audit.action.as_of,
+                available_on=audit.recorded_at.date(),
+                recorded_at=audit.recorded_at,
+                content_hash=canonical_hash(archived_input),
+                purpose="action_input",
+            )
+            if not dry_run:
+                self._insert("evidence_packages", package, alias, archived_input)
+                self._insert("action_audits", audit, idempotency_key, request)
+            return audit

@@ -748,3 +748,64 @@ def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fiel
             assert resolved.account.cash == snapshot().cash
             assert resolved.account.position_known and resolved.account.has_position
             assert resolved.account.source_refs == ("ledger:actual", "ledger:held")
+
+
+def test_audit_archives_exact_context_before_host_state_changes_and_retries_reuse_it(tmp_path):
+    from qr.investor.policy import evaluate_action, get_policy
+    from qr.investor.store import InvestorRepository
+    from qr.investor.tools import InvestorTools
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        tools = toolkit(store)
+        repo = InvestorRepository(store)
+        audit = tools.record_action(CODE, "buy", "original", idempotency_key="a")
+        archived = repo.audit_context(tools.scope, audit.action.action_id, DAY)
+        assert not archived.account.cash_known
+        assert archived.account.paused is False
+        original_packages = store.con.execute("SELECT COUNT(*) FROM evidence_packages").fetchone()[
+            0
+        ]
+        assert original_packages == 1
+        store.import_snapshots([snapshot()])
+        paused = InvestorTools(definition(paused=True), DAY, store, clock=lambda: NOW)
+        current = repo.resolve_context(tools.scope, CODE, DAY, (), definition=paused.definition)
+        assert current.account.paused and current.account.cash_known
+        assert evaluate_action(audit.action, current, get_policy(tools.scope)) != audit.check
+        assert repo.audit_context(tools.scope, audit.action.action_id, DAY) == archived
+        assert evaluate_action(audit.action, archived, get_policy(tools.scope)) == audit.check
+        assert paused.record_action(CODE, "buy", "original", idempotency_key="a") == audit
+        assert (
+            store.con.execute("SELECT COUNT(*) FROM evidence_packages").fetchone()[0]
+            == original_packages
+        )
+        assert repo.packages(tools.scope, DAY) == []
+        with pytest.raises(ValueError, match="visible|scope"):
+            repo.audit_context(
+                tools.scope.model_copy(update={"account_id": "other"}), audit.action.action_id, DAY
+            )
+        with pytest.raises(ValueError, match="visible|archived|input"):
+            tools.check_action(
+                CODE,
+                "buy",
+                "do not reuse archive as facts",
+                source_refs=(f"action-input:{audit.action.action_id}",),
+                idempotency_key="reuse",
+            )
+
+
+def test_audit_and_archived_context_roll_back_together(tmp_path, monkeypatch):
+    from qr.investor.store import InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        insert = InvestorRepository._insert
+
+        def fail_audit(self, table, record, key, request):
+            if table == "action_audits":
+                raise ValueError("simulated audit failure")
+            return insert(self, table, record, key, request)
+
+        monkeypatch.setattr(InvestorRepository, "_insert", fail_audit)
+        with pytest.raises(ValueError, match="simulated"):
+            toolkit(store).record_action(CODE, "observe", "rollback", idempotency_key="a")
+        assert store.con.execute("SELECT COUNT(*) FROM evidence_packages").fetchone() == (0,)
+        assert store.con.execute("SELECT COUNT(*) FROM action_audits").fetchone() == (0,)

@@ -358,7 +358,11 @@ class InvestorTools:
                 supersedes_action_id=supersedes_action_id,
             )
             return self._repo.append_action(
-                audit, idempotency_key=idempotency_key, request=request, dry_run=dry_run
+                audit,
+                context=context,
+                idempotency_key=idempotency_key,
+                request=request,
+                dry_run=dry_run,
             )
 
     def check_action(
