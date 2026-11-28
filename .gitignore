@@ -19,3 +19,6 @@ data/llm_cache.sqlite
 
 # 财报缓存（运行时）
 data/fin_cache/
+
+# 回测产物
+data/backtests/
