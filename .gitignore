@@ -11,6 +11,8 @@ wheels/
 
 # 运行时产物
 data/runs/
+data/reports/
+data/router_state.sqlite3*
 data/*.parquet
 
 # 投资记忆与 LLM 缓存（运行时数据）

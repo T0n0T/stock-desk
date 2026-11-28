@@ -74,6 +74,8 @@ class PerformanceWindow(RouterModel):
     def ordered_dates(self):
         if self.start_date >= self.end_date:
             raise ValueError("window start must precede end")
+        if len(self.source_refs) != self.intervals + 1:
+            raise ValueError("window needs one source per NAV observation")
         return self
 
 
@@ -82,6 +84,12 @@ class InvestorStatus(RouterModel):
     as_of: Date
     reason: Text
     window: PerformanceWindow | None = None
+
+    @model_validator(mode="after")
+    def historical_window(self):
+        if self.window and self.window.end_date > self.as_of:
+            raise ValueError("status contains a future window")
+        return self
 
 
 class OptimizationProposal(RouterModel):
@@ -106,6 +114,23 @@ class OptimizationRequest(RouterModel):
     questions: tuple[Text, ...] = Field(min_length=1)
     proposal: OptimizationProposal | None = None
 
+    @model_validator(mode="after")
+    def consistent_request(self):
+        if self.window.end_date > self.created_on:
+            raise ValueError("request contains a future window")
+        if self.proposal and (
+            (
+                self.proposal.request_id,
+                self.proposal.investor,
+                self.proposal.account_id,
+                self.proposal.strategy_version,
+            )
+            != (self.request_id, self.investor, self.account_id, self.strategy_version)
+            or self.proposal.submitted_on < self.created_on
+        ):
+            raise ValueError("proposal does not match request identity/date")
+        return self
+
 
 class InvestorReport(RouterModel):
     definition: InvestorDefinition
@@ -119,3 +144,4 @@ class InvestorReport(RouterModel):
 class RouterReport(RouterModel):
     source_run: RunReport
     investors: tuple[InvestorReport, ...]
+    preview: bool = False

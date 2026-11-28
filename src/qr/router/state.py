@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
@@ -46,11 +47,23 @@ class StateStore:
             if not read_only:
                 path.parent.mkdir(parents=True, exist_ok=True)
             self.con = sqlite3.connect(":memory:" if read_only else str(path))
-            self.con.executescript(SCHEMA)
-        self.con.execute("PRAGMA foreign_keys=ON")
-        if self.con.execute("SELECT version FROM metadata").fetchall() != [(1,)]:
+        try:
+            tables = self.con.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            if tables:
+                if ("metadata",) not in tables or self.con.execute(
+                    "SELECT version FROM metadata"
+                ).fetchall() != [(1,)]:
+                    raise ValueError("unsupported router state schema version")
+            elif not read_only or not path.exists():
+                self.con.executescript(SCHEMA)
+            else:
+                raise ValueError("unsupported router state schema version")
+            self.con.execute("PRAGMA foreign_keys=ON")
+        except (ValueError, sqlite3.Error):
             self.con.close()
-            raise ValueError("unsupported router state schema version")
+            raise
 
     def __enter__(self):
         return self
@@ -62,30 +75,50 @@ class StateStore:
         if self.read_only:
             raise ValueError("read-only state store")
 
+    @contextmanager
+    def transaction(self, *, write: bool = True):
+        """Hold a consistent report view; serialize read-check-write operations."""
+        if write:
+            self._writable()
+        if self.con.in_transaction:
+            yield
+            return
+        self.con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        with self.con:
+            yield
+
     def import_snapshots(self, snapshots: list[PerformanceSnapshot]) -> int:
         self._writable()
         added = 0
-        with self.con:
+        with self.transaction():
             for s in snapshots:
-                key = (s.investor, s.account_id, s.strategy_version, s.source,
-                       s.trade_date.isoformat())
+                key = (
+                    s.investor,
+                    s.account_id,
+                    s.strategy_version,
+                    s.source,
+                    s.trade_date.isoformat(),
+                )
                 row = self.con.execute(
                     "SELECT payload FROM snapshots WHERE investor=? AND account=? AND version=? "
-                    "AND source=? AND day=?", key,
+                    "AND source=? AND day=?",
+                    key,
                 ).fetchone()
                 if row:
                     if PerformanceSnapshot.model_validate_json(row[0]) != s:
                         raise ValueError(f"snapshot conflict: {key}")
                     continue
-                self.con.execute("INSERT INTO snapshots VALUES (?,?,?,?,?,?)",
-                                 (*key, s.model_dump_json()))
+                self.con.execute(
+                    "INSERT INTO snapshots VALUES (?,?,?,?,?,?)", (*key, s.model_dump_json())
+                )
                 added += 1
         return added
 
     def snapshots(self, definition: InvestorDefinition, as_of: date) -> list[PerformanceSnapshot]:
         rows = self.con.execute(
             "SELECT payload FROM snapshots WHERE investor=? AND account=? AND version=? "
-            "AND source='paper' AND day<=? ORDER BY day", (*identity(definition), str(as_of)),
+            "AND source='paper' AND day<=? ORDER BY day",
+            (*identity(definition), str(as_of)),
         )
         return [PerformanceSnapshot.model_validate_json(r[0]) for r in rows]
 
@@ -100,9 +133,11 @@ class StateStore:
         for payload, proposal_day, proposal_json in rows:
             request = OptimizationRequest.model_validate_json(payload)
             if proposal_day and proposal_day <= str(as_of):
-                request = request.model_copy(update={
-                    "proposal": OptimizationProposal.model_validate_json(proposal_json),
-                })
+                request = request.model_copy(
+                    update={
+                        "proposal": OptimizationProposal.model_validate_json(proposal_json),
+                    }
+                )
             result.append(request)
         return result
 
@@ -112,28 +147,75 @@ class StateStore:
             raise ValueError(f"unknown optimization request: {request_id}")
         return OptimizationRequest.model_validate_json(row[0])
 
+    def create_request(self, request: OptimizationRequest) -> OptimizationRequest:
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM requests WHERE id=?", (request.request_id,)
+            ).fetchone()
+            if row:
+                existing = OptimizationRequest.model_validate_json(row[0])
+                if existing != request:
+                    raise ValueError("optimization request ID conflict")
+                return existing
+            future = self.con.execute(
+                "SELECT 1 FROM requests WHERE investor=? AND account=? AND version=? AND day>?",
+                (
+                    request.investor,
+                    request.account_id,
+                    request.strategy_version,
+                    str(request.created_on),
+                ),
+            ).fetchone()
+            if future:
+                raise ValueError("later review requests exist; replay history with --dry-run")
+            self.con.execute(
+                "INSERT INTO requests VALUES (?,?,?,?,?,?)",
+                (
+                    request.request_id,
+                    request.investor,
+                    request.account_id,
+                    request.strategy_version,
+                    str(request.created_on),
+                    request.model_dump_json(),
+                ),
+            )
+        return request
+
     def answer(self, proposal: OptimizationProposal):
         self._writable()
-        with self.con:
+        with self.transaction():
             request = self.request(proposal.request_id)
             if (proposal.investor, proposal.account_id, proposal.strategy_version) != (
-                request.investor, request.account_id, request.strategy_version
+                request.investor,
+                request.account_id,
+                request.strategy_version,
             ):
                 raise ValueError("proposal identity does not match request")
             if proposal.submitted_on < request.created_on:
                 raise ValueError("proposal precedes request")
-            old = self.con.execute("SELECT payload FROM proposals WHERE request_id=?",
-                                   (proposal.request_id,)).fetchone()
+            old = self.con.execute(
+                "SELECT payload FROM proposals WHERE request_id=?", (proposal.request_id,)
+            ).fetchone()
             if old:
                 if OptimizationProposal.model_validate_json(old[0]) != proposal:
                     raise ValueError("proposal conflict")
                 return
-            self.con.execute("INSERT INTO proposals VALUES (?,?,?)", (
-                proposal.request_id, str(proposal.submitted_on), proposal.model_dump_json(),
-            ))
+            self.con.execute(
+                "INSERT INTO proposals VALUES (?,?,?)",
+                (
+                    proposal.request_id,
+                    str(proposal.submitted_on),
+                    proposal.model_dump_json(),
+                ),
+            )
 
     def save_status(self, definition: InvestorDefinition, status: InvestorStatus):
-        self._writable()
-        self.con.execute("INSERT OR REPLACE INTO statuses VALUES (?,?,?,?,?)", (
-            *identity(definition), str(status.as_of), status.model_dump_json(),
-        ))
+        with self.transaction():
+            self.con.execute(
+                "INSERT OR REPLACE INTO statuses VALUES (?,?,?,?,?)",
+                (
+                    *identity(definition),
+                    str(status.as_of),
+                    status.model_dump_json(),
+                ),
+            )

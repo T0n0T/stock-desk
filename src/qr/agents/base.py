@@ -55,14 +55,20 @@ class InvestorWorker(abc.ABC):
     display_name: ClassVar[str] = ""
     #: 该投资人关注的核心维度，用于报告分组
     focus: ClassVar[str] = ""
+    #: 策略规则变更后显式升级；账户收益按版本隔离。
+    strategy_version: ClassVar[str] = "1"
+    strategy_mode: ClassVar[str] = "persona"
     #: 使用哪个候选池（见 qr.factors.pools.POOLS），决定证据字段结构
     pool: ClassVar[str] = "momentum"
     #: 决策层用的模型（必须带 opencode-go/ 前缀才走套餐额度）
     model: ClassVar[str] = "opencode-go/deepseek-v4.1-flash"
 
-    def __init__(self, llm=None, budget: Budget | None = None) -> None:
+    def __init__(
+        self, llm=None, budget: Budget | None = None, *, write_memory: bool = True
+    ) -> None:
         self.llm = llm
         self.budget = budget or Budget()
+        self.write_memory = write_memory
 
     # ── 人格文件 ──
     def _persona_file(self, kind: str) -> str:
@@ -76,7 +82,8 @@ class InvestorWorker(abc.ABC):
             # 这是最隐蔽的失效：不报错、结果看着正常，但人格已经没了。
             warnings.warn(
                 f"{self.name} 缺少人格文件 {p}，该投资人将以无人格状态运行",
-                RuntimeWarning, stacklevel=2,
+                RuntimeWarning,
+                stacklevel=2,
             )
             return ""
         text = p.read_text(encoding="utf-8")

@@ -1,15 +1,16 @@
 """CLI 入口。
 
-    python -m qr.cli daily              # 跑最新交易日的每日信号
-    python -m qr.cli daily --date 2026-11-27
-    python -m qr.cli backtest --date 2026-11-27 --top 10
-    python -m qr.cli investors          # 列出已注册投资人插槽
+python -m qr.cli daily              # 跑最新交易日的每日信号
+python -m qr.cli daily --date 2026-11-27
+python -m qr.cli backtest --date 2026-11-27 --top 10
+python -m qr.cli investors          # 列出已注册投资人插槽
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import sqlite3
 import sys
 
 from qr.agents.base import all_investors
@@ -23,29 +24,66 @@ def _parse_date(s: str | None) -> dt.date | None:
 
 
 def cmd_daily(args: argparse.Namespace) -> int:
-    report = run_daily_signal(_parse_date(args.date), top_n=args.top_n,
-                              min_gain=args.min_gain, write=not args.dry_run,
-                              use_llm=not args.no_llm,
-                              max_llm_calls=args.max_llm_calls)
-    print(f"交易日 {report.trade_date}  状态 {report.status.value}")
-    print(f"决策 {len(report.decisions)} 条  错误 {len(report.errors)} 条")
-    if report.errors:
-        for e in report.errors:
-            print(f"  ! {e}")
-    if not args.dry_run:
-        print(f"已落盘: data/runs/")
-    counters: dict[str, int] = {}
-    for d in report.decisions:
-        counters[d.stance.value] = counters.get(d.stance.value, 0) + 1
-    print("观点分布:", counters)
-    return 0 if report.status.value != "failed" else 1
+    definitions = None
+    if args.investors_file:
+        from qr.router.commands import read_list
+        from qr.router.models import InvestorDefinition
+        from qr.router.summary import builtin_definitions
+
+        definitions = read_list(args.investors_file, InvestorDefinition)
+        configured = {d.investor: d for d in definitions}
+        if len(configured) != len(definitions):
+            raise ValueError("daily investor definitions contain duplicates")
+        live_definitions = builtin_definitions()
+        live_names = {d.investor for d in live_definitions}
+        configured_names = set(configured)
+        if configured_names != live_names:
+            missing = sorted(live_names - configured_names)
+            extra = sorted(configured_names - live_names)
+            details = []
+            if missing:
+                details.append(f"missing={','.join(missing)}")
+            if extra:
+                details.append(f"unknown={','.join(extra)}")
+            raise ValueError(
+                "daily investor definitions must match live workers (" + "; ".join(details) + ")"
+            )
+        for live in live_definitions:
+            selected = configured[live.investor]
+            if selected.strategy_version != live.strategy_version or selected.mode != live.mode:
+                raise ValueError(
+                    f"investor {live.investor} config does not match live worker "
+                    f"(worker version={live.strategy_version}, mode={live.mode})"
+                )
+    report = run_daily_signal(
+        _parse_date(args.date),
+        top_n=args.top_n,
+        min_gain=args.min_gain,
+        write=not args.dry_run,
+        use_llm=not args.no_llm,
+        max_llm_calls=args.max_llm_calls,
+    )
+    if args.format == "markdown":
+        print(f"交易日 {report.trade_date}  状态 {report.status.value}")
+        print(f"决策 {len(report.decisions)} 条  错误 {len(report.errors)} 条")
+        if report.errors:
+            for e in report.errors:
+                print(f"  ! {e}")
+        if not args.dry_run:
+            print("已落盘: data/runs/")
+        counters: dict[str, int] = {}
+        for d in report.decisions:
+            counters[d.stance.value] = counters.get(d.stance.value, 0) + 1
+        print("观点分布:", counters)
+    from qr.router.commands import summarize_run
+
+    return summarize_run(report, args, definitions=definitions)
 
 
 def cmd_backtest(args: argparse.Namespace) -> int:
     with sc.connect() as con:
         day = sc.latest_trade_date(con, _parse_date(args.date))
-        screened = sc.momentum_screen(con, day, lookback=20,
-                                      min_gain=args.min_gain, top_n=args.top)
+        screened = sc.momentum_screen(con, day, lookback=20, min_gain=args.min_gain, top_n=args.top)
     syms = screened["ts_code"].to_list()
     start = day - dt.timedelta(days=args.days)
     print(f"候选 {len(syms)} 只，回测区间 {start} ~ {day}")
@@ -56,13 +94,15 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_investors(_: argparse.Namespace) -> int:
-    from qr.agents.base import all_investors
 
     bad = 0
     for w in all_investors():
         h = w.persona_health()
-        mark = "" if all(h.values()) else "  ⚠ 缺少 " + ",".join(
-            k.upper() for k, ok in h.items() if not ok)
+        mark = (
+            ""
+            if all(h.values())
+            else "  ⚠ 缺少 " + ",".join(k.upper() for k, ok in h.items() if not ok)
+        )
         bad += 0 if all(h.values()) else 1
         print(f"{w.name:16s} {w.display_name:10s} 关注: {w.focus}  [池 {w.pool}]{mark}")
     if bad:
@@ -97,7 +137,9 @@ def cmd_reflect(args: argparse.Namespace) -> int:
                 print(f"{inv} / {code}: 判定 {s['judged']} 条，其中判错 {len(wrong)} 条")
                 for r in wrong:
                     ret = f"{r.actual_return:+.2%}" if r.actual_return is not None else "N/A"
-                    print(f"  {r.entry.trade_date} {r.entry.stance} 信心{r.entry.conviction} → {ret}")
+                    print(
+                        f"  {r.entry.trade_date} {r.entry.stance} 信心{r.entry.conviction} → {ret}"
+                    )
                     if r.lesson:
                         print(f"    {r.lesson[:120]}")
     print()
@@ -124,6 +166,8 @@ def cmd_sentiment(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from qr.router.commands import register_commands, report_options
+
     p = argparse.ArgumentParser(prog="qr", description="A股量化投研系统")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -131,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--date", help="基准日 YYYY-MM-DD，缺省取最新有数据交易日")
     d.add_argument("--top-n", type=int, default=10)
     d.add_argument("--min-gain", type=float, default=0.15)
-    d.add_argument("--dry-run", action="store_true", help="不落盘")
+    report_options(d)
     d.add_argument("--no-llm", action="store_true", help="全部走规则兜底（零成本、可复现）")
     d.add_argument("--max-llm-calls", type=int, default=60, help="LLM 调用硬上限")
     d.set_defaults(func=cmd_daily)
@@ -158,8 +202,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--days", type=int, default=14, help="回溯天数")
     s.set_defaults(func=cmd_sentiment)
 
+    register_commands(sub)
+
     args = p.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (ValueError, OSError, sqlite3.Error) as e:
+        print(f"错误：{e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

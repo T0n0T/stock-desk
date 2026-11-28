@@ -1,0 +1,164 @@
+# 顶层 router 与投资人状态
+
+设计背景见 [已批准设计](superpowers/specs/2026-11-29-investor-router-design.md)。
+顶层汇总通过 `qr.cli daily` 随日运行生成，也可离线读取历史 JSON。
+采用 Python/Pydantic + SQLite，行情与回测继续使用已有 DuckDB/akquant，无新增依赖。
+
+## 命令
+
+在仓库根目录运行：
+
+```bash
+PYTHONPATH=src .venv/bin/python -m qr.cli daily --no-llm
+PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run data/runs/2026-11-27_daily-3c9e4e89075e.json
+PYTHONPATH=src .venv/bin/python -m qr.cli performance-import data/nav.json
+PYTHONPATH=src .venv/bin/python -m qr.cli review-prompt review-ID
+PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
+```
+
+`router-report` 与 `daily` 均支持 `--format json`、`--investors-file`、`--plans-file`、
+`--state-db`、`--output-dir`、`--dry-run`。默认 Markdown，落盘同时包含 JSON 和 Markdown。
+`--format json` 的标准输出为单个 JSON 文档。状态库默认 `data/router_state.sqlite3`，产物在
+`data/reports/<日期>_<run_id摘要>.{json,md}`，保留原 `data/runs/` 和 RunReport schema v1。
+
+`router-report --dry-run` 只读状态库、不创建状态库或产物；可能显示尚未落盘的预览追问。
+`daily --dry-run` 同样不落运行记录/记忆/汇总状态，但取数和 LLM 客户端仍可能更新自己的缓存；
+离线只读回放应使用 `router-report --dry-run`。同一运行重新汇总会覆盖其汇总文件，原始运行不变。
+
+## 收益快照
+
+`performance-import` 接收 JSON 数组，例如 `data/nav.json`：
+
+```json
+[
+  {
+    "investor": "buffett",
+    "strategy_version": "1",
+    "account_id": "buffett-paper",
+    "trade_date": "2026-11-27",
+    "unit_nav": 0.98,
+    "cash": 50000,
+    "equity": 98000,
+    "source": "paper",
+    "source_ref": "paper-ledger:2026-11-27"
+  }
+]
+```
+
+这是格式示例，不是本项目真实账户表现。`unit_nav` 必须由账本提供者处理出入金后计算；
+收益为窗口终点单位净值 / 起点单位净值 - 1。现金与总权益仅展示，当前命令不推算成交或账户资金。
+同一投资人/账户/版本/来源/日期重复导入同值为幂等，冲突会拒绝整个导入批次。
+回测记录可标记 `source: backtest`，只归档，不参与模拟盘状态。
+
+## 投资人配置
+
+内置定义使用注册投资人、`strategy_version = "1"`、`mode = "persona"`，账户为
+`buffett-paper` 和 `weak_to_strong-paper`。策略规则修改后应显式升级版本，收益从新版本重新积累。
+旧 RunReport 没有策略版本元数据；离线汇总使用传入定义的版本，无法从历史 JSON 自动推断版本。
+重放旧版本时必须提供当时的投资人定义，不能把当前定义当成历史版本证明。
+
+实时 `daily` 要求配置恰好覆盖所有已注册 worker，且模式与策略版本与 worker 的声明一致；
+重复、缺失、未知身份或版本/模式错配会在取数与 LLM 调用前拒绝。账户、展示名称和复盘阈值可配置。
+历史 `router-report` 可显式传入当时的定义，包括尚未注册的严格规则投资人；该命令只做汇总。
+
+`--investors-file investors.json` **替代**内置列表，需覆盖原运行中的每位投资人，例如：
+
+```json
+[
+  {
+    "investor": "buffett",
+    "display_name": "巴菲特",
+    "mode": "persona",
+    "strategy_version": "1",
+    "account_id": "buffett-paper",
+    "review_policy": {
+      "window_size": 20,
+      "max_window_days": 45,
+      "return_threshold": 0,
+      "cooldown_days": 20
+    },
+    "paused": false
+  },
+  {
+    "investor": "weak_to_strong",
+    "display_name": "炒股养家（弱转强）",
+    "mode": "persona",
+    "strategy_version": "1",
+    "account_id": "weak_to_strong-paper"
+  }
+]
+```
+
+未来量化投资人可增加 `investor: stock_select`、`mode: strict_rules`、独立账户和规则版本。
+此处定义其状态/汇总边界，不会自动安装或执行 stock-select。更长观察窗口需要相应增大 `max_window_days`。
+
+## 状态与追问
+
+默认要求 21 个快照、20 个估值间隔，窗口跨度不超过 45 个自然日，**最新快照必须等于报告日期**。
+仅使用同投资人/账户/版本的模拟盘快照，忽略未来日期及回测来源。
+
+| 状态 | 含义 |
+|---|---|
+| `insufficient_data` | 样本不足、窗口过长、缺报告日净值或起点净值为零 |
+| `healthy` | 窗口收益达到配置的复盘阈值，不表示策略已被统计验证 |
+| `needs_review` | 窗口收益严格低于阈值，向对应投资人发起优化追问 |
+| `paused` | 来自投资人配置的显式暂停，不因亏损自动停用 |
+
+未回答请求持续复用；回答后默认冷却 20 个自然日，到期且仍低收益才创建新请求。
+即使冷却期为 0，同一身份同一业务日也最多产生一条。历史查询隐藏未来请求与未来回答。
+已有较晚日期请求时，不允许补写更早的新请求，避免出现重复待办；这种回放使用 `--dry-run`。
+
+顶层 agent 按 [investor-router skill](../skills/investor-router/SKILL.md) 将 `review-prompt` 输出、
+来源窗口和原运行交给对应投资人。人格投资人加载其 `SOUL.md` / `SKILL.md`；严格规则投资人依对应版本规则复盘。
+请求本身不保存 mode，转交时使用对应业务日期的投资人配置映射。未知 worker 保留待办并报告缺失。
+CLI 只导出问题和记录回答，不自动调用 LLM 或改策略。
+
+回复 `proposal.json` 示例（用真实请求替换 `request_id`、身份和日期）：
+
+```json
+{
+  "request_id": "review-ID",
+  "investor": "buffett",
+  "strategy_version": "1",
+  "account_id": "buffett-paper",
+  "submitted_on": "2026-11-29",
+  "analysis": "先核对净值来源，再区分持有期波动与策略假设偏差。",
+  "changes": ["把持有期调整作为待验证候选"],
+  "validation_plan": "使用该版本当时可用数据进行滚动与留出验证，比较回撤和收益分布。"
+}
+```
+
+同一回答重复导入为幂等，冲突回答拒绝；回答业务日期不得早于请求日期。
+提案只记录原因、候选和验证方案，关闭追问；不自动修改投资人策略、人格文件或版本。
+
+## 每日条件预案
+
+`--plans-file plans.json` 接收数组，示例：
+
+```json
+[
+  {
+    "investor": "buffett",
+    "strategy_version": "1",
+    "trade_date": "2026-11-27",
+    "run_id": "daily-3c9e4e89075e",
+    "ts_code": "600519.SH",
+    "observation_conditions": ["核对报告日可用财报是否满足既定门槛"],
+    "invalidation_conditions": ["关键财务证据缺失或不满足既定门槛"]
+  }
+]
+```
+
+示例仅说明输入格式；实际条件由投资人明确提供。预案的投资人、版本、日期和 run_id 必须匹配汇总输入。
+没有预案时展示“尚未提供条件预案”，`bullish` 不会自动转换为交易动作。
+Markdown 与 JSON 消费同一个 `RouterReport`；原始数据引用、模型知识、LLM/降级标记及错误保留。
+
+## 当前边界与验证
+
+目前没有模拟撮合/账本、操作记录闭环、出入金处理、快照自动生成、独立研究 worker 编排、策略优化自动应用、
+定时运行或外部推送。现有组合回测尚未纳入弱转强情绪/题材闸门，旧回测不能直接评估当前策略收益。
+
+运行测试：`.venv/bin/python -m pytest tests/ -q`。新增用例使用临时 SQLite 和人工样本验证行为；
+人工样本不会导入默认账户库。真实历史运行的汇总保留样本不足，不编造投资人收益。
+
+本次验证结果：129 个测试通过，另有 3 个来自 `akquant` 的既有 Pandas 弃用警告。新增 router 契约、状态、汇总、展示、CLI 和测试文件的 Ruff 检查通过；旧 daily/策略 worker 保留 11 个基线 lint 提示，未在本阶段改写策略逻辑。

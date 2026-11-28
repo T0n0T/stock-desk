@@ -2,7 +2,7 @@
 
 A股量化投研系统。router 编排 + 分析/决策/回测三层，数据源分层接入，投资人 = 人格 + 战法 + 记忆。
 
-> **详细文档在 [`docs/`](docs/README.md)：现状 / 路线图 / 目标形态。**
+> **详细文档在 [`docs/`](docs/README.md)：现状 / 路线图 / 目标形态 / router 操作。**
 > 本文只保留快速上手与核心设计，细节以 docs 为准。
 
 ## 快速开始
@@ -16,9 +16,15 @@ PYTHONPATH=src .venv/bin/python -m qr.cli investors        # 列出投资人插�
 PYTHONPATH=src .venv/bin/python -m qr.cli daily --top-n 3  # 生成每日信号
 PYTHONPATH=src .venv/bin/python -m qr.cli reflect          # 复盘历史判断
 PYTHONPATH=src .venv/bin/python -m qr.cli sentiment 600519.SH --days 30
+PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run data/runs/2026-11-27_daily-3c9e4e89075e.json
 
-PYTHONPATH=src .venv/bin/python -m pytest tests/ -q        # 91 项测试
+PYTHONPATH=src .venv/bin/python -m pytest tests/ -q
 ```
+
+顶层汇总现已包含两位投资人的条件预案、独立账户快照、收益状态与优化追问。
+默认最近 20 个估值间隔收益为负时追问对应投资人；没有报告日模拟盘净值则显示样本不足。
+净值导入、投资人配置和提案回填见 [router 使用说明](docs/04-router与投资人状态.md)，
+agent 工作流见 [investor-router skill](skills/investor-router/SKILL.md)。
 
 ## 整体结构
 
@@ -46,7 +52,14 @@ qr/
 │   └── personas/*.md       soul（我是谁）+ skill（怎么做）
 │
 ├── llm/                    薄客户端（~200行）+ 内容寻址缓存
-├── router/daily.py         编排：取池→装配证据→派发→校验→落盘
+├── router/
+│   ├── daily.py            编排：取池→装配证据→派发→校验→落盘
+│   ├── models.py           投资人/预案/账户/状态/追问/汇总契约
+│   ├── state.py            SQLite 净值、状态与追问/提案
+│   ├── health.py           同账户同版本模拟盘收益评估
+│   ├── summary.py          顶层汇总与定向复盘
+│   ├── display.py          DisplaySkill 抽象 + Markdown/JSON
+│   └── commands.py         report/import/prompt/answer CLI
 └── backtest/
     ├── engine.py           akquant 精算（≤300 只硬上限）
     └── portfolio.py        组合回测（统一起始资金、逐日推进、T+1开盘成交）
@@ -146,6 +159,8 @@ class MyInvestor(InvestorWorker):
     name = "my_investor"
     display_name = "我的策略"
     focus = "关注什么"
+    strategy_version = "1"   # 规则变化后显式升级
+    strategy_mode = "persona"  # 严格遵循规则时使用 strict_rules
     pool = "momentum"          # 或 broken_limit_up
 
     def judge(self, candidate: Candidate) -> Decision:
@@ -166,7 +181,8 @@ class MyInvestor(InvestorWorker):
 - **无批量历史入口**：只能一天一天跑 `daily`，无法重放区间
 - **无可执行信号落盘**：`data/runs/` 存的是判断，不是 `{代码,动作,价格,止损}`
 - **无自动调度**：`src/qr/jobs/__init__.py` 是 0 行空文件
-- **router 无人格/skill**：目前是硬编码 for 循环，不是智能体（是否需要待评估）
+- **账户闭环待接入**：已有净值导入、收益状态与复盘提案；尚无模拟撮合和账本生成
+- **研究 worker 待独立编排**：汇总支持 `RunReport.briefs`，日运行尚未生产独立研究摘要
 
 **数据层**
 

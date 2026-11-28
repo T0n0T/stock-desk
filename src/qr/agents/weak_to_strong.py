@@ -214,10 +214,17 @@ class WeakToStrongInvestor(InvestorWorker):
             llm_called=True,
             degraded_reason=None,
         )
-        remember(MemoryEntry(
-            investor=self.name, ts_code=d.ts_code, trade_date=d.trade_date,
-            stance=d.stance.value, conviction=d.conviction, thesis=d.thesis,
-        ))
+        if self.write_memory:
+            remember(
+                MemoryEntry(
+                    investor=self.name,
+                    ts_code=d.ts_code,
+                    trade_date=d.trade_date,
+                    stance=d.stance.value,
+                    conviction=d.conviction,
+                    thesis=d.thesis,
+                )
+            )
         return d
 
     def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:

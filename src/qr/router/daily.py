@@ -224,7 +224,7 @@ def run_daily_signal(
 
     decisions: list[Decision] = []
     errors: list[str] = []
-    for worker in all_investors(llm=llm, budget=budget):
+    for worker in all_investors(llm=llm, budget=budget, write_memory=write):
         for cand in pools_by_agent.get(worker.name, []):
             try:
                 decisions.append(worker.judge(cand))
