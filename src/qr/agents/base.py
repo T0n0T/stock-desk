@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import abc
+import warnings
 from pathlib import Path
 from typing import ClassVar
 
@@ -41,8 +42,8 @@ class InvestorWorker(abc.ABC):
 
     三层人格
     --------
-    * ``soul``   — 我是谁、怎么想问题、怎么说（personas/<name>.soul.md）
-    * ``skill``  — 分析流程与纪律（personas/<name>.skill.md）
+    * ``soul``   — 我是谁、怎么想问题、怎么说（personas/<name>/SOUL.md）
+    * ``skill``  — 分析流程与纪律（personas/<name>/SKILL.md）
     * ``memory`` — 我在这只票上的历史判断（qr.agents.memory）
 
     三者拼成 system prompt。**soul 和 skill 是文件，改人格不用改代码。**
@@ -65,8 +66,18 @@ class InvestorWorker(abc.ABC):
 
     # ── 人格文件 ──
     def _persona_file(self, kind: str) -> str:
-        p = PERSONA_DIR / f"{self.name}.{kind}.md"
+        """读 ``personas/<name>/SOUL.md`` 或 ``SKILL.md``。
+
+        目录按投资人名组织，便于一个投资人扩展出多个文件（如 references/）。
+        """
+        p = PERSONA_DIR / self.name / f"{kind.upper()}.md"
         if not p.exists():
+            # 文件缺失时人格会退化成只剩硬约束，模型变成通用助手——
+            # 这是最隐蔽的失效：不报错、结果看着正常，但人格已经没了。
+            warnings.warn(
+                f"{self.name} 缺少人格文件 {p}，该投资人将以无人格状态运行",
+                RuntimeWarning, stacklevel=2,
+            )
             return ""
         text = p.read_text(encoding="utf-8")
         # 去掉 YAML frontmatter，只把正文给模型
@@ -75,6 +86,13 @@ class InvestorWorker(abc.ABC):
             if len(parts) >= 3:
                 text = parts[2]
         return text.strip()
+
+    def persona_health(self) -> dict[str, bool]:
+        """人格文件完整性。供 CLI/测试检查，避免静默退化。"""
+        return {
+            kind: (PERSONA_DIR / self.name / f"{kind.upper()}.md").exists()
+            for kind in ("soul", "skill")
+        }
 
     def build_system_prompt(self) -> str:
         soul = self._persona_file("soul")

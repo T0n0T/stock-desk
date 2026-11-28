@@ -56,8 +56,18 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_investors(_: argparse.Namespace) -> int:
+    from qr.agents.base import all_investors
+
+    bad = 0
     for w in all_investors():
-        print(f"{w.name:16s} {w.display_name:10s} 关注: {w.focus}  [池 {w.pool}]")
+        h = w.persona_health()
+        mark = "" if all(h.values()) else "  ⚠ 缺少 " + ",".join(
+            k.upper() for k, ok in h.items() if not ok)
+        bad += 0 if all(h.values()) else 1
+        print(f"{w.name:16s} {w.display_name:10s} 关注: {w.focus}  [池 {w.pool}]{mark}")
+    if bad:
+        print(f"\n{bad} 个投资人的人格文件不完整，会以无人格状态运行。")
+        return 1
     return 0
 
 
