@@ -193,13 +193,13 @@ def run_daily_signal(
             ctx_base["cycle_evidence"] = []
             ctx_base["cycle_phase"] = None
 
-        # 题材主线：取 T+0（观察日往前 2 个交易日）的涨停题材标签。
-        # 断板日不在涨停池，取不到标签，所以必须用 T+0 那一天。
+        # 题材主线：主线排行用**观察日**（此刻市场的主线），
+        # 个股题材标签用 **T+0**（断板日不在涨停池，取不到 lu_desc）。
         from qr.factors import themes as th
 
         t0_day = sc.prev_trade_date(con, trade_date, 2)
         ctx_base["themes"] = {}
-        ctx_base["mainline"] = th.market_mainline(con, t0_day)
+        ctx_base["mainline"] = th.market_mainline(con, trade_date)
         # 每个投资人用自己的池子——选股逻辑不同，池子不能共用一个
         pools_by_agent: dict[str, list[Candidate]] = {}
         for worker in all_investors():
@@ -208,10 +208,12 @@ def run_daily_signal(
                                     top_n=top_n, min_gain=min_gain)
             except TypeError:  # 该池不接受 min_gain
                 df = pools.pool_for(worker.name, con, trade_date, top_n=top_n)
-            # 断板池：为每只候选算题材归属（用 T+0 那天的标签）
+            # 断板池：为每只候选算题材归属
+            # tag_day=T+0（只有涨停那天才有题材标签）
+            # rank_day=观察日（养家问的是"此刻"的主线）
             if worker.pool == "broken_limit_up" and not df.is_empty():
                 for code in df["ts_code"].to_list():
-                    info = th.assess(con, t0_day, code)
+                    info = th.assess(con, t0_day, code, rank_day=trade_date)
                     if info is not None:
                         ctx_base["themes"][code] = info
             pools_by_agent[worker.name] = [

@@ -81,8 +81,9 @@ def test_no_future_reports():
 
 
 def test_split_tags_removes_noise():
+    """噪音剔除 + 同义归并要同时生效。"""
     tags = th._split_tags("算力+存储新品+战略合作+回购")
-    assert "算力" in tags
+    assert "算力租赁" in tags, f"算力应归并为算力租赁，实际 {tags}"
     assert "战略合作" not in tags, "噪音标签应被剔除"
     assert "回购" not in tags
 
@@ -111,3 +112,123 @@ def test_not_in_limit_pool_returns_none(con):
     else:
         # 若该票恰在涨停池，至少结构完整
         assert isinstance(info.is_mainline, bool)
+
+
+def test_synonym_normalization():
+    """同义写法必须归并，否则同一题材会算成多个独立题材。"""
+    assert th.normalize("机器人") == "人形机器人"
+    assert th.normalize("机器人概念") == "人形机器人"
+    assert th.normalize("算力") == "算力租赁"
+    assert th.normalize("AI算力") == "算力租赁"
+    assert th.normalize("央企") == "国企改革"
+    assert th.normalize("某个没见过的题材") == "某个没见过的题材"
+
+
+def test_perf_events_excluded():
+    """业绩类时间性事件必须剔除——一年 1,676 条，是最大假主线源。"""
+    tags = th._split_tags("一季报增长+三季报增长+中报预增+业绩预增")
+    assert tags == (), f"业绩事件不该成为题材: {tags}"
+
+
+def test_split_dedupes_after_normalize():
+    """同义标签归并后必须去重。"""
+    tags = th._split_tags("机器人+人形机器人+机器人概念")
+    assert tags == ("人形机器人",), f"应归并去重，实际 {tags}"
+
+
+def test_tag_day_and_rank_day_are_separate(con):
+    """题材标签取 T+0，主线排行取观察日——这两个日期不能混。
+
+    早期版本两者都用 T+0：2026-11-25 只有 30 家涨停，
+    主线排行变成"流感 6 家、国企改革 5 家"，
+    而 11-27（422 家涨停）的主线是人形机器人 56 家。
+    混用会让"是否在主线"的判定完全失真。
+    """
+    obs = dt.date(2026, 11, 27)
+    t0 = sc.prev_trade_date(con, obs, 2)
+    assert t0 != obs, "T+0 与观察日必须不同"
+
+    rank_obs = th.main_themes(con, obs)
+    rank_t0 = th.main_themes(con, t0)
+    assert rank_obs, "观察日应有主线"
+    if rank_t0:
+        assert rank_obs[0][1] > rank_t0[0][1], "观察日最强题材应远大于 T+0"
+
+    # 找一个真实的日期敏感案例：301089 标签含"流感"，在 T+0 是主线，
+    # 到观察日就退出了主线——这正是两个日期不能混的证据。
+    a = th.assess(con, t0, "301089.SZ", rank_day=obs)
+    b = th.assess(con, t0, "301089.SZ", rank_day=t0)
+    assert a is not None and b is not None, "T+0 应能取到题材标签"
+    assert a.tags == b.tags, "标签取 T+0，不该随 rank_day 变"
+    assert b.is_mainline is True, "流感在 T+0 那天是主线"
+    assert a.is_mainline is False, "流感到观察日已退出主线"
+    assert a.is_mainline != b.is_mainline, "混用日期会让判定反转"
+
+
+def test_relative_threshold_limits_mainline_count(con):
+    """火爆行情里主线数量必须受相对阈值约束。
+
+    2026-11-27 有 422 家涨停，纯绝对阈值（≥5家）会筛出 23 个"主线"，
+    等于没有主线，"只做主线"被稀释成"什么都能做"。
+    """
+    day = dt.date(2026, 11, 27)
+    ranked = th.main_themes(con, day)
+    counts = th.theme_counts(con, day)
+    top = max(counts.values())
+    assert len(ranked) < 15, f"主线过多（{len(ranked)} 个），相对阈值失效"
+    assert ranked[0][0] == "人形机器人", "最强题材应排第一"
+    # 门槛必须随最强题材抬升
+    assert len(ranked) < len([1 for v in counts.values() if v >= th.MIN_THEME_HITS])
+
+
+def test_quiet_market_uses_absolute_floor(con):
+    """清淡行情里绝对下限生效，不能让 1 家也算主线。"""
+    day = dt.date(2026, 11, 25)
+    ranked = th.main_themes(con, day)
+    assert all(n >= th.MIN_THEME_HITS for _, n in ranked), (
+        "清淡行情里不该出现低于绝对下限的题材"
+    )
+
+
+def test_theme_gate_blocks_non_mainline():
+    """不在主线必须硬 pass，且不进 LLM。"""
+    from qr.agents.base import get_investor
+    from qr.contracts import Candidate, DbEvidence, MarketContext, Security
+
+    ctx = MarketContext(
+        trade_date=dt.date(2026, 11, 27), universe_size=5000,
+        db_evidence=(
+            DbEvidence(table="stock_limit_list_ths", field="theme_is_mainline",
+                       value=False, trade_date=dt.date(2026, 11, 27), note=""),
+            DbEvidence(table="stock_limit_list_ths", field="theme_tags",
+                       value="饲料主业+养殖业", trade_date=dt.date(2026, 11, 27),
+                       note=""),
+            DbEvidence(table="stock_limit_list_ths", field="theme_top5",
+                       value="人形机器人(56家)、算力租赁(55家)",
+                       trade_date=dt.date(2026, 11, 27), note=""),
+        ),
+        filter_hits=(),
+    )
+    cand = Candidate(security=Security(ts_code="000702.SZ", name="测试"),
+                     score=1.0, context=ctx)
+    w = get_investor("weak_to_strong", llm=None)
+    d = w.judge(cand)
+    assert d.stance.value == "pass"
+    assert d.llm_called is False
+    assert "不在主线" in d.thesis
+
+
+def test_theme_gate_missing_data_does_not_block():
+    """题材数据缺失时不该误杀。"""
+    from qr.agents.base import get_investor
+    from qr.contracts import Candidate, MarketContext, Security
+
+    ctx = MarketContext(
+        trade_date=dt.date(2026, 11, 27), universe_size=5000,
+        db_evidence=(), filter_hits=(),
+    )
+    cand = Candidate(security=Security(ts_code="000001.SZ", name="测试"),
+                     score=1.0, context=ctx)
+    w = get_investor("weak_to_strong", llm=None)
+    d = w.judge(cand)
+    assert "不在主线" not in d.thesis

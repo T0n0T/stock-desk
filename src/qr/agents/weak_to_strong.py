@@ -56,6 +56,11 @@ class WeakToStrongInvestor(InvestorWorker):
         if cycle_gate is not None:
             return cycle_gate
 
+        # 题材主线闸门：养家"只做主线"，无合力不做
+        theme_gate = self._theme_gate(candidate)
+        if theme_gate is not None:
+            return theme_gate
+
         gate = self._time_axis_gate(candidate)
         if gate is not None:
             return gate
@@ -100,6 +105,62 @@ class WeakToStrongInvestor(InvestorWorker):
                 degraded_reason=None,
             )
         return None
+
+    def _theme_gate(self, candidate: Candidate) -> Decision | None:
+        """题材主线硬闸门：不在主线直接 pass，不进 LLM。
+
+        为什么做成硬闸门
+        -------------
+        养家的"只做主线"不是建议，是前提。不在主线的票没有资金合力，
+        形态再完美也接不住——这是战法的第一性，不是可调权重。
+        早期版本只写在提示词里让模型自己权衡，结果模型会拿"5日线贴线"
+        去抵消"不在主线"，等于用个股形态给错误环境找理由。
+
+        三种情形必须区分
+        -------------
+        * 当天有主线，该股不在主线 → **硬 pass**
+        * 当天完全没有主线（涨停稀少，市场无合力）→ **硬 pass**，
+          理由不同：不是这只票不行，是市场没给出主线
+        * 取不到该股题材标签（数据缺失）→ 不拦，交给后续流程，
+          避免因为数据问题误杀
+
+        误杀风险已经通过同义词归并解决（人形机器人/机器人/机器人概念
+        合并成一类），否则同一题材不同写法会导致漏判。
+        """
+        ctx = candidate.context
+        ev = {e.field: e.value for e in ctx.db_evidence}
+        is_main = ev.get("theme_is_mainline")
+        if is_main is None:
+            return None  # 无题材数据，不拦
+
+        top5 = ev.get("theme_top5")
+        tags = ev.get("theme_tags")
+        if is_main is True:
+            return None
+
+        if not top5:
+            # 当天没有任何题材达到主线门槛 → 市场没给合力
+            return Decision(
+                agent=self.name, ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                thesis=(
+                    "当日市场没有形成主线题材（无题材达到涨停家数门槛），"
+                    "没有资金合力，断板反包缺乏承接基础。养家的规矩："
+                    "没主线就不做。"
+                ),
+                db_evidence=ctx.db_evidence, llm_called=False,
+            )
+
+        return Decision(
+            agent=self.name, ts_code=candidate.security.ts_code,
+            trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+            thesis=(
+                f"不在主线，不做。该股题材标签为「{tags or '无有效题材'}」，"
+                f"未命中当日主线（{top5}）。养家体系里不在主线就是没有合力，"
+                "形态再好也接不住——这一条优先于 5 日线判断。"
+            ),
+            db_evidence=ctx.db_evidence, llm_called=False,
+        )
 
     def _time_axis_gate(self, candidate: Candidate) -> Decision | None:
         """时间轴不成立就直接 pass。返回 None 表示通过。"""
