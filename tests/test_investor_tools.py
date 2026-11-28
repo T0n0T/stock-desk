@@ -641,3 +641,110 @@ def test_conflicting_account_sources_reject_and_unknown_never_erases_snapshot_ca
         with pytest.raises(ValueError, match="conflicting account"):
             tools.record_action(CODE, "buy", "conflict", source_refs=refs, idempotency_key="bad")
         assert tools.history().actions == ()
+
+
+def test_account_conflicts_keep_original_dates_across_all_reference_permutations(tmp_path):
+    from itertools import permutations
+
+    from qr.investor.models import AccountContext
+    from qr.investor.store import InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        tools = toolkit(store)
+        repo = InvestorRepository(store)
+        refs = []
+        for key, account in (
+            (
+                "held",
+                AccountContext(
+                    as_of=DAY, source_refs=("ledger:held",), position_known=True, has_position=True
+                ),
+            ),
+            (
+                "old-cash",
+                AccountContext(
+                    as_of=DAY - dt.timedelta(days=1),
+                    source_refs=("ledger:old-cash",),
+                    cash_known=True,
+                    cash=100.0,
+                ),
+            ),
+            (
+                "empty",
+                AccountContext(
+                    as_of=DAY,
+                    source_refs=("ledger:empty",),
+                    position_known=True,
+                    has_position=False,
+                ),
+            ),
+        ):
+            package = repo.import_evidence(
+                context(tools.scope, account=account),
+                CODE,
+                source_refs=(f"host:{key}",),
+                idempotency_key=key,
+                clock=lambda: NOW,
+            )
+            refs.append(f"evidence:{package.package_id}")
+        for index, ordered in enumerate(permutations(refs)):
+            with pytest.raises(ValueError, match="conflicting account"):
+                tools.record_action(
+                    CODE, "buy", "conflict", source_refs=ordered, idempotency_key=f"attempt-{index}"
+                )
+        assert tools.history().actions == ()
+
+
+def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fields(tmp_path):
+    from itertools import permutations
+
+    from qr.investor.models import AccountContext
+    from qr.investor.store import InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        tools = toolkit(store)
+        repo = InvestorRepository(store)
+        refs = []
+        for key, account in (
+            (
+                "held",
+                AccountContext(
+                    as_of=DAY, source_refs=("ledger:held",), position_known=True, has_position=True
+                ),
+            ),
+            (
+                "old-cash",
+                AccountContext(
+                    as_of=DAY - dt.timedelta(days=1),
+                    source_refs=("ledger:old-cash",),
+                    cash_known=True,
+                    cash=100.0,
+                ),
+            ),
+        ):
+            package = repo.import_evidence(
+                context(tools.scope, account=account),
+                CODE,
+                source_refs=(f"host:{key}",),
+                idempotency_key=key,
+                clock=lambda: NOW,
+            )
+            refs.append(f"evidence:{package.package_id}")
+        for ordered in permutations(refs):
+            resolved = repo.resolve_context(
+                tools.scope, CODE, DAY, ordered, definition=definition()
+            )
+            assert resolved.account.as_of == DAY
+            assert resolved.account.position_known and resolved.account.has_position
+            assert not resolved.account.cash_known
+            assert resolved.account.cash is None
+            assert resolved.account.source_refs == ("ledger:held",)
+        store.import_snapshots([snapshot()])
+        for ordered in permutations(refs):
+            resolved = repo.resolve_context(
+                tools.scope, CODE, DAY, ordered, definition=definition()
+            )
+            assert resolved.account.as_of == DAY
+            assert resolved.account.cash == snapshot().cash
+            assert resolved.account.position_known and resolved.account.has_position
+            assert resolved.account.source_refs == ("ledger:actual", "ledger:held")

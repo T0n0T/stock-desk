@@ -102,30 +102,35 @@ class InvestorAssessment(Frozen):
         )
 
 
-def _merge_account(current: AccountContext, candidate: AccountContext) -> AccountContext:
-    """Keep complementary known fields; reject contradictory same-date sources."""
-    if not candidate.source_refs or candidate.as_of is None:
-        return current
-    if not current.source_refs or current.as_of is None:
-        return candidate.model_copy(update={"paused": current.paused})
-    updates = {"paused": current.paused}
-    for known, value in (("cash_known", "cash"), ("position_known", "has_position")):
-        if not getattr(candidate, known):
-            continue
+def _merge_accounts(sources: list[AccountContext], *, paused: bool) -> AccountContext:
+    """Check original dated views before selecting one coherent freshest view.
+
+    AccountContext has a single date, so merging old cash with current holdings
+    would misdate at least one field. Only complementary fields from the same
+    date can be combined; absent fields in the freshest view remain unknown.
+    """
+    by_date: dict[dt.date, AccountContext] = {}
+    for source in sources:
         if (
-            getattr(current, known)
-            and current.as_of == candidate.as_of
-            and getattr(current, value) != getattr(candidate, value)
+            not source.source_refs
+            or source.as_of is None
+            or not (source.cash_known or source.position_known or source.nav_known)
         ):
-            raise ValueError(f"conflicting account evidence: {value}")
-        if not getattr(current, known) or candidate.as_of >= current.as_of:
-            updates.update({known: True, value: getattr(candidate, value)})
-    updates.update(
-        as_of=min(current.as_of, candidate.as_of),
-        source_refs=tuple(sorted(set(current.source_refs + candidate.source_refs))),
-        nav_known=current.nav_known or candidate.nav_known,
-    )
-    return current.model_copy(update=updates)
+            continue
+        current = by_date.get(source.as_of, AccountContext(as_of=source.as_of, paused=paused))
+        updates = {"paused": paused}
+        for known, value in (("cash_known", "cash"), ("position_known", "has_position")):
+            if not getattr(source, known):
+                continue
+            if getattr(current, known) and getattr(current, value) != getattr(source, value):
+                raise ValueError(f"conflicting account evidence: {value}")
+            updates.update({known: True, value: getattr(source, value)})
+        updates.update(
+            source_refs=tuple(sorted(set(current.source_refs + source.source_refs))),
+            nav_known=current.nav_known or source.nav_known,
+        )
+        by_date[source.as_of] = current.model_copy(update=updates)
+    return by_date[max(by_date)] if by_date else AccountContext(paused=paused)
 
 
 class InvestorRepository:
@@ -391,7 +396,7 @@ class InvestorRepository:
         if len(plans) > 1:
             raise ValueError("multiple plan references are ambiguous")
         facts, judgments = {}, {}
-        account = self.account_context(definition, as_of)
+        account_sources = [self.account_context(definition, as_of)]
         for package in packages.values():
             for fact in package.context.facts:
                 if fact.field in facts and facts[fact.field] != fact:
@@ -401,8 +406,8 @@ class InvestorRepository:
                 if fact.field in judgments and judgments[fact.field] != fact:
                     raise ValueError(f"conflicting assessment field: {fact.field}")
                 judgments[fact.field] = fact
-            candidate = package.context.account
-            account = _merge_account(account, candidate)
+            account_sources.append(package.context.account)
+        account = _merge_accounts(account_sources, paused=definition.paused)
         for event in assessment_events.values():
             for assessment in InvestorAssessment.model_validate_json(event.body).facts(event):
                 if assessment.field in judgments or assessment.field in facts:
