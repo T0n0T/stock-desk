@@ -1,0 +1,590 @@
+import datetime as dt
+
+import pytest
+from pydantic import ValidationError
+
+from qr.contracts import DbEvidence, Decision, JobKind, RunReport, Stance
+from qr.investor.evidence import audit_decision, context_from_decision, context_from_run
+from qr.investor.models import (
+    AccountContext,
+    ActionIntent,
+    EvidenceFact,
+    InvestorScope,
+    PolicyContext,
+)
+from qr.investor.policy import evaluate_action, get_policy
+
+DAY = dt.date(2026, 11, 27)
+
+
+def scope(investor="buffett", version="1"):
+    return InvestorScope(
+        investor=investor, account_id=f"{investor}-paper", strategy_version=version
+    )
+
+
+def fact(field, value, source="fixture", day=DAY, available_on=None):
+    return EvidenceFact(
+        field=field,
+        value=value,
+        source_ref=source,
+        trade_date=day,
+        available_on=available_on or day,
+    )
+
+
+def intent(kind="buy", investor="buffett", version="1"):
+    return ActionIntent(
+        action_id="a-1",
+        scope=scope(investor, version),
+        ts_code="600519.SH",
+        as_of=DAY,
+        action=kind,
+        reason="固定测试理由",
+        source_refs=("decision:1", "plan:1"),
+    )
+
+
+def context(*facts, investor="buffett", version="1", paused=False, has_position=False):
+    return PolicyContext(
+        scope=scope(investor, version),
+        as_of=DAY,
+        facts=tuple(facts),
+        plan_observation=("观察承接",),
+        plan_invalidation=("跌破失效",),
+        account=AccountContext(
+            paused=paused,
+            position_known=True,
+            has_position=has_position,
+            cash_known=True,
+            cash=100_000,
+            source_refs=("account:1",),
+            as_of=DAY,
+        ),
+    )
+
+
+def buffett_context(**changes):
+    values = {
+        "ability_circle_understood": True,
+        "ability_circle_explanation": "提价与渠道推动高端酒利润",
+        "roe_5y": [
+            {"year": y, "value": v} for y, v in zip(range(2021, 2026), [16, 17, 16, 18, 13])
+        ],
+        "operating_cash_flow": 20,
+        "capital_expenditure": 10,
+        "moat_dimensions": [
+            {
+                "name": name,
+                "score": 6,
+                "rationale": "客户数据支持",
+                "source_refs": ["report:1"],
+                "counterevidence": ["行业竞争加剧"],
+            }
+            for name in ("brand", "switching_costs", "network_effects", "scale", "technology")
+        ],
+        "net_margin": 20,
+        "net_margin_period": "2025-12-31",
+        "net_margin_basis": "net_profit/revenue",
+        "debt_to_assets": 40,
+        "pe_quantile_5y": 20,
+        "current_pe": 20,
+        "pe_history_years": 5,
+        "pe_basis_consistent": True,
+        "dividend_years": [2021, 2022, 2023, 2024, 2025],
+        "dividends_implemented": True,
+    }
+    values.update(changes)
+    return context(*(fact(k, v) for k, v in values.items()))
+
+
+def weak_context(*, has_position=False, paused=False, **values):
+    defaults = {
+        "mkt_phase": "launch",
+        "theme_is_mainline": True,
+        "limit_up_t0": True,
+        "broken_t1": True,
+        "t0_date": DAY - dt.timedelta(days=2),
+        "t1_date": DAY - dt.timedelta(days=1),
+        "t2_date": DAY,
+        "trading_sessions": [DAY - dt.timedelta(days=2), DAY - dt.timedelta(days=1), DAY],
+        "dist_ma5_pct": 0.01,
+        "conviction": 50,
+        "stance": "neutral",
+    }
+    defaults.update(values)
+    return context(
+        *(fact(k, v) for k, v in defaults.items()),
+        investor="weak_to_strong",
+        has_position=has_position,
+        paused=paused,
+    )
+
+
+def rule(check, rule_id):
+    return next(r for r in check.results if r.rule_id == rule_id)
+
+
+def evaluate(ctx, kind="buy", investor="buffett"):
+    return evaluate_action(intent(kind, investor), ctx, get_policy(scope(investor)))
+
+
+def test_action_check_is_deterministic_and_hash_changes_with_inputs():
+    ctx = buffett_context()
+    first = evaluate(ctx, "observe")
+    assert first.status == "pass"
+    assert first == evaluate(ctx, "observe")
+    for changed in (
+        intent("observe").model_copy(update={"reason": "其他理由"}),
+        intent("observe").model_copy(update={"quantity": 1}),
+        intent("buy"),
+    ):
+        assert evaluate_action(changed, ctx, get_policy(scope())).input_hash != first.input_hash
+    changed_ctx = ctx.model_copy(update={"plan_observation": ("其他条件",)})
+    assert evaluate(changed_ctx, "observe").input_hash != first.input_hash
+    changed_ctx = ctx.model_copy(update={"facts": ctx.facts[:-1]})
+    assert evaluate(changed_ctx, "observe").input_hash != first.input_hash
+    changed_policy = get_policy(scope()).model_copy(update={"checker_revision": "different"})
+    assert evaluate_action(intent("observe"), ctx, changed_policy).rules_hash != first.rules_hash
+    assert evaluate_action(intent("observe"), ctx, changed_policy).input_hash != first.input_hash
+
+
+def test_buffett_complete_inputs_require_qualitative_review():
+    check = evaluate(buffett_context())
+    assert check.status == "review_required"
+    assert rule(check, "buffett.roe_5y").status == "pass"
+    assert rule(check, "buffett.moat").status == "pass"
+    assert rule(check, "buffett.qualitative_review").status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "roe,expected",
+    [
+        ([16, 17, 16, 18, 13], "pass"),
+        ([16, 17, 16, 15, 13], "fail"),
+        ([16, 17, 16, 18, 12], "fail"),
+        ([16, 17, 16, 18], "unknown"),
+        ([16, 17, 16, 18, "bad"], "unknown"),
+    ],
+)
+def test_buffett_roe_boundaries(roe, expected):
+    values = [{"year": y, "value": v} for y, v in zip(range(2021, 2026), roe)]
+    check = evaluate(buffett_context(roe_5y=values))
+    assert rule(check, "buffett.roe_5y").status == expected
+
+
+@pytest.mark.parametrize(
+    "roe",
+    [
+        [16, 17, 16, 18, 13],
+        [{"year": y, "value": 17} for y in [2020, 2022, 2023, 2024, 2025]],
+        [{"year": y, "value": 17} for y in [2021, 2022, 2023, 2024, 2024]],
+    ],
+)
+def test_roe_requires_actual_distinct_consecutive_years(roe):
+    assert rule(evaluate(buffett_context(roe_5y=roe)), "buffett.roe_5y").status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "capex,expected",
+    [(None, "unknown"), ("", "unknown"), (True, "unknown"), (10, "pass"), (20, "fail")],
+)
+def test_fcf_recomputed_with_known_capex(capex, expected):
+    check = evaluate(buffett_context(capital_expenditure=capex, fcf=999, fcf_capex_known=True))
+    assert rule(check, "buffett.fcf_positive").status == expected
+
+
+@pytest.mark.parametrize(
+    "pe,quantile,years,expected",
+    [
+        (20, 49.99, 5, "pass"),
+        (20, 50, 5, "fail"),
+        (0, 10, 5, "unknown"),
+        (-1, 10, 5, "unknown"),
+        (20, 10, 4, "unknown"),
+        (20, "", 5, "unknown"),
+    ],
+)
+def test_pe_requires_positive_current_value_and_five_year_basis(pe, quantile, years, expected):
+    check = evaluate(
+        buffett_context(current_pe=pe, pe_quantile_5y=quantile, pe_history_years=years)
+    )
+    assert rule(check, "buffett.pe_quantile").status == expected
+
+
+@pytest.mark.parametrize(
+    "years,expected",
+    [
+        ([2021, 2022, 2023, 2024, 2025], "pass"),
+        ([2019, 2021, 2022, 2024, 2025], "fail"),
+        ([2022, 2023, 2024, 2025], "fail"),
+        (5, "unknown"),
+    ],
+)
+def test_dividend_streak_uses_years_not_count(years, expected):
+    assert (
+        rule(evaluate(buffett_context(dividend_years=years)), "buffett.dividend_streak").status
+        == expected
+    )
+
+
+def test_moat_requires_five_dimensions_and_original_evidence():
+    ctx = buffett_context()
+    dimensions = next(f.value for f in ctx.facts if f.field == "moat_dimensions")
+    assert (
+        rule(evaluate(buffett_context(moat_dimensions=dimensions[:-1])), "buffett.moat").status
+        == "unknown"
+    )
+    bad = [dict(d) for d in dimensions]
+    bad[0]["source_refs"] = []
+    assert rule(evaluate(buffett_context(moat_dimensions=bad)), "buffett.moat").status == "unknown"
+    assert (
+        rule(evaluate(buffett_context(moat_dimensions=None, moat_score=40)), "buffett.moat").status
+        == "unknown"
+    )
+
+
+def test_missing_critical_evidence_never_passes():
+    check = evaluate(context(fact("ability_circle_understood", True)))
+    assert check.status == "needs_evidence"
+    assert rule(check, "buffett.fcf_positive").status == "unknown"
+
+
+@pytest.mark.parametrize(
+    "changes,rule_id",
+    [
+        ({"mkt_phase": "ebb"}, "weak_to_strong.phase"),
+        ({"theme_is_mainline": False}, "weak_to_strong.mainline"),
+        ({"limit_up_t0": False}, "weak_to_strong.timeline"),
+        ({"broken_t1": False}, "weak_to_strong.timeline"),
+    ],
+)
+def test_weak_hard_entry_gates_do_not_block_exit(changes, rule_id):
+    assert (
+        rule(evaluate(weak_context(**changes), investor="weak_to_strong"), rule_id).status == "fail"
+    )
+    result = evaluate(weak_context(has_position=True, **changes), "exit", "weak_to_strong")
+    assert result.status != "blocked"
+    assert rule_id in result.not_applicable
+
+
+def test_weak_timeline_requires_known_adjacent_trading_sessions_and_allows_weekends():
+    unknown = evaluate(weak_context(trading_sessions=None), investor="weak_to_strong")
+    assert rule(unknown, "weak_to_strong.timeline").status == "unknown"
+    friday, monday, tuesday = (dt.date(2026, 11, d) for d in (20, 23, 24))
+    ctx = weak_context(
+        t0_date=friday, t1_date=monday, t2_date=tuesday, trading_sessions=[friday, monday, tuesday]
+    )
+    ctx = ctx.model_copy(
+        update={
+            "as_of": tuesday,
+            "facts": tuple(
+                f.model_copy(update={"trade_date": tuesday, "available_on": tuesday})
+                for f in ctx.facts
+            ),
+        }
+    )
+    action = intent(investor="weak_to_strong").model_copy(update={"as_of": tuesday})
+    check = evaluate_action(action, ctx, get_policy(scope("weak_to_strong")))
+    assert rule(check, "weak_to_strong.timeline").status == "pass"
+    skipped = weak_context(
+        trading_sessions=[
+            DAY - dt.timedelta(days=3),
+            DAY - dt.timedelta(days=2),
+            DAY - dt.timedelta(days=1),
+            DAY,
+        ],
+        t0_date=DAY - dt.timedelta(days=3),
+    )
+    assert (
+        rule(evaluate(skipped, investor="weak_to_strong"), "weak_to_strong.timeline").status
+        == "fail"
+    )
+
+
+def test_climax_increase_and_conviction_caps():
+    check = evaluate(
+        weak_context(mkt_phase="climax", has_position=True), "increase", "weak_to_strong"
+    )
+    assert check.status == "blocked"
+    assert rule(check, "weak_to_strong.climax_increase").status == "fail"
+    check = evaluate(weak_context(mkt_phase="climax", conviction=56), investor="weak_to_strong")
+    assert rule(check, "weak_to_strong.conviction_cap").status == "fail"
+
+
+@pytest.mark.parametrize(
+    "distance,conviction,stance,expected",
+    [
+        (None, 51, "neutral", "fail"),
+        (None, 50, "neutral", "pass"),
+        (-0.11, 21, "bearish", "fail"),
+        (-0.11, 20, "bearish", "pass"),
+        (-0.05, 35, "bearish", "pass"),
+        (-0.05, 36, "bearish", "fail"),
+        (-0.05, 30, "bullish", "fail"),
+    ],
+)
+def test_ma5_fraction_and_research_caps(distance, conviction, stance, expected):
+    check = evaluate(
+        weak_context(dist_ma5_pct=distance, conviction=conviction, stance=stance),
+        investor="weak_to_strong",
+    )
+    assert rule(check, "weak_to_strong.conviction_cap").status == expected
+
+
+def test_paused_position_scope_time_and_observe_boundaries():
+    assert evaluate(context(paused=True)).status == "blocked"
+    observed = evaluate(context(), "observe")
+    assert observed.status == "pass"
+    assert "buffett.roe_5y" in observed.not_applicable
+    assert evaluate(context()).status == "needs_evidence"
+    assert (
+        evaluate(
+            buffett_context().model_copy(
+                update={
+                    "account": AccountContext(
+                        position_known=True, has_position=True, source_refs=("a",), as_of=DAY
+                    )
+                }
+            )
+        ).status
+        == "blocked"
+    )
+    with pytest.raises(ValueError, match="scope|identity"):
+        evaluate_action(intent(), context(investor="weak_to_strong"), get_policy(scope()))
+    future = fact("mkt_phase", "launch", available_on=DAY + dt.timedelta(days=1))
+    check = evaluate(context(future), "observe")
+    assert check.status == "blocked"
+
+
+def test_unknown_policy_is_rejected():
+    for investor, version in [("stock_select", "rules-1"), ("buffett", "2")]:
+        with pytest.raises(ValueError, match="unknown strategy"):
+            get_policy(scope(investor, version))
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        {"quantity": 0},
+        {"quantity": float("inf")},
+        {"limit_price": float("nan")},
+        {"ts_code": "../../etc/passwd"},
+        {"reason": "  "},
+        {"verdict": "pass"},
+    ],
+)
+def test_contracts_reject_invalid_or_model_provided_check_fields(updates):
+    with pytest.raises(ValidationError):
+        ActionIntent.model_validate({**intent().model_dump(), **updates})
+
+
+def decision(*evidence, conviction=70):
+    return Decision(
+        agent="weak_to_strong",
+        ts_code="600519.SH",
+        trade_date=DAY,
+        stance=Stance.BULLISH,
+        conviction=conviction,
+        thesis="保持原研究判断",
+        db_evidence=tuple(evidence),
+        llm_called=False,
+        degraded_reason="旧降级原因",
+    )
+
+
+def old_fact(field, value, day=DAY):
+    return DbEvidence(table="fixture", field=field, value=value, trade_date=day)
+
+
+def test_legacy_adapter_retains_dates_hashes_and_strict_decoding():
+    original = decision(
+        old_fact("theme_is_mainline", "False"),
+        old_fact("dist_ma5_pct", "-0.11"),
+        old_fact("limit_up_t0", "not false"),
+    )
+    ctx = context_from_decision(original, scope("weak_to_strong"))
+    values = {f.field: f for f in ctx.facts}
+    assert values["theme_is_mainline"].value is False
+    assert values["dist_ma5_pct"].value == -0.11
+    assert values["limit_up_t0"].value is None
+    assert values["dist_ma5_pct"].trade_date == DAY
+    assert values["dist_ma5_pct"].source_hash
+    assert values["dist_ma5_pct"].available_on == DAY
+    assert all(f.field not in {"trading_sessions", "roe_5y", "moat_dimensions"} for f in ctx.facts)
+    assert original.conviction == 70
+
+
+def test_adapter_audit_flags_worker_inconsistency_without_mutating_decision():
+    original = decision(old_fact("mkt_phase", "climax"), old_fact("dist_ma5_pct", -0.11))
+    before = original.model_dump_json()
+    check = audit_decision(original, scope("weak_to_strong"))
+    assert rule(check, "weak_to_strong.conviction_cap").status == "fail"
+    assert original.model_dump_json() == before
+    report = RunReport(
+        run_id="run-1",
+        trade_date=DAY,
+        kind=JobKind.DAILY_SIGNAL,
+        started_at="2026-11-27T12:00:00+08:00",
+        decisions=(original,),
+    )
+    assert context_from_run(report, scope("weak_to_strong"), "600519.SH").facts
+
+
+def test_adapter_does_not_promote_legacy_summary_flags_into_raw_facts():
+    original = decision(
+        old_fact("fund_roe_5y_pass", "true"),
+        old_fact("fund_dividend_years", 5),
+        old_fact("fund_fcf_yi", 100),
+    )
+    ctx = context_from_decision(original, scope("weak_to_strong"))
+    assert not {"roe_5y", "dividend_years", "capital_expenditure"}.intersection(
+        f.field for f in ctx.facts
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"investor": "../buffett"},
+        {"account_id": "../paper"},
+        {"strategy_version": " "},
+    ],
+)
+def test_scope_identifiers_are_validated(changes):
+    with pytest.raises(ValidationError):
+        InvestorScope.model_validate({**scope().model_dump(), **changes})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"paused": "false"},
+        {"cash": float("inf")},
+        {"cash": True},
+        {"has_position": "false"},
+    ],
+)
+def test_account_state_is_strict_and_finite(changes):
+    with pytest.raises(ValidationError):
+        AccountContext.model_validate({**context().account.model_dump(), **changes})
+
+
+def test_evidence_is_deeply_frozen_and_rejects_nonfinite_nested_values():
+    evidence = fact("raw", [{"year": 2025, "value": 16}])
+    with pytest.raises(TypeError):
+        evidence.value[0]["value"] = 17
+    with pytest.raises(ValidationError):
+        fact("raw", [{"year": 2025, "value": float("nan")}])
+
+
+def test_duplicate_or_conflicting_data_and_assessments_are_rejected():
+    with pytest.raises(ValidationError):
+        context(fact("mkt_phase", "ebb"), fact("mkt_phase", "launch"))
+    with pytest.raises(ValidationError):
+        PolicyContext(
+            scope=scope(),
+            as_of=DAY,
+            facts=(fact("moat_dimensions", []),),
+            assessments=(fact("moat_dimensions", []),),
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("mkt_phase", []),
+        ("theme_is_mainline", "false"),
+        ("t0_date", {}),
+        ("trading_sessions", ["not-a-date"]),
+        ("conviction", True),
+        ("dist_ma5_pct", ""),
+    ],
+)
+def test_invalid_raw_weak_values_are_unknown_without_throwing(field, value):
+    check = evaluate(weak_context(**{field: value}), investor="weak_to_strong")
+    assert check.status in {"needs_evidence", "review_required"}
+
+
+def test_optional_buffett_failures_contribute_to_score_without_becoming_hard_gates():
+    check = evaluate(buffett_context(dividend_years=[2022, 2023, 2024, 2025]))
+    assert check.status == "review_required"
+    assert rule(check, "buffett.dividend_streak").status == "fail"
+    assert rule(check, "buffett.dividend_streak").hard is False
+    assert rule(check, "buffett.score").status == "pass"
+    check = evaluate(buffett_context(net_margin=10, debt_to_assets=60, dividend_years=[]))
+    assert rule(check, "buffett.score").status == "fail"
+    assert check.status == "blocked"
+
+
+def test_unknown_sources_and_stale_phase_do_not_pass_entry_checks():
+    ctx = weak_context(mkt_phase="launch")
+    ctx = ctx.model_copy(
+        update={
+            "facts": tuple(
+                f.model_copy(update={"available_on": None}) if f.field == "mkt_phase" else f
+                for f in ctx.facts
+            )
+        }
+    )
+    check = evaluate(ctx, investor="weak_to_strong")
+    assert check.status == "needs_evidence"
+    assert rule(check, "weak_to_strong.phase").status == "unknown"
+    ctx = weak_context()
+    ctx = ctx.model_copy(
+        update={
+            "facts": tuple(
+                f.model_copy(update={"trade_date": DAY - dt.timedelta(days=1)})
+                if f.field == "mkt_phase"
+                else f
+                for f in ctx.facts
+            )
+        }
+    )
+    assert (
+        rule(evaluate(ctx, investor="weak_to_strong"), "weak_to_strong.phase").status == "unknown"
+    )
+
+
+def test_research_audit_does_not_treat_bearish_view_as_entry_violation():
+    original = decision(
+        old_fact("mkt_phase", "ebb"), old_fact("dist_ma5_pct", 0.01), conviction=30
+    ).model_copy(update={"stance": Stance.BEARISH})
+    result = audit_decision(original, scope("weak_to_strong"))
+    assert result.status != "blocked"
+    assert rule(result, "weak_to_strong.research_output").status == "pass"
+
+
+def test_run_adapter_preserves_later_source_availability_in_historical_audit():
+    original = decision(old_fact("dist_ma5_pct", 0.01), conviction=30)
+    report = RunReport(
+        run_id="late-run",
+        trade_date=DAY,
+        kind=JobKind.DAILY_SIGNAL,
+        started_at="2026-11-29T01:00:00+00:00",
+        decisions=(original,),
+    )
+    ctx = context_from_run(report, scope("weak_to_strong"), "600519.SH")
+    assert all(f.available_on == dt.date(2026, 11, 29) for f in ctx.facts)
+
+
+def test_typed_source_records_support_annual_values_and_moat_assessments():
+    from qr.investor.models import MoatAssessment, MoatDimension, YearValue
+
+    years = [YearValue(year=year, value=17, available_on=DAY) for year in range(2021, 2026)]
+    assert rule(evaluate(buffett_context(roe_5y=years)), "buffett.roe_5y").status == "pass"
+    assessment = MoatAssessment(
+        dimensions=tuple(
+            MoatDimension(
+                name=name,
+                score=6,
+                rationale="材料支持",
+                source_refs=("report:1",),
+                counterevidence=("竞争风险",),
+            )
+            for name in ("brand", "switching_costs", "network_effects", "scale", "technology")
+        )
+    )
+    assert (
+        rule(evaluate(buffett_context(moat_dimensions=assessment)), "buffett.moat").status == "pass"
+    )
