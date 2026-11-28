@@ -259,10 +259,63 @@ class WeakToStrongInvestor(InvestorWorker):
                     "- **不在主线上。** 养家的规矩：不在主线的票不做——"
                     "没有资金合力，形态再好也接不住。这一条优先于 5 日线。"
                 )
+        # 宏观政策：用该股题材标签作为检索词，只找跟它相关的政策
+        macro_block = self._macro_block(ctx, ev_map)
+        if macro_block:
+            lines += ["", macro_block]
+
         m = format_memory(mem)
         if m:
             lines += ["", m]
         lines += ["", "请按你的战法纪律给出结论，只输出 JSON。"]
+        return "\n".join(lines)
+
+    def _macro_block(self, ctx, ev_map: dict) -> str:
+        """政策环境块。检索词用该股自己的题材标签。
+
+        为什么用题材标签而不是行业
+        ------------------------
+        政策是跟着题材走的，不是跟着申万行业走的。
+        《新一代通信网建设实施方案》对"CPO"是直接催化，
+        对"通信设备行业"才是统计口径。
+
+        三件事必须写进提示词：
+        1. 政策 ≠ 该公司受益（证据链未验证）
+        2. 强命中（标题）与弱命中（正文提及）分开
+        3. 取不到要明说，不能当成"没有政策"
+        """
+        try:
+            from qr.data import macro
+        except ImportError:
+            return ""
+        tags = str(ev_map.get("theme_tags") or "")
+        kw = [t for t in tags.split("+") if t and t != "无"]
+        try:
+            bundle = macro.collect(ctx.trade_date, keywords=kw,
+                                   policy_days=30, news_days=5)
+        except Exception as e:
+            return f"# 政策环境\n- 取数失败：{type(e).__name__}（不等于没有政策）"
+
+        rows = macro.evidence_for_prompt(bundle)
+        if not rows:
+            return ""
+        lines = ["# 政策环境（环境层，不是个股证据）"]
+        labels = {"macro_M1同比": "M1 同比(%)",
+                  "macro_M2同比": "M2 同比(%)",
+                  "macro_LPR_1Y": "LPR 1年(%)",
+                  "macro_LPR_5Y": "LPR 5年(%)"}
+        for name, val, note in rows:
+            if name in labels:
+                lines.append(f"- {labels[name]}：{val}（{note}）")
+            elif name.endswith("_weak"):
+                lines.append(f"- [弱] {val}（{note}）")
+            else:
+                lines.append(f"- {val}（{note}）")
+        lines.append(
+            "- **纪律**：政策提到该题材，不等于这家公司有订单。"
+            "短线里政策是情绪催化，不是业绩。**不能用它提高 conviction**，"
+            "只能用来理解今天的题材为什么热。"
+        )
         return "\n".join(lines)
 
     # ───────────── 规则兜底 ─────────────

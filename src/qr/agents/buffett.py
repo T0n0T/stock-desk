@@ -162,6 +162,11 @@ class BuffettInvestor(InvestorWorker):
         if senti:
             lines += ["", senti]
 
+        # 宏观政策环境：只放标题命中的，弱命中单独降级标注
+        macro = self._macro_block(ctx.trade_date)
+        if macro:
+            lines += ["", macro]
+
         if ctx.filter_hits:
             lines += ["", "# 筛选条件"]
             for h in ctx.filter_hits:
@@ -171,6 +176,45 @@ class BuffettInvestor(InvestorWorker):
         if m:
             lines += ["", m]
         lines += ["", "请按你的方法论给出结论，只输出 JSON。"]
+        return "\n".join(lines)
+
+    def _macro_block(self, trade_date, keywords: list[str] | None = None) -> str:
+        """宏观政策块。
+
+        巴菲特看环境是为了判断"这个生意所处的季节"——利率、货币、
+        产业政策是否在支持这条赛道。**但政策不等于业绩**，
+        这一点必须在提示词里写死，否则模型会把《实施方案》
+        当成订单已经落地。
+        """
+        try:
+            from qr.data import macro
+        except ImportError:
+            return ""
+        try:
+            bundle = macro.collect(trade_date, keywords=keywords or [])
+        except Exception as e:
+            return f"# 宏观环境\n- 取数失败：{type(e).__name__}"
+
+        rows = macro.evidence_for_prompt(bundle)
+        if not rows:
+            return ""
+        lines = ["# 宏观环境（环境信息，不是个股证据）"]
+        labels = {"macro_M1同比": "M1 同比(%)",
+                  "macro_M2同比": "M2 同比(%)",
+                  "macro_LPR_1Y": "LPR 1年(%)",
+                  "macro_LPR_5Y": "LPR 5年(%)"}
+        for name, val, note in rows:
+            if name in labels:
+                lines.append(f"- {labels[name]}：{val}（{note}）")
+            elif name.endswith("_weak"):
+                lines.append(f"- [弱] {val}（{note}）")
+            else:
+                lines.append(f"- {val}（{note}）")
+        lines.append(
+            "- **纪律**：政策标题命中赛道，不等于这家公司受益。"
+            "中间隔着产业链传导、订单落地、业绩体现，任何一环都可能断。"
+            "引用政策时必须写明「证据链未验证」，不要写成因果。"
+        )
         return "\n".join(lines)
 
     def _sentiment_block(self, ts_code: str, trade_date) -> str:
