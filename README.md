@@ -2,6 +2,9 @@
 
 A股量化投研系统。router 编排 + 分析/决策/回测三层，数据源分层接入，投资人 = 人格 + 战法 + 记忆。
 
+> **详细文档在 [`docs/`](docs/README.md)：现状 / 路线图 / 目标形态。**
+> 本文只保留快速上手与核心设计，细节以 docs 为准。
+
 ## 快速开始
 
 ```bash
@@ -14,7 +17,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli daily --top-n 3  # 生成每日信号
 PYTHONPATH=src .venv/bin/python -m qr.cli reflect          # 复盘历史判断
 PYTHONPATH=src .venv/bin/python -m qr.cli sentiment 600519.SH --days 30
 
-PYTHONPATH=src .venv/bin/python -m pytest tests/ -q        # 50 项测试
+PYTHONPATH=src .venv/bin/python -m pytest tests/ -q        # 91 项测试
 ```
 
 ## 整体结构
@@ -25,15 +28,19 @@ qr/
 │
 ├── data/                   ── 数据层：每个源的边界写死在这里
 │   ├── stock_cache.py      stock-cache.duckdb 只读（行情/涨停/因子）
-│   ├── financials.py       TSP 扶摇 API 财报（防未来函数 + 只追加缓存）
+│   ├── fundamentals.py     tushare 财务（巴菲特七条门槛的数据源）
+│   ├── macro.py            宏观环境（政策/新闻联播/宏观新闻 + M1/M2/LPR）
 │   └── sentiment.py        tushare 公告/研报/互动易（一手二手分层）
 │
-├── factors/pools.py        筛选池：动量池 / 断板池（T+0→T+1→T+2）
+├── factors/                ── 因子层
+│   ├── pools.py            筛选池：动量池 / 断板池（T+0→T+1→T+2）
+│   ├── sentiment_cycle.py  情绪周期四阶段（启动/扩散/高潮/退潮）
+│   └── themes.py           题材主线（同义词归并 + 相对阈值）
 │
 ├── agents/                 ── 决策层
 │   ├── base.py             InvestorWorker ABC + 插槽注册
-│   ├── buffett.py          价值派（财报 + 舆情 + 记忆）
-│   ├── weak_to_strong.py   断板弱转强（硬前置 + 5日线纪律）
+│   ├── buffett.py          价值派（七条门槛 + 财务 + 舆情 + 记忆）
+│   ├── weak_to_strong.py   断板弱转强（四层闸门 + 5日线纪律）
 │   ├── memory.py           JSONL 记忆，recall(before=) 防未来函数
 │   ├── reflect.py          反思：区分"判断错"与"运气差"
 │   └── personas/*.md       soul（我是谁）+ skill（怎么做）
@@ -109,7 +116,14 @@ SQL 做全市场粗算（5 年 1.4 秒），akquant 只做小池精算（`MAX_SY
 
 ## 已完成的验证
 
-**断板弱转强短周期：无统计优势**（2024-11~2026-11，504 交易日，12,268 信号）
+> ⚠ **下面的结论已失效，待重跑。**
+>
+> 它评价的是「只有时间轴 + 5 日线」的旧策略。
+> 当前策略新增两道硬闸门（退潮期不做、不在主线不做），
+> 且 `backtest/portfolio.py` 里**还没有这些闸门**。
+> 用失效结论做决策比没有结论更危险，详见 [docs/02-路线图.md](docs/02-路线图.md) P0。
+
+**旧验证（无闸门）：断板弱转强短周期无统计优势**（2024-11~2026-11，504 交易日，12,268 信号）
 
 | 检验 | 结果 |
 |---|---|
@@ -118,7 +132,7 @@ SQL 做全市场粗算（5 年 1.4 秒），akquant 只做小池精算（`MAX_SY
 | 剔除最赚 5 笔 | +15.6% → **-27.5%** |
 | 单笔中位数 | -0.38% |
 
-**赚的是运气不是概率。** 详见 `scripts/short_cycle_*.py`。
+**当时判定：赚的是运气不是概率。** 详见 `scripts/short_cycle_*.py`。
 
 ## 加一个新投资人
 
@@ -142,11 +156,26 @@ class MyInvestor(InvestorWorker):
 
 ## 未完成 / 已知限制
 
-- **反思层未接每日流程**：现在要手动跑 `qr.cli reflect`
-- **舆情未进弱转强的 prompt**：游资战法对公告敏感，应该加
-- **财报 `balance_sheet`/`cash_flow` 端点 TSP 未实现**（返回 SPA HTML），
-  已在 `financials.py` 显式识别为 `EndpointMissing`，不伪装成"无数据"
-- **北交所已排除**：`%.BJ` 过滤，该市场行情接口不稳
+> 完整的现状盘点与路线图见 [`docs/01-现状.md`](docs/01-现状.md) 与
+> [`docs/02-路线图.md`](docs/02-路线图.md)。这里只列最要紧的几条。
+
+**关键缺口（影响结论可信度）**
+
+- **回测与判断脱节**：`qr.cli backtest` 回测的是 20 日涨幅动量池，与两位投资人无关；
+  `portfolio.py` 的断板回测不含情绪周期/题材主线闸门。**这是 P0。**
+- **无批量历史入口**：只能一天一天跑 `daily`，无法重放区间
+- **无可执行信号落盘**：`data/runs/` 存的是判断，不是 `{代码,动作,价格,止损}`
+- **无自动调度**：`src/qr/jobs/__init__.py` 是 0 行空文件
+- **router 无人格/skill**：目前是硬编码 for 循环，不是智能体（是否需要待评估）
+
+**数据层**
+
+- 宏观政策库（`npr`）是部委公文库，不是产业政策库：近 30 天仅 41 条，
+  「算力/人工智能/芯片」**0 条**。题材催化看**新闻联播**更有效
+- 央行货币政策报告无接口，只有 `cn_m`（M0/M1/M2）与 `shibor_lpr` 数值代理
+- TSP 的 `balance_sheet`/`cash_flow` 未实现（返回 SPA HTML），
+  财务已改走 tushare，`financials.py` 保留作交叉校验
+- 北交所已排除（`%.BJ` 过滤），该市场行情接口不稳
 
 ## 数据口径
 
