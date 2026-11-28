@@ -596,12 +596,19 @@ def test_malformed_stance_and_moat_dimension_names_are_unknown(malformed):
     assert rule(check, "weak_to_strong.conviction_cap").status == "unknown"
     from qr.investor.policy import evaluate_research
 
-    audit = evaluate_research(intent("observe", "weak_to_strong"), weak_context(stance=malformed), get_policy(scope("weak_to_strong")))
+    audit = evaluate_research(
+        intent("observe", "weak_to_strong"),
+        weak_context(stance=malformed),
+        get_policy(scope("weak_to_strong")),
+    )
     assert audit.status != "pass"
     ctx = buffett_context()
     dimensions = [dict(d) for d in next(f.value for f in ctx.facts if f.field == "moat_dimensions")]
     dimensions[0]["name"] = malformed
-    assert rule(evaluate(buffett_context(moat_dimensions=dimensions)), "buffett.moat").status == "unknown"
+    assert (
+        rule(evaluate(buffett_context(moat_dimensions=dimensions)), "buffett.moat").status
+        == "unknown"
+    )
 
 
 @pytest.mark.parametrize("field,huge", [("current_pe", 10**400), ("conviction", 10**400)])
@@ -614,33 +621,86 @@ def test_unrepresentable_numeric_evidence_is_unknown(field, huge):
         assert rule(check, "weak_to_strong.conviction_cap").status == "unknown"
 
 
-@pytest.mark.parametrize("stance,conviction", [("invalid", 30), ("neutral", 999), ("neutral", -1), ("neutral", 30.5), ({}, 30)])
-def test_buffett_research_audit_validates_raw_output_even_with_complete_financials(stance, conviction):
+@pytest.mark.parametrize(
+    "stance,conviction",
+    [("invalid", 30), ("neutral", 999), ("neutral", -1), ("neutral", 30.5), ({}, 30)],
+)
+def test_buffett_research_audit_validates_raw_output_even_with_complete_financials(
+    stance, conviction
+):
     from qr.investor.policy import evaluate_research
 
-    check = evaluate_research(intent("observe"), buffett_context(stance=stance, conviction=conviction), get_policy(scope()))
+    check = evaluate_research(
+        intent("observe"),
+        buffett_context(stance=stance, conviction=conviction),
+        get_policy(scope()),
+    )
     assert check.status != "pass"
     assert rule(check, "buffett.research_output").status != "pass"
 
 
-@pytest.mark.parametrize("ability,stance,conviction,expected", [
-    (False, "bullish", 70, "fail"), (False, "neutral", 30, "fail"),
-    (False, "pass", 0, "pass"), (None, "neutral", 30, "unknown"),
-])
+@pytest.mark.parametrize(
+    "ability,stance,conviction,expected",
+    [
+        (False, "bullish", 70, "fail"),
+        (False, "neutral", 30, "fail"),
+        (False, "pass", 0, "pass"),
+        (None, "neutral", 30, "unknown"),
+    ],
+)
 def test_buffett_research_audit_enforces_ability_circle(ability, stance, conviction, expected):
     from qr.investor.policy import evaluate_research
 
-    check = evaluate_research(intent("observe"), buffett_context(ability_circle_understood=ability, stance=stance, conviction=conviction), get_policy(scope()))
+    check = evaluate_research(
+        intent("observe"),
+        buffett_context(ability_circle_understood=ability, stance=stance, conviction=conviction),
+        get_policy(scope()),
+    )
     assert rule(check, "buffett.research_output").status == expected
 
 
-@pytest.mark.parametrize("started,finished", [
-    ("2026-11-29T01:00:00+00:00", "2026-11-27T01:00:00+00:00"),
-    ("invalid", "2026-11-27T01:00:00+00:00"),
-    ("2026-11-27T01:00:00", "2026-11-27T01:00:00+00:00"),
-])
+@pytest.mark.parametrize(
+    "started,finished",
+    [
+        ("2026-11-29T01:00:00+00:00", "2026-11-27T01:00:00+00:00"),
+        ("invalid", "2026-11-27T01:00:00+00:00"),
+        ("2026-11-27T01:00:00", "2026-11-27T01:00:00+00:00"),
+    ],
+)
 def test_run_adapter_rejects_inconsistent_or_unusable_source_chronology(started, finished):
     original = decision(old_fact("dist_ma5_pct", 0.01), conviction=30)
-    report = RunReport(run_id="bad-time", trade_date=DAY, kind=JobKind.DAILY_SIGNAL, started_at=started, finished_at=finished, decisions=(original,))
+    report = RunReport(
+        run_id="bad-time",
+        trade_date=DAY,
+        kind=JobKind.DAILY_SIGNAL,
+        started_at=started,
+        finished_at=finished,
+        decisions=(original,),
+    )
     with pytest.raises(ValueError, match="availability|chronology|timestamp"):
         context_from_run(report, scope("weak_to_strong"), "600519.SH")
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["rule_id", "action_id", "strategy_version", "checker_revision", "input_hash", "rules_hash"],
+)
+def test_policy_output_identifiers_reject_path_like_values(field):
+    from qr.investor.models import ActionCheck, RuleResult
+
+    if field == "rule_id":
+        with pytest.raises(ValidationError):
+            RuleResult(rule_id="../rules", status="pass", reason="ok")
+        return
+    values = {
+        "action_id": "a-1",
+        "strategy_version": "1",
+        "checker_revision": "checker-1",
+        "input_hash": "abc",
+        "rules_hash": "def",
+        "checked_at": DAY,
+        "status": "pass",
+    }
+    values[field] = "../forged"
+    with pytest.raises(ValidationError):
+        ActionCheck(**values)

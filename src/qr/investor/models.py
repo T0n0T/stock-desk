@@ -214,7 +214,7 @@ CheckStatus = Literal["pass", "blocked", "needs_evidence", "review_required"]
 
 
 class RuleResult(Frozen):
-    rule_id: str = Field(min_length=1)
+    rule_id: Identifier
     hard: bool = True
     status: RuleStatus
     reason: str = Field(min_length=1)
@@ -223,15 +223,15 @@ class RuleResult(Frozen):
 
 
 class ActionCheck(Frozen):
-    action_id: str
-    strategy_version: str
-    checker_revision: str
-    input_hash: str
-    rules_hash: str
+    action_id: Identifier
+    strategy_version: Identifier
+    checker_revision: Identifier
+    input_hash: Identifier
+    rules_hash: Identifier
     checked_at: dt.date
     status: CheckStatus
     results: tuple[RuleResult, ...] = ()
-    not_applicable: tuple[str, ...] = ()
+    not_applicable: tuple[Identifier, ...] = ()
 
 
 class ActionAudit(Frozen):
