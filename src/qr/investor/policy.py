@@ -187,9 +187,13 @@ def canonical_hash(value: Any) -> str:
 
 
 def strict_number(value: Any) -> float | None:
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float):
         return None
-    return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _date(value: Any) -> dt.date | None:
@@ -297,7 +301,13 @@ def _moat(f: _Facts):
         if not isinstance(dimension, dict):
             return None
         name, score = dimension.get("name"), strict_number(dimension.get("score"))
-        if name not in expected or name in names or score is None or not 0 <= score <= 8:
+        if (
+            not isinstance(name, str)
+            or name not in expected
+            or name in names
+            or score is None
+            or not 0 <= score <= 8
+        ):
             return None
         if not isinstance(dimension.get("rationale"), str) or not dimension["rationale"].strip():
             return None
@@ -495,6 +505,7 @@ def _cap(f):
         conviction is None
         or not 0 <= conviction <= 100
         or not conviction.is_integer()
+        or not isinstance(stance, str)
         or stance not in {"bullish", "neutral", "bearish", "pass"}
     ):
         return _result(
@@ -644,7 +655,11 @@ def _research(f, investor):
         weak = _weak(f)
         results.append(next(r for r in weak if r.rule_id == "weak_to_strong.shape"))
         stance, conviction = f.value("stance"), f.number("conviction")
-        if stance in {"bearish", "pass"}:
+        valid_stance = isinstance(stance, str) and stance in {"bullish", "neutral", "bearish", "pass"}
+        valid_conviction = conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+        if not valid_stance or not valid_conviction:
+            gate = False
+        elif stance in {"bearish", "pass"}:
             gate = True
         else:
             gates = [
@@ -665,23 +680,30 @@ def _research(f, investor):
             )
         )
         return results
+    buffett_results = _buffett(f)
     critical = [
         r
-        for r in _buffett(f)
+        for r in buffett_results
         if r.rule_id in {"buffett.roe_5y", "buffett.fcf_positive", "buffett.moat"}
     ]
     missing = any(r.status == "unknown" for r in critical)
+    ability = next(r for r in buffett_results if r.rule_id == "buffett.ability_circle")
     conviction, stance = f.number("conviction"), f.value("stance")
-    valid = (
-        None
-        if conviction is None or stance is None
-        else not missing or (conviction <= 35 and stance != "bullish")
-    )
+    valid_stance = isinstance(stance, str) and stance in {"bullish", "neutral", "bearish", "pass"}
+    valid_conviction = conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+    if not valid_stance or not valid_conviction:
+        valid = False
+    elif ability.status == "fail":
+        valid = stance == "pass" and conviction == 0
+    elif ability.status == "unknown":
+        valid = None
+    else:
+        valid = not missing or (conviction <= 35 and stance != "bullish")
     return [
         _boolean_result(
             "buffett.research_output",
             valid,
-            "关键原始证据缺失时不许bullish且信心<=35；不以买入规则误挡风险判断",
+            "方向与信心须合法；能力圈不理解时须pass/0；关键原始证据缺失时不许bullish且信心<=35",
             refs=f.refs(
                 "conviction",
                 "stance",
@@ -689,6 +711,8 @@ def _research(f, investor):
                 "moat_dimensions",
                 "operating_cash_flow",
                 "capital_expenditure",
+                "ability_circle_understood",
+                "ability_circle_explanation",
             ),
         )
     ]

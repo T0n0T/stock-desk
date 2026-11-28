@@ -156,10 +156,15 @@ def context_from_run(report: RunReport, scope: InvestorScope, ts_code: str) -> P
         raise ValueError("decision not found in report")
     context = context_from_decision(max(matches, key=lambda d: d.trade_date), scope)
     try:
-        observed_at = dt.datetime.fromisoformat(report.finished_at or report.started_at)
-    except ValueError as exc:
+        started_at = dt.datetime.fromisoformat(report.started_at)
+        finished_at = (
+            dt.datetime.fromisoformat(report.finished_at) if report.finished_at else started_at
+        )
+        if finished_at < started_at:
+            raise ValueError("run finished before it started")
+    except (TypeError, ValueError) as exc:
         raise ValueError("run needs a valid source availability timestamp") from exc
-    available = observed_at.date()
+    available = max(started_at.date(), finished_at.date())
     source_hash = _hash(report.model_dump(mode="json"))
     return context.model_copy(
         update={
