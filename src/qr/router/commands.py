@@ -73,8 +73,15 @@ def output_report(report, args):
 
 
 def cmd_harness(args):
+    from qr.broker.models import MarketBar
     from qr.harness.runner import run_harness
+    from qr.ledger.models import StockCode
 
+    bars = (
+        TypeAdapter(dict[StockCode, MarketBar]).validate_json(args.market_bars_file.read_bytes())
+        if args.market_bars_file is not None
+        else None
+    )
     report = run_harness(
         args.date,
         investors=tuple(args.investor or ()),
@@ -84,6 +91,10 @@ def cmd_harness(args):
         temporary_replay=args.temporary_replay,
         max_model_calls=args.max_model_calls,
         top_n=args.top_n,
+        broker_db=args.broker_db,
+        market_bars=bars,
+        submit_broker_orders=args.submit_broker_orders,
+        order_tif=args.order_tif,
     )
     return output_report(report, args)
 
@@ -144,6 +155,12 @@ def register_commands(sub):
     harness.add_argument("--investor", action="append", help="可重复传入，默认所有投资人")
     harness.add_argument("--mode", choices=("daily", "review"), default="daily")
     harness.add_argument("--state-db", type=Path, default=DEFAULT_DB)
+    harness.add_argument("--broker-db", type=Path, help="可选模拟盘委托库")
+    harness.add_argument("--market-bars-file", type=Path, help="当日不复权 OHLCV JSON 对象")
+    harness.add_argument(
+        "--submit-broker-orders", action="store_true", help="由宿主提交当日策略通过的交易审计"
+    )
+    harness.add_argument("--order-tif", choices=("day", "gtc"), default="gtc")
     harness.add_argument("--output-dir", type=Path, default=REPORT_DIR)
     harness.add_argument("--format", choices=("markdown", "json"), default="markdown")
     harness.add_argument("--dry-run", action="store_true", help="在临时副本执行，保留源库")

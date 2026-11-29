@@ -2,7 +2,7 @@
 
 import datetime as dt
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +15,9 @@ from duckdb import Error as DuckDBError
 from langgraph.errors import GraphRecursionError
 from openai import OpenAIError
 
+from qr.broker.models import MarketBar, TimeInForce
+from qr.broker.service import PaperBroker
+from qr.broker.store import BrokerStore
 from qr.contracts import Budget, Decision, JobKind, JobStatus, RunReport
 from qr.factors.builtin import DEFAULT_REGISTRY
 from qr.factors.models import FactorBundle, FactorCitation, FactorContext
@@ -53,8 +56,40 @@ def _workspace(path: Path, *, dry_run: bool, temporary_replay: bool):
         yield store
 
 
+@contextmanager
+def _broker_workspace(path: Path | None, *, dry_run: bool):
+    if path is None:
+        yield None
+        return
+    if not dry_run:
+        with BrokerStore(path, threaded=True) as store:
+            yield store
+        return
+    with (
+        TemporaryDirectory(prefix="qr-broker-preview-") as folder,
+        BrokerStore(Path(folder) / "broker.sqlite3", threaded=True) as store,
+    ):
+        if path.exists():
+            with BrokerStore(path, read_only=True) as source:
+                source.con.backup(store.con)
+        yield store
+
+
 class _Run:
-    def __init__(self, model, roles, definitions, store, data, as_of, clock, max_calls, dry_run):
+    def __init__(
+        self,
+        model,
+        roles,
+        definitions,
+        store,
+        data,
+        as_of,
+        clock,
+        max_calls,
+        dry_run,
+        *,
+        broker_store: BrokerStore | None = None,
+    ):
         self.model, self.roles, self.definitions, self.store = model, roles, definitions, store
         self.data, self.as_of, self.clock = data, as_of, clock
         self.dry_run = dry_run
@@ -66,7 +101,9 @@ class _Run:
         self.factor_bundles: dict[tuple[InvestorScope, str], FactorBundle] = {}
         self.errors = []
         self.investors = {
-            definition.investor: InvestorTools(definition, as_of, store, clock=clock)
+            definition.investor: InvestorTools(
+                definition, as_of, store, clock=clock, broker_store=broker_store
+            )
             for definition in definitions
         }
 
@@ -339,6 +376,21 @@ class _Run:
         if missing:
             self.errors.append(f"invest: no decisions saved for {', '.join(sorted(missing))}")
 
+    def submit_broker_orders(self, broker: PaperBroker, tif: TimeInForce):
+        for bound in self.investors.values():
+            submitted = {
+                order.action_id for order in broker.store.orders(self.as_of, scope=bound.scope)
+            }
+            for audit in self.repository.actions(bound.scope, self.as_of, current=True):
+                intent = audit.action
+                if (
+                    intent.as_of == self.as_of
+                    and intent.action_id not in submitted
+                    and intent.action in {"buy", "increase", "reduce", "exit"}
+                    and audit.check.status == "pass"
+                ):
+                    broker.submit_from_audit(audit, submitted_on=self.as_of, tif=tif)
+
     def review(self):
         prepared = self.report(persist=True)
         pending = {
@@ -374,8 +426,15 @@ def run_harness(
     max_model_calls: int = 80,
     top_n: int = 10,
     settle_paper: Callable[[PaperLedger, RouterReport], None] | None = None,
+    broker_db: Path | None = None,
+    market_bars: Mapping[str, MarketBar]
+    | Callable[[dt.date, set[str]], Mapping[str, MarketBar]]
+    | None = None,
+    submit_broker_orders: bool = False,
+    order_tif: TimeInForce = "gtc",
+    expire_broker_orders: bool = False,
 ):
-    """Run the daily workflow with an optional host settlement step before review."""
+    """Run the daily workflow with opt-in broker matching and host order submission."""
     if mode not in ("daily", "review") or max_model_calls < 1 or top_n < 1:
         raise ValueError("invalid harness mode, budget or pool limit")
     today = clock().date()
@@ -397,7 +456,11 @@ def run_harness(
     data = research_data if research_data is not None else ResearchData(as_of, top_n)
     if data.as_of != as_of:
         raise ValueError("research data date does not match harness date")
-    with _workspace(Path(state_db), dry_run=dry_run, temporary_replay=temporary_replay) as store:
+    broker_path = Path(broker_db) if broker_db is not None else None
+    with (
+        _workspace(Path(state_db), dry_run=dry_run, temporary_replay=temporary_replay) as store,
+        _broker_workspace(broker_path, dry_run=dry_run) as broker_store,
+    ):
         run = _Run(
             resolve_model(model),
             roles,
@@ -408,9 +471,21 @@ def run_harness(
             clock,
             max_model_calls,
             dry_run,
+            broker_store=broker_store,
         )
         if mode == "daily":
+            broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
+            if broker is not None and market_bars is not None:
+                symbols = {
+                    order.ts_code for order in broker.store.orders(as_of) if order.is_working
+                }
+                bars = market_bars(as_of, symbols) if callable(market_bars) else market_bars
+                broker.match_and_settle(as_of, bars, settle_to_ledger=True)
+                if expire_broker_orders:
+                    broker.expire_orders(as_of)
             run.daily()
+            if broker is not None and submit_broker_orders:
+                run.submit_broker_orders(broker, order_tif)
             if settle_paper is not None:
                 report = run.report()
                 with store.transaction():

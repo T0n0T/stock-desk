@@ -75,16 +75,22 @@ _SCOPE = "o.investor=? AND o.account=? AND o.version=?"
 
 
 class BrokerStore:
-    def __init__(self, path: Path = DEFAULT_BROKER_DB, *, read_only: bool = False):
+    def __init__(
+        self,
+        path: Path = DEFAULT_BROKER_DB,
+        *,
+        read_only: bool = False,
+        threaded: bool = False,
+    ):
         self.path = Path(path)
         self.read_only = read_only
         self._missing = read_only and not self.path.exists()
         if read_only:
             database = ":memory:" if self._missing else self.path.resolve().as_uri() + "?mode=ro"
-            self.con = sqlite3.connect(database, uri=True)
+            self.con = sqlite3.connect(database, uri=True, check_same_thread=not threaded)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.con = sqlite3.connect(self.path)
+            self.con = sqlite3.connect(self.path, check_same_thread=not threaded)
         try:
             self.con.execute("PRAGMA foreign_keys=ON")
             self.con.execute("PRAGMA recursive_triggers=ON")
