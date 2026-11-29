@@ -35,7 +35,10 @@ class OfflineResearch:
 
 
 class ScriptedModel(BaseChatModel):
+    skip_broken_brief: bool = False
+    late_assessment: bool = False
     _seen: list = PrivateAttr(default_factory=list)
+    _summaries: list = PrivateAttr(default_factory=list)
 
     @property
     def _llm_type(self):
@@ -67,14 +70,17 @@ class ScriptedModel(BaseChatModel):
         elif "阶段 review。" in system:
             calls = [] if last else [call("task", subagent_type="buffett", description="回答待办")]
         elif "阶段 summary。" in system:
+            if last and last.name == "report_summary":
+                self._summaries.append(json.loads(last.content))
             calls = [] if last else [call("report_summary")]
         elif "candidate_pool" in qr_tools:
             stages = [
                 call("candidate_pool", pool="momentum"),
                 call("candidate_pool", pool="broken_limit_up"),
                 call("save_analysis", ts_code=CODE, summary="价值研究"),
-                call("save_analysis", ts_code=OTHER_CODE, summary="弱转强研究"),
             ]
+            if not self.skip_broken_brief:
+                stages.append(call("save_analysis", ts_code=OTHER_CODE, summary="弱转强研究"))
             calls = stages[len(previous) : len(previous) + 1]
         elif "assigned_research" in qr_tools:
             if not last:
@@ -102,32 +108,75 @@ class ScriptedModel(BaseChatModel):
                     "source_refs": [ref],
                     "idempotency_key": "action",
                 }
-                steps = {
-                    "assigned_research": call(
-                        "record_decision",
-                        ts_code=code,
-                        stance="pass",
-                        conviction=0,
-                        thesis="需要更多证据",
-                    ),
-                    "record_decision": call(
-                        "append_note",
-                        ts_code=code,
-                        body="跟踪研究",
-                        source_refs=[ref],
-                        idempotency_key="note",
-                    ),
-                    "append_note": call(
-                        "save_plan",
-                        ts_code=code,
-                        run_ref=ref,
-                        observation_conditions=["补足证据"],
-                        invalidation_conditions=["研究假设失效"],
-                        idempotency_key="plan",
-                    ),
-                    "save_plan": call("check_action", **action),
-                    "check_action": call("record_action", **action),
+                assessment = {
+                    "ability_circle_understood": True,
+                    "ability_circle_explanation": "能说清如何赚钱",
+                    "moat": {
+                        "dimensions": [
+                            {
+                                "name": name,
+                                "score": 5,
+                                "rationale": "测试评估",
+                                "source_refs": [ref],
+                                "counterevidence": ["反证"],
+                            }
+                            for name in (
+                                "brand",
+                                "switching_costs",
+                                "network_effects",
+                                "scale",
+                                "technology",
+                            )
+                        ]
+                    },
                 }
+                assessment_call = call(
+                    "save_assessment",
+                    ts_code=code,
+                    assessment=assessment,
+                    source_refs=[ref],
+                    idempotency_key="assessment",
+                )
+                decision_call = call(
+                    "record_decision",
+                    ts_code=code,
+                    stance="pass",
+                    conviction=0,
+                    thesis="需要更多证据",
+                )
+                note_call = call(
+                    "append_note",
+                    ts_code=code,
+                    body="跟踪研究",
+                    source_refs=[ref],
+                    idempotency_key="note",
+                )
+                if self.late_assessment:
+                    steps = {
+                        "assigned_research": decision_call,
+                        "record_decision": assessment_call,
+                        "save_assessment": note_call,
+                    }
+                else:
+                    steps = {
+                        "assigned_research": assessment_call,
+                        "save_assessment": decision_call,
+                        "record_decision": note_call,
+                    }
+                steps.update(
+                    {
+                        "append_note": call(
+                            "save_plan",
+                            ts_code=code,
+                            run_ref=ref,
+                            observation_conditions=["补足证据"],
+                            invalidation_conditions=["研究假设失效"],
+                            idempotency_key="plan",
+                        ),
+                        "save_plan": call("check_action", **action),
+                        "check_action": call("record_action", **action),
+                    }
+                )
                 calls = [steps[last.name]] if last.name in steps else []
         elif "respond_review" in qr_tools:
             if not last:
@@ -199,12 +248,19 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
     assert report.source_run.status == JobStatus.DONE, report.source_run.errors
     assert {brief.ts_code for brief in report.source_run.briefs} == {CODE, OTHER_CODE}
     assert report.router_summary == "工作已汇总"
+    assert model._summaries[0]["preview"] is False
     assert all(
         len(item.plans) == len(item.decisions) == len(item.actions) == 1
         for item in report.investors
     )
     buffett, weak = report.investors
     assert buffett.decisions[0].ts_code == CODE and weak.decisions[0].ts_code == OTHER_CODE
+    research_output = next(
+        result
+        for result in buffett.research_audits[0].results
+        if result.rule_id == "buffett.research_output"
+    )
+    assert research_output.status == "pass", research_output.reason
     assert buffett.status.state == "needs_review"
     assert weak.latest_snapshot.unit_nav == 1
     assert buffett.requests[0].proposal.changes == ("比较分行业候选池",)
@@ -234,3 +290,34 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
     )
     assert preview.preview and preview.source_run.status == JobStatus.DONE
     assert db.read_bytes() == before
+
+
+def test_missing_pool_brief_degrades_the_run(tmp_path):
+    report = run_harness(
+        DAY,
+        model=ScriptedModel(skip_broken_brief=True),
+        research_data=OfflineResearch(),
+        state_db=tmp_path / "state.sqlite",
+        clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
+    )
+    assert report.source_run.status == JobStatus.DEGRADED
+    assert any(
+        OTHER_CODE in error and "no analysis briefs" in error for error in report.source_run.errors
+    )
+
+
+def test_assessment_saved_after_decision_is_still_audited(tmp_path):
+    report = run_harness(
+        DAY,
+        model=ScriptedModel(late_assessment=True),
+        research_data=OfflineResearch(),
+        state_db=tmp_path / "state.sqlite",
+        clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
+    )
+    buffett = report.investors[0]
+    research_output = next(
+        result
+        for result in buffett.research_audits[0].results
+        if result.rule_id == "buffett.research_output"
+    )
+    assert research_output.status == "pass", research_output.reason

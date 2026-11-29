@@ -1,11 +1,12 @@
 """Router 领域行为：真实 SQLite 与类型化输入，不依赖行情/LLM 服务。"""
 
 import datetime as dt
+import json
 
 import pytest
 from pydantic import ValidationError
 
-from qr.contracts import JobKind, JobStatus, RunReport
+from qr.contracts import DbEvidence, Decision, JobKind, JobStatus, RunReport
 from qr.router.display import JsonDisplaySkill, MarkdownDisplaySkill
 from qr.router.health import evaluate_health
 from qr.router.models import (
@@ -572,3 +573,33 @@ def test_concurrent_snapshot_import_is_idempotent(tmp_path):
     assert sorted(results) == [0, 0, 0, 1]
     with StateStore(path) as store:
         assert store.snapshots(definition(), DAY) == [snapshot()]
+
+
+def test_compact_report_omits_full_evidence_and_stays_model_sized(tmp_path):
+    from qr.tools.router_tools import compact_report
+
+    evidence = tuple(
+        DbEvidence(table="quotes", field=f"f{index}", value=index, trade_date=DAY)
+        for index in range(80)
+    )
+    decision = Decision(
+        agent="buffett",
+        ts_code="600000.SH",
+        trade_date=DAY,
+        stance="bearish",
+        conviction=50,
+        thesis="估值与盈利不匹配。" * 400,
+        risks=("证据样本长度不足。" * 100,),
+        db_evidence=evidence,
+        llm_called=True,
+    )
+    source = run().model_copy(update={"decisions": (decision,)})
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        report = build_report(source, [definition()], store, persist=False)
+    compact = compact_report(report)
+    rendered = json.dumps(compact, ensure_ascii=False)
+
+    assert compact["investors"][0]["decisions"][0]["stance"] == "bearish"
+    assert compact["investors"][0]["decisions"][0]["evidence"] == 80
+    assert "估值与盈利不匹配。" * 100 not in rendered
+    assert len(rendered) < 20_000

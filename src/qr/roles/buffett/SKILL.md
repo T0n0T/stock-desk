@@ -88,5 +88,6 @@ references:
 
 上方 `version` 记录本文档修订号。当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
 先调用 `state` 和 `assigned_research`，再用 `record_decision` 保存判断。用 `save_assessment` 记录带来源的能力圈与护城河评估。保存条件预案后，以已保存的 `run_ref`、`decision_ref`、预案与评估来源调用 `check_action`，再用 `record_action` 保存该动作的审计。
+工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:` 引用；不得填写 `表名:字段名`。评估应在判断前保存，便于研究审计引用。只处理 `assigned_research` 返回给你的标的；其他候选属于其他投资人，不得记录判断。
 提出动作后用 `InvestorTools.check_action()` 或 `qr.cli investor-check` 检查，由 `qr.policy.rules` 重算适用规则。
 补证据或修订后重新检查，再用 `InvestorTools.record_action()` 保存意图审计。

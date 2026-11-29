@@ -603,7 +603,8 @@ def _common(intent, context):
         for fact in all_facts
     )
     missing_time = any(fact.trade_date is None or fact.available_on is None for fact in all_facts)
-    source_status = "fail" if future else "unknown" if missing_time else "pass"
+    missing_source = not intent.source_refs and intent.action in {"observe", "cancel"}
+    source_status = "fail" if future else "unknown" if missing_time or missing_source else "pass"
     account = context.account
     dated_account = (
         bool(account.source_refs) and account.as_of is not None and account.as_of <= context.as_of
@@ -625,7 +626,7 @@ def _common(intent, context):
         _result(
             "common.sources",
             source_status,
-            "来源事实必须有业务日期和可用日期，且检查日无未来信息",
+            "来源事实必须有业务日期和可用日期，检查日无未来信息，且动作须引用来源",
             refs=tuple(dict.fromkeys(f.source_ref for f in all_facts)),
         ),
         _boolean_result("common.paused", not account.paused, "显式暂停时禁止新增风险"),

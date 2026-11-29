@@ -17,7 +17,7 @@ from qr.router.models import (
     OptimizationRequest,
     RouterReport,
 )
-from qr.store.repository import InvestorRepository
+from qr.store.repository import InvestorAssessment, InvestorRepository
 from qr.store.sqlite import StateStore
 from qr.tools.investor_tools import InvestorTools
 
@@ -142,6 +142,28 @@ def build_report(
                             (run_ref, decision_ref),
                             definition=definition,
                         )
+                        if not context.assessments:
+                            # The investor may have saved the qualitative assessment
+                            # after the decision; bind the latest same-day assessment
+                            # facts so the independent research audit can check them.
+                            latest = {}
+                            for event in repository.events(
+                                scope, run.trade_date, decision.ts_code, current=True
+                            ):
+                                if event.kind == "assessment":
+                                    for fact in InvestorAssessment.model_validate_json(
+                                        event.body
+                                    ).facts(event):
+                                        latest[fact.field] = fact
+                            if latest:
+                                context = repository.resolve_context(
+                                    scope,
+                                    decision.ts_code,
+                                    run.trade_date,
+                                    (run_ref, decision_ref),
+                                    definition=definition,
+                                    assessments=tuple(latest.values()),
+                                )
                     else:
                         context = context_from_run(run, scope, decision.ts_code)
                     intent = ActionIntent(

@@ -319,9 +319,9 @@ def evidence_for_prompt(
             ("debt_to_assets", "资产负债率（%）"),
             ("grossprofit_margin", "毛利率（%）"),
         ):
-            v = r.get(key)
+            v = _num(r.get(key))
             if v is not None:
-                out.append((f"fund_{key}_pct", round(float(v), 2), label))
+                out.append((f"fund_{key}_pct", round(v, 2), label))
 
     ok, note = f.roe_5y_check()
     out.append(("fund_roe_5y_pass", ok, f"ROE 五年门槛：{note}"))

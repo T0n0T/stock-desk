@@ -20,17 +20,24 @@ class ResearchData:
 
     def __init__(self, as_of: date, top_n: int = 10):
         self.as_of, self.top_n = as_of, top_n
+        self._environment = None
+        self._candidates = {}
 
     def environment(self):
+        if self._environment is not None:
+            return self._environment
         with stock_cache.connect() as con:
             cycle = sentiment_cycle.assess(con, self.as_of)
-            return {
+            self._environment = {
                 "cycle": asdict(cycle) if cycle else None,
                 "mainline": themes.market_mainline(con, self.as_of),
                 "limit_up_stats": sentiment_cycle.daily_stats(con, self.as_of),
             }
+            return self._environment
 
     def candidates(self, pool):
+        if pool in self._candidates:
+            return self._candidates[pool]
         day = self.as_of
         with stock_cache.connect() as con:
             if not stock_cache.data_is_ready(con, day):
@@ -84,6 +91,7 @@ class ResearchData:
                     observed=row.get("gain"),
                 )
                 output[code] = (row.get("name") or code, tuple(facts), (hit,))
+            self._candidates[pool] = output
             return output
 
     def quote(self, code):
@@ -112,7 +120,7 @@ class ResearchData:
         annual_roe = [
             {
                 "year": int(str(row["end_date"])[:4]),
-                "value": row["roe"],
+                "value": fundamentals._num(row.get("roe")),
                 "available_on": date.fromisoformat(str(row["ann_date"])).isoformat(),
             }
             for row in snapshot.annual[:5]
@@ -141,7 +149,7 @@ class ResearchData:
             values.update(
                 pe_quantile_5y=("daily_basic", quantile),
                 pe_history_years=("daily_basic", years),
-                pe_basis_consistent=("daily_basic", "true"),
+                pe_basis_consistent=("daily_basic", "true" if years >= 5 else "false"),
             )
         facts.extend(
             _fact(day, f"tushare.{table}", field, value)
@@ -170,43 +178,57 @@ class ResearchData:
 
 def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates):
     facts = {}
+    cache = {}
 
     def market_environment() -> dict:
         """Read the bound day's limit-up counts, market cycle and leading themes."""
-        return data.environment()
+        if "environment" not in cache:
+            cache["environment"] = data.environment()
+        return cache["environment"]
 
     def candidate_pool(pool: Pool) -> dict:
         """Read an enabled candidate pool. Filter hits are screening results, separate from facts."""
         if pool not in allowed_pools:
             raise ValueError("pool unavailable in this run")
-        rows = data.candidates(pool)
-        candidates[pool] = rows
-        return {
-            code: {"name": name, "db_evidence": evidence, "filter_hits": hits}
-            for code, (name, evidence, hits) in rows.items()
-        }
+        key = ("pool", pool)
+        if key not in cache:
+            rows = data.candidates(pool)
+            candidates[pool] = rows
+            cache[key] = {
+                code: {"name": name, "db_evidence": evidence, "filter_hits": hits}
+                for code, (name, evidence, hits) in rows.items()
+            }
+        return cache[key]
 
     def stock_quote(ts_code: str) -> tuple[DbEvidence, ...]:
         """Read and capture the bound day's close and valuation fields for a stock."""
-        result = data.quote(ts_code)
-        facts.setdefault(ts_code, {}).update(quote=result)
-        return result
+        key = ("quote", ts_code)
+        if key not in cache:
+            cache[key] = data.quote(ts_code)
+            facts.setdefault(ts_code, {}).update(quote=cache[key])
+        return cache[key]
 
     def stock_fundamentals(ts_code: str) -> tuple[DbEvidence, ...]:
         """Read and capture financial facts announced by the bound business date."""
-        result = data.financials(ts_code)
-        facts.setdefault(ts_code, {}).update(financials=result)
-        return result
+        key = ("fundamentals", ts_code)
+        if key not in cache:
+            cache[key] = data.financials(ts_code)
+            facts.setdefault(ts_code, {}).update(financials=cache[key])
+        return cache[key]
 
     def stock_sentiment(ts_code: str) -> dict:
         """Read dated stock announcements, research and Q&A with fetch failures."""
-        result, evidence = data.sentiment(ts_code)
-        facts.setdefault(ts_code, {}).update(sentiment=evidence)
-        return result
+        key = ("sentiment", ts_code)
+        if key not in cache:
+            cache[key] = data.sentiment(ts_code)
+            facts.setdefault(ts_code, {}).update(sentiment=cache[key][1])
+        return cache[key][0]
 
     def macro_news() -> dict:
         """Read published macro numbers, policies and news through the bound day."""
-        return data.macro()
+        if "macro" not in cache:
+            cache["macro"] = data.macro()
+        return cache["macro"]
 
     def save_analysis(
         ts_code: str,

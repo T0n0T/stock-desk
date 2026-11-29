@@ -263,6 +263,10 @@ class InvestorRepository:
         """Resolve exact same-scope, same-stock, business-and-availability-visible refs."""
         if not isinstance(ref, str) or not ref.strip():
             raise ValueError("empty reference")
+        if ":" not in ref:
+            raise ValueError(
+                f"reference needs a prefix such as event:/action:/evidence:/run:/decision/: {ref}"
+            )
         prefix, _, identifier = ref.partition(":")
         if prefix in {"event", "plan"}:
             matches = [
@@ -466,15 +470,20 @@ class InvestorRepository:
             if authoritative.positions is not None
             else _merge_accounts(account_sources, paused=definition.paused)
         )
-        for event in assessment_events.values():
-            for assessment in InvestorAssessment.model_validate_json(event.body).facts(event):
-                if assessment.field in judgments or assessment.field in facts:
-                    raise ValueError(f"conflicting assessment field: {assessment.field}")
-                judgments[assessment.field] = assessment
-        for assessment in assessments:
-            if assessment.field in judgments or assessment.field in facts:
+
+        def merge_assessment(assessment):
+            if assessment.field in facts:
+                raise ValueError(f"conflicting assessment field: {assessment.field}")
+            existing = judgments.get(assessment.field)
+            if existing is not None and existing != assessment:
                 raise ValueError(f"conflicting assessment field: {assessment.field}")
             judgments[assessment.field] = assessment
+
+        for event in assessment_events.values():
+            for assessment in InvestorAssessment.model_validate_json(event.body).facts(event):
+                merge_assessment(assessment)
+        for assessment in assessments:
+            merge_assessment(assessment)
         observation, invalidation = (), ()
         if plans:
             plan = DailyPlan.model_validate_json(next(iter(plans.values())).body)

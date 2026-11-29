@@ -688,3 +688,81 @@ def test_audit_and_archived_context_roll_back_together(tmp_path, monkeypatch):
             toolkit(store).record_action(CODE, "observe", "rollback", idempotency_key="a")
         assert store.con.execute("SELECT COUNT(*) FROM evidence_packages").fetchone() == (0,)
         assert store.con.execute("SELECT COUNT(*) FROM action_audits").fetchone() == (0,)
+
+
+def test_bare_reference_is_rejected_with_prefix_hint(tmp_path):
+    from qr.store.repository import InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        tools = toolkit(store)
+        with pytest.raises(ValueError, match="prefix"):
+            InvestorRepository(store).reference("event-abc", tools.scope, CODE, DAY)
+
+
+def test_resolve_context_deduplicates_identical_assessment_facts(tmp_path):
+    from qr.investor.models import PolicyContext
+    from qr.store.repository import InvestorAssessment, InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        tools = toolkit(store)
+        repo = InvestorRepository(store)
+        imported_run(repo, tools.scope)
+        run_ref = f"run:r-{DAY}"
+        assessment = InvestorAssessment(
+            ability_circle_understood=True,
+            ability_circle_explanation="生意模式能说清",
+        )
+        event = tools.save_assessment(
+            CODE,
+            assessment,
+            source_refs=(run_ref,),
+            idempotency_key="assessment",
+        )
+        package = repo.import_evidence(
+            PolicyContext(
+                scope=tools.scope,
+                as_of=DAY,
+                assessments=assessment.facts(event),
+            ),
+            CODE,
+            source_refs=(run_ref,),
+            idempotency_key="assessment-package",
+            clock=lambda: NOW,
+        )
+
+        resolved = repo.resolve_context(
+            tools.scope,
+            CODE,
+            DAY,
+            (f"evidence:{package.package_id}", f"event:{event.event_id}"),
+            definition=tools.definition,
+        )
+
+    assert {fact.field for fact in resolved.assessments} == {
+        "ability_circle_understood",
+        "ability_circle_explanation",
+    }
+
+
+def test_assessment_facts_use_latest_value_per_field(tmp_path):
+    from qr.store.repository import InvestorAssessment, InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        tools = toolkit(store)
+        imported_run(InvestorRepository(store), tools.scope)
+        run_ref = f"run:r-{DAY}"
+        for key, understood in (("first", True), ("latest", False)):
+            tools.save_assessment(
+                CODE,
+                InvestorAssessment(
+                    ability_circle_understood=understood,
+                    ability_circle_explanation=key,
+                ),
+                source_refs=(run_ref,),
+                idempotency_key=key,
+            )
+
+        facts = {fact.field: fact.value for fact in tools.assessment_facts(CODE)}
+
+    assert facts["ability_circle_understood"] is False
+    assert facts["ability_circle_explanation"] == "latest"

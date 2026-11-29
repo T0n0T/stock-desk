@@ -52,9 +52,10 @@ def _workspace(path: Path, *, dry_run: bool, temporary_replay: bool):
 
 
 class _Run:
-    def __init__(self, model, roles, definitions, store, data, as_of, clock, max_calls):
+    def __init__(self, model, roles, definitions, store, data, as_of, clock, max_calls, dry_run):
         self.model, self.roles, self.definitions, self.store = model, roles, definitions, store
         self.data, self.as_of, self.clock = data, as_of, clock
+        self.dry_run = dry_run
         self.budget = CallBudget(max_calls, RLock())
         self.repository = InvestorRepository(store)
         self.run_id = f"harness-{uuid4().hex}"
@@ -110,9 +111,13 @@ class _Run:
         }
 
     def _save_decision(self, bound, code, stance, conviction, thesis, risks, kb_claims):
-        assigned = self.assigned.get(bound.scope, {}).get(code)
+        available = self.assigned.get(bound.scope, {})
+        assigned = available.get(code)
         if assigned is None:
-            raise ValueError("security has no research assigned to this investor")
+            raise ValueError(
+                "security has no research assigned to this investor; assigned: "
+                + (", ".join(sorted(available)) or "none")
+            )
         brief, _, _ = assigned
         decision = Decision(
             agent=bound.scope.investor,
@@ -129,6 +134,8 @@ class _Run:
         ref = f"decision:{self.run_id}:{bound.scope.investor}:{code}"
         scope = bound.scope
         derived = context_from_decision(decision.model_copy(update={"db_evidence": ()}), scope)
+        if assessments := bound.assessment_facts(code):
+            derived = derived.model_copy(update={"assessments": assessments})
         with self.store.transaction():
             self.repository.import_evidence(
                 derived,
@@ -162,7 +169,9 @@ class _Run:
             budget=Budget(max_llm_calls=self.budget.limit, used_llm_calls=self.budget.used),
             errors=tuple(self.errors),
         )
-        return build_report(run, self.definitions, self.store, persist=persist)
+        return build_report(run, self.definitions, self.store, persist=persist).model_copy(
+            update={"preview": self.dry_run}
+        )
 
     def phase(self, stage, instructions, children=()):
         try:
@@ -202,7 +211,7 @@ class _Run:
         research = self.child(
             "researcher",
             research_tools(self.data, pools, self._save_analysis, observed),
-            f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，再保存结构化摘要。",
+            f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，再对每个池的全部候选逐一调用 save_analysis；即使结论是回避，也要保存事实、理由与证据缺口。",
         )
         self.phase("research", "调用 researcher 子角色生成并保存投研摘要。", [research])
         if unseen := pools - observed.keys():
@@ -211,6 +220,11 @@ class _Run:
             if any(observed.values()):
                 self.errors.append("research: no analysis briefs saved")
             return
+        unsaved = {code for rows in observed.values() for code in rows} - self.briefs.keys()
+        if unsaved:
+            self.errors.append(
+                f"research: no analysis briefs saved for {', '.join(sorted(unsaved))}"
+            )
         children = [
             self.child(
                 name,
@@ -220,7 +234,11 @@ class _Run:
             for name, bound in self.investors.items()
             if bound.scope in self.assigned
         ]
-        self.phase("invest", "对每个可用子角色调用 task，要求各自完成其判断及预案。", children)
+        self.phase(
+            "invest",
+            "对每个可用子角色调用 task，要求各自读取 assigned_research 完成判断、预案、动作自查与审计；任务描述不要复制其他投资人的候选清单。",
+            children,
+        )
         missing = {
             f"{scope.investor}/{code}"
             for scope, assignments in self.assigned.items()
@@ -298,6 +316,7 @@ def run_harness(
             as_of,
             clock,
             max_model_calls,
+            dry_run,
         )
         if mode == "daily":
             run.daily()

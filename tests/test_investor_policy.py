@@ -720,3 +720,13 @@ def test_annual_roe_row_availability_must_follow_its_completed_calendar_year():
     ]
     check = evaluate(buffett_context(roe_5y=rows))
     assert rule(check, "buffett.roe_5y").status == "unknown"
+
+
+def test_action_without_source_refs_cannot_pass_common_sources():
+    action = intent("observe").model_copy(update={"source_refs": ()})
+    ctx = context(fact("mkt_phase", "launch"))
+    check = evaluate_action(action, ctx, get_policy(scope()))
+    sources = next(result for result in check.results if result.rule_id == "common.sources")
+
+    assert sources.status == "unknown"
+    assert check.status == "needs_evidence"

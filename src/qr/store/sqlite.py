@@ -247,7 +247,9 @@ class StateStore:
             ).fetchone()
             if existing:
                 if existing != (str(available_on), brief.model_dump_json()):
-                    raise ValueError("analysis brief conflict")
+                    raise ValueError(
+                        "analysis brief already saved for this run; refusing different content"
+                    )
                 return
             self.con.execute(
                 "INSERT INTO analysis_briefs VALUES (?,?,?,?,?)",

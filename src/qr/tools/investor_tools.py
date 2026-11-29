@@ -122,6 +122,17 @@ class InvestorTools:
                 evidence_packages=tuple(self._repo.packages(self.scope, self.as_of, ts_code)),
             )
 
+    def assessment_facts(self, ts_code):
+        """Return this investor's latest same-day assessment facts for a stock."""
+        ResearchEvent.valid_code(ts_code)
+        with self._store.transaction(write=False):
+            facts = {}
+            for event in self._repo.events(self.scope, self.as_of, ts_code, current=True):
+                if event.kind == "assessment":
+                    for fact in InvestorAssessment.model_validate_json(event.body).facts(event):
+                        facts[fact.field] = fact
+            return tuple(facts.values())
+
     def _moment(self, dry_run):
         now = self._clock()
         if not isinstance(now, dt.datetime):
@@ -507,7 +518,11 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         source_refs: list[str] | None = None,
         supersedes_id: str | None = None,
     ) -> ResearchEvent:
-        """Save a sourced qualitative assessment of ability circle or moat."""
+        """Save a sourced qualitative assessment of ability circle or moat.
+
+        source_refs must be existing evidence:/run:/event:/decision: references,
+        never raw table:field names.
+        """
         return bound.save_assessment(
             ts_code,
             assessment,
@@ -524,7 +539,10 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         idempotency_key: str,
         supersedes_id: str | None = None,
     ) -> ResearchEvent:
-        """Append a conditional plan with both observation and invalidation conditions."""
+        """Append a conditional plan with both observation and invalidation conditions.
+
+        run_ref must be the exact run_ref returned by assigned_research.
+        """
         return bound.save_plan(
             ts_code,
             run_ref=run_ref,
@@ -544,7 +562,11 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         limit_price: Decimal | None = None,
         supersedes_action_id: str | None = None,
     ):
-        """Recompute strategy checks on an intended action from scoped sources and account facts."""
+        """Recompute strategy checks on an intended action from scoped sources and account facts.
+
+        source_refs must be existing evidence:/run:/event:/decision: references,
+        never raw table:field names.
+        """
         return bound.check_action(
             ts_code,
             action,
@@ -566,7 +588,11 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         limit_price: Decimal | None = None,
         supersedes_action_id: str | None = None,
     ) -> ActionAudit:
-        """Append an intent audit, recomputing every rule using the supplied source references."""
+        """Append an intent audit, recomputing every rule using the supplied source references.
+
+        source_refs must be existing evidence:/run:/event:/decision: references,
+        never raw table:field names.
+        """
         return bound.record_action(
             ts_code,
             action,
