@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
-from qr.investor.schema import upgrade
+from qr.investor.schema import upgrade as upgrade_investor
+from qr.ledger.schema import upgrade as upgrade_ledger
 from qr.router.models import (
     InvestorDefinition,
     InvestorStatus,
@@ -68,7 +69,7 @@ class StateStore:
                     if ("metadata",) in tables
                     else []
                 )
-                if versions not in ([(1,)], [(2,)]):
+                if versions not in ([(1,)], [(2,)], [(3,)]):
                     raise ValueError("unsupported router state schema version")
             elif not read_only:
                 self.con.executescript(SCHEMA)
@@ -77,7 +78,11 @@ class StateStore:
             self.con.execute("PRAGMA foreign_keys=ON")
             if not read_only:
                 with self.transaction():
-                    upgrade(self.con)
+                    version = self.con.execute("SELECT version FROM metadata").fetchone()[0]
+                    if version == 1:
+                        upgrade_investor(self.con)
+                    if version < 3:
+                        upgrade_ledger(self.con)
         except (ValueError, sqlite3.Error):
             self.con.close()
             raise

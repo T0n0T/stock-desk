@@ -11,7 +11,16 @@ import math
 import re
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+
+from qr.ledger.models import PositionView
 
 _CODE = re.compile(r"^[0-9]{6}\.(SH|SZ|BJ)$")
 Identifier = Annotated[str, Field(min_length=1, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")]
@@ -182,6 +191,17 @@ class AccountContext(Frozen):
     cash_known: bool = Field(default=False, strict=True)
     cash: Number | None = Field(default=None, ge=0)
     nav_known: bool = Field(default=False, strict=True)
+    equity: Number | None = Field(default=None, ge=0)
+    positions: tuple[PositionView, ...] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize(self, handler):
+        """Preserve the canonical input of archived v2 audits."""
+        payload = handler(self)
+        for name in ("equity", "positions"):
+            if payload.get(name) is None:
+                payload.pop(name, None)
+        return payload
 
     @model_validator(mode="after")
     def consistent(self) -> AccountContext:

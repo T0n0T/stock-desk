@@ -228,8 +228,10 @@ def main(argv: list[str] | None = None) -> int:
 
     register_commands(sub)
     from qr.investor.commands import register_commands as register_investor_commands
+    from qr.ledger.commands import register_commands as register_ledger_commands
 
     register_investor_commands(sub)
+    register_ledger_commands(sub)
 
     args = p.parse_args(argv)
     try:

@@ -28,6 +28,7 @@ from qr.investor.models import (
 )
 from qr.investor.policy import canonical_hash
 from qr.investor.schema import TABLES
+from qr.ledger.service import PaperLedger
 from qr.router.models import DailyPlan, InvestorDefinition
 from qr.router.state import StateStore
 
@@ -392,7 +393,28 @@ class InvestorRepository:
             dry_run=dry_run,
         )
 
-    def account_context(self, definition, as_of):
+    def account_context(self, definition, as_of, ts_code=None):
+        scope = InvestorScope(
+            investor=definition.investor,
+            account_id=definition.account_id,
+            strategy_version=definition.strategy_version,
+        )
+        ledger = PaperLedger(self.store).state(scope, as_of)
+        if ledger is not None:
+            return AccountContext(
+                as_of=as_of,
+                source_refs=ledger.source_refs,
+                paused=definition.paused,
+                cash_known=True,
+                cash=float(ledger.cash),
+                position_known=True,
+                has_position=any(
+                    ts_code is None or pos.ts_code == ts_code for pos in ledger.positions
+                ),
+                nav_known=ledger.unit_nav is not None,
+                equity=float(ledger.equity) if ledger.equity is not None else None,
+                positions=ledger.positions,
+            )
         snapshots = self.store.snapshots(definition, as_of)
         latest = snapshots[-1] if snapshots else None
         if latest is None:
@@ -427,7 +449,8 @@ class InvestorRepository:
         if len(plans) > 1:
             raise ValueError("multiple plan references are ambiguous")
         facts, judgments = {}, {}
-        account_sources = [self.account_context(definition, as_of)]
+        authoritative = self.account_context(definition, as_of, ts_code)
+        account_sources = [authoritative]
         for package in packages.values():
             for fact in package.context.facts:
                 if fact.field in facts and facts[fact.field] != fact:
@@ -438,7 +461,11 @@ class InvestorRepository:
                     raise ValueError(f"conflicting assessment field: {fact.field}")
                 judgments[fact.field] = fact
             account_sources.append(package.context.account)
-        account = _merge_accounts(account_sources, paused=definition.paused)
+        account = (
+            authoritative
+            if authoritative.positions is not None
+            else _merge_accounts(account_sources, paused=definition.paused)
+        )
         for event in assessment_events.values():
             for assessment in InvestorAssessment.model_validate_json(event.body).facts(event):
                 if assessment.field in judgments or assessment.field in facts:

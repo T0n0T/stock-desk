@@ -23,7 +23,7 @@ PYTHONPATH=src .venv/bin/python -m pytest tests/ -q
 
 顶层汇总包含两位投资人的条件预案、独立账户快照、收益状态、优化追问和动作审计。
 使用 `investor-state` 查看自身状态，`investor-check` 重算策略自查，`investor-action` 记录动作审计。操作见 [投资人工具使用说明](docs/05-投资人工具与策略自查.md)。
-模拟盘账本、P0 闸门回测、P1/P2/P3 和 strict_rules 执行器见 [路线图](docs/02-路线图.md)。
+宿主使用 `ledger` 记录成交、出入金和收盘估值。见 [模拟盘账本与闭环](docs/06-模拟盘账本与闭环.md)。长周期策略回测按需延后，见 [路线图](docs/02-路线图.md)。
 默认最近 20 个估值间隔收益为负时追问对应投资人；没有报告日模拟盘净值则显示样本不足。
 净值导入、投资人配置和提案回填见 [router 使用说明](docs/04-router与投资人状态.md)，
 agent 工作流见 [investor-router skill](skills/investor-router/SKILL.md)。
@@ -180,11 +180,11 @@ class MyInvestor(InvestorWorker):
 **关键缺口（影响结论可信度）**
 
 - **回测与判断脱节**：`qr.cli backtest` 回测的是 20 日涨幅动量池，与两位投资人无关；
-  `portfolio.py` 的断板回测不含情绪周期/题材主线闸门。**这是 P0。**
+  `portfolio.py` 的断板回测不含情绪周期/题材主线闸门。现行策略的长周期回测按需推进。
 - **无批量历史入口**：只能一天一天跑 `daily`，无法重放区间
 - **无可执行信号落盘**：`data/runs/` 存的是判断，不是 `{代码,动作,价格,止损}`
 - **无自动调度**：`src/qr/jobs/__init__.py` 是 0 行空文件
-- **账户闭环待接入**：已有净值导入、收益状态与复盘提案；尚无模拟撮合和账本生成
+- **自动撮合待接入**。模拟盘成交及估值由宿主显式调用，账本净值已用于收益状态与复盘
 - **研究 worker 待独立编排**：汇总支持 `RunReport.briefs`，日运行尚未生产独立研究摘要
 
 **数据层**

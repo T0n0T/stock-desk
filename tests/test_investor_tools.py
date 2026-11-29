@@ -58,7 +58,7 @@ def test_v1_upgrade_preserves_legacy_rows_and_read_only_does_not_upgrade(tmp_pat
         assert store.con.execute("SELECT version FROM metadata").fetchone() == (1,)
     assert path.read_bytes() == before
     with StateStore(path) as store:
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (2,)
+        assert store.con.execute("SELECT version FROM metadata").fetchone() == (3,)
         assert store.snapshots(definition(), DAY) == [snapshot()]
         assert (
             store.con.execute("SELECT payload FROM statuses").fetchone()[0]
@@ -440,7 +440,7 @@ def test_own_review_answer_preview_idempotency_scope_and_cooldown_inputs(tmp_pat
 
 def test_v1_requests_proposals_survive_upgrade_and_failure_rolls_back_ddl(tmp_path, monkeypatch):
     import qr.router.state as state_module
-    from qr.investor import schema
+    from qr.ledger import schema
     from qr.router.models import OptimizationProposal
 
     path = tmp_path / "v1.sqlite"
@@ -473,7 +473,7 @@ def test_v1_requests_proposals_survive_upgrade_and_failure_rolls_back_ddl(tmp_pa
         raise sqlite3.OperationalError("simulated migration interruption")
 
     with monkeypatch.context() as patch:
-        patch.setattr(state_module, "upgrade", broken_upgrade)
+        patch.setattr(state_module, "upgrade_ledger", broken_upgrade)
         with pytest.raises(sqlite3.OperationalError, match="interruption"):
             StateStore(path)
     with StateStore(path, read_only=True) as store:
