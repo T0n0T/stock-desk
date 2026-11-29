@@ -1,18 +1,16 @@
 import datetime as dt
 import json
-import sqlite3
 from decimal import Decimal
 
 import pytest
 
 from qr.cli import main
 from qr.investor.models import InvestorScope
-from qr.investor.schema import upgrade
-from qr.investor.tools import InvestorTools
 from qr.ledger.models import CashFlow, PaperFill
 from qr.ledger.service import PaperLedger
 from qr.router.models import InvestorDefinition, PerformanceSnapshot
-from qr.router.state import SCHEMA, StateStore
+from qr.store.sqlite import StateStore
+from qr.tools.investor_tools import InvestorTools
 
 DAY = dt.date(2026, 11, 24)
 NEXT = DAY + dt.timedelta(days=1)
@@ -28,23 +26,6 @@ def fill(day=DAY, action="buy", quantity=10, price=20, **kwargs):
     return PaperFill(
         trade_date=day, ts_code=CODE, action=action, quantity=quantity, price=price, **kwargs
     )
-
-
-def test_v2_read_only_and_upgrade(tmp_path):
-    path = tmp_path / "v2.db"
-    with sqlite3.connect(path) as con:
-        con.executescript(SCHEMA)
-        upgrade(con)
-    before = path.read_bytes()
-    with StateStore(path, read_only=True) as store:
-        assert PaperLedger(store).state(SCOPE, DAY) is None
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (2,)
-    assert path.read_bytes() == before
-    with StateStore(path) as store:
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (3,)
-        PaperLedger(store).cash(SCOPE, flow(), key="init")
-        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
-            store.con.execute("DELETE FROM paper_events")
 
 
 def test_share_accounting_and_historical_isolation(tmp_path):

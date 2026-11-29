@@ -6,7 +6,7 @@
   **超过 15 分钟仍未跑完**；50 只 × 2.9 年只要 1.7 秒。
   耗时约每 1 万 bar 1 秒，近乎线性。
 * 因此本模块**强制上限**：单次回测标的数 ≤ 300，超出直接报错。
-  全市场粗算必须在 SQL 层完成（见 data/stock_cache.py）。
+  全市场粗算在研究数据层完成（见 research/stock_cache.py）。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import akquant as aq
 import polars as pl
 from akquant import Strategy
 
-from qr.data import stock_cache as sc
+from qr.research import stock_cache as sc
 
 MAX_SYMBOLS = 300
 BROKER_PROFILE = "cn_stock_t1_low_fee"  # A股 T+1 + 佣金/印花税/过户费 + 100股整手
@@ -67,7 +67,7 @@ class BacktestResult:
 def _metric(md, key: str, default: float = 0.0) -> float:
     try:
         return float(md.loc[key].value)
-    except Exception:
+    except (AttributeError, KeyError, TypeError, ValueError):
         return default
 
 
@@ -112,9 +112,7 @@ def run_buy_and_hold(
     # 每只标的的首根收盘价，用于把资金折算成股数
     first_close: dict[str, float] = {}
     for sym, sub in df.sort("date").group_by("symbol", maintain_order=True):
-        first_close[str(sym[0]) if isinstance(sym, tuple) else str(sym)] = float(
-            sub["close"][0]
-        )
+        first_close[str(sym[0]) if isinstance(sym, tuple) else str(sym)] = float(sub["close"][0])
     n = len(present)
     per_name_cash = initial_cash * position_pct / n if n else 0.0
     lots: dict[str, int] = {}
@@ -142,7 +140,7 @@ def run_buy_and_hold(
     if hasattr(r, "equity_curve") and r.equity_curve is not None:
         try:
             curve = tuple(float(x) for x in r.equity_curve)
-        except Exception:
+        except (TypeError, ValueError):
             curve = ()
 
     init_v = _metric(md, "initial_market_value", initial_cash)

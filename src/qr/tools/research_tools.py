@@ -1,0 +1,245 @@
+"""Date-bound researcher tools. Facts are captured from host data sources."""
+
+import json
+from dataclasses import asdict
+from datetime import date
+from typing import Literal
+
+from qr.contracts import AnalysisBrief, DbEvidence, FilterHit, KbClaim
+from qr.research import fundamentals, macro, pools, sentiment, sentiment_cycle, stock_cache, themes
+
+Pool = Literal["momentum", "broken_limit_up"]
+
+
+def _fact(day, table, field, value, note=None):
+    return DbEvidence(table=table, field=field, value=value, trade_date=day, note=note)
+
+
+class ResearchData:
+    """Host adapter for the read-only cache and publication-filtered feeds."""
+
+    def __init__(self, as_of: date, top_n: int = 10):
+        self.as_of, self.top_n = as_of, top_n
+
+    def environment(self):
+        with stock_cache.connect() as con:
+            cycle = sentiment_cycle.assess(con, self.as_of)
+            return {
+                "cycle": asdict(cycle) if cycle else None,
+                "mainline": themes.market_mainline(con, self.as_of),
+                "limit_up_stats": sentiment_cycle.daily_stats(con, self.as_of),
+            }
+
+    def candidates(self, pool):
+        day = self.as_of
+        with stock_cache.connect() as con:
+            if not stock_cache.data_is_ready(con, day):
+                raise ValueError(f"{day} 行情未就绪")
+            cycle = sentiment_cycle.assess(con, day)
+            tag_day = (
+                stock_cache.prev_trade_date(con, day, 2) if pool == "broken_limit_up" else None
+            )
+            output = {}
+            for row in pools.pool_for(pool, con, day, top_n=self.top_n).iter_rows(named=True):
+                code = row["ts_code"]
+                fields = (
+                    ("close", "close_qfq"),
+                    ("gain", "gain_20d"),
+                    ("pe_ttm", "pe_ttm"),
+                    ("pb", "pb"),
+                    ("dv_ttm", "dv_ttm"),
+                    ("total_mv", "total_mv"),
+                    ("turnover_rate", "turnover_rate"),
+                    ("dist_ma5_pct", "dist_ma5_pct"),
+                    ("t1_long_lower_shadow", "t1_long_lower_shadow"),
+                    ("t1_gap_up_recover", "t1_gap_up_recover"),
+                )
+                facts = [
+                    _fact(day, "stock_stk_factor_pro", field, row[key])
+                    for key, field in fields
+                    if row.get(key) is not None
+                ]
+                flags = [
+                    (key, row[key], "T+0/T+1")
+                    for key in ("limit_up_t0", "broken_t1")
+                    if row.get(key) is not None
+                ]
+                if tag_day:
+                    previous = stock_cache.prev_trade_date(con, day)
+                    dates = [tag_day.isoformat(), previous.isoformat(), day.isoformat()]
+                    flags.extend(zip(("t0_date", "t1_date", "t2_date"), dates, ("交易日",) * 3))
+                    flags.append(("trading_sessions", json.dumps(dates), "已核对缓存交易日历"))
+                theme = themes.assess(con, tag_day, code, rank_day=day) if tag_day else None
+                facts.extend(
+                    _fact(day, "stock_limit_list_ths", field, value, note)
+                    for field, value, note in (
+                        *flags,
+                        *(cycle.as_evidence() if cycle else ()),
+                        *(theme.as_evidence() if theme else ()),
+                    )
+                )
+                hit = FilterHit(
+                    condition="T+0 涨停且 T+1 断板" if tag_day else "20 日动量超过候选阈值",
+                    passed=True,
+                    observed=row.get("gain"),
+                )
+                output[code] = (row.get("name") or code, tuple(facts), (hit,))
+            return output
+
+    def quote(self, code):
+        with stock_cache.connect() as con:
+            row = con.execute(
+                "SELECT close,close_qfq,pe_ttm,pb FROM stock_stk_factor_pro WHERE trade_date=? AND ts_code=?",
+                (self.as_of, code),
+            ).fetchone()
+        return tuple(
+            _fact(self.as_of, "stock_stk_factor_pro", field, value)
+            for field, value in zip(("close", "close_qfq", "pe_ttm", "pb"), row or ())
+            if value is not None
+        )
+
+    def financials(self, code):
+        try:
+            snapshot = fundamentals.fetch(code, self.as_of)
+        except fundamentals.Unavailable as exc:
+            raise ValueError("基本面数据源不可用") from exc
+        day = self.as_of
+        facts = [
+            _fact(day, "tushare.fundamentals", field, value, note)
+            for field, value, note in fundamentals.evidence_for_prompt(code, day, snapshot=snapshot)
+        ]
+        latest = snapshot.latest or {}
+        annual_roe = [
+            {
+                "year": int(str(row["end_date"])[:4]),
+                "value": row["roe"],
+                "available_on": date.fromisoformat(str(row["ann_date"])).isoformat(),
+            }
+            for row in snapshot.annual[:5]
+            if fundamentals._num(row.get("roe")) is not None
+        ]
+        values = {
+            "operating_cash_flow": ("cashflow", snapshot.operating_cash_flow),
+            "capital_expenditure": ("cashflow", snapshot.capital_expenditure),
+            "net_margin": ("fina_indicator", fundamentals._num(latest.get("netprofit_margin"))),
+            "debt_to_assets": ("fina_indicator", fundamentals._num(latest.get("debt_to_assets"))),
+            "current_pe": ("daily_basic", fundamentals._num(snapshot.pe_ttm)),
+        }
+        if latest.get("end_date"):
+            values["net_margin_period"] = (
+                "fina_indicator",
+                date.fromisoformat(str(latest["end_date"])).isoformat(),
+            )
+            values["net_margin_basis"] = ("fina_indicator", "财报净利率（%）")
+        if annual_roe:
+            values["roe_5y"] = ("fina_indicator", json.dumps(annual_roe))
+        if "dividend" not in snapshot.failed:
+            values["dividend_years"] = ("dividend", json.dumps(snapshot.implemented_years))
+            values["dividends_implemented"] = ("dividend", "true")
+        if (history := fundamentals.pe_history(code, day)) is not None:
+            quantile, years = history
+            values.update(
+                pe_quantile_5y=("daily_basic", quantile),
+                pe_history_years=("daily_basic", years),
+                pe_basis_consistent=("daily_basic", "true"),
+            )
+        facts.extend(
+            _fact(day, f"tushare.{table}", field, value)
+            for field, (table, value) in values.items()
+            if value is not None
+        )
+        return tuple(facts)
+
+    def sentiment(self, code):
+        bundle = sentiment.collect(code, self.as_of)
+        return asdict(bundle), tuple(
+            _fact(
+                item.day,
+                f"tushare.{item.kind}",
+                f"sentiment_item_{index}",
+                item.title,
+                item.source or None,
+            )
+            for index, item in enumerate(bundle.items)
+        )
+
+    def macro(self):
+        bundle = macro.collect(self.as_of, include_undated_monthly=False)
+        return asdict(bundle)
+
+
+def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates):
+    facts = {}
+
+    def market_environment() -> dict:
+        """Read the bound day's limit-up counts, market cycle and leading themes."""
+        return data.environment()
+
+    def candidate_pool(pool: Pool) -> dict:
+        """Read an enabled candidate pool. Filter hits are screening results, separate from facts."""
+        if pool not in allowed_pools:
+            raise ValueError("pool unavailable in this run")
+        rows = data.candidates(pool)
+        candidates[pool] = rows
+        return {
+            code: {"name": name, "db_evidence": evidence, "filter_hits": hits}
+            for code, (name, evidence, hits) in rows.items()
+        }
+
+    def stock_quote(ts_code: str) -> tuple[DbEvidence, ...]:
+        """Read and capture the bound day's close and valuation fields for a stock."""
+        result = data.quote(ts_code)
+        facts.setdefault(ts_code, {}).update(quote=result)
+        return result
+
+    def stock_fundamentals(ts_code: str) -> tuple[DbEvidence, ...]:
+        """Read and capture financial facts announced by the bound business date."""
+        result = data.financials(ts_code)
+        facts.setdefault(ts_code, {}).update(financials=result)
+        return result
+
+    def stock_sentiment(ts_code: str) -> dict:
+        """Read dated stock announcements, research and Q&A with fetch failures."""
+        result, evidence = data.sentiment(ts_code)
+        facts.setdefault(ts_code, {}).update(sentiment=evidence)
+        return result
+
+    def macro_news() -> dict:
+        """Read published macro numbers, policies and news through the bound day."""
+        return data.macro()
+
+    def save_analysis(
+        ts_code: str,
+        summary: str,
+        key_points: list[str] | None = None,
+        kb_claims: list[KbClaim] | None = None,
+    ) -> dict:
+        """Save a candidate brief and route captured evidence to its assigned investors."""
+        if allowed_pools - candidates.keys():
+            raise ValueError("query all enabled pools before saving analysis")
+        matching = {pool: rows[ts_code] for pool, rows in candidates.items() if ts_code in rows}
+        if not matching or not summary.strip():
+            raise ValueError("analysis requires a screened candidate and a summary")
+        pool_facts = [fact for _, evidence, _ in matching.values() for fact in evidence]
+        stock_facts = [fact for batch in facts.get(ts_code, {}).values() for fact in batch]
+        brief = AnalysisBrief(
+            agent="researcher",
+            ts_code=ts_code,
+            trade_date=data.as_of,
+            summary=summary,
+            key_points=tuple(key_points or ()),
+            db_evidence=tuple(dict.fromkeys((*pool_facts, *stock_facts))),
+            kb_claims=tuple(kb_claims or ()),
+            llm_called=True,
+        )
+        return save(brief, matching, tuple(stock_facts))
+
+    return [
+        market_environment,
+        candidate_pool,
+        stock_quote,
+        stock_fundamentals,
+        stock_sentiment,
+        macro_news,
+        save_analysis,
+    ]

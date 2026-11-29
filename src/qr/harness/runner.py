@@ -1,0 +1,314 @@
+"""Host sequencing and durable output for the Deep Agents workflow."""
+
+import datetime as dt
+import sqlite3
+from collections.abc import Callable
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import RLock
+from typing import Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from duckdb import Error as DuckDBError
+from langgraph.errors import GraphRecursionError
+from openai import OpenAIError
+
+from qr.contracts import Budget, Decision, JobKind, JobStatus, RunReport
+from qr.harness.factory import CallBudget, compile_role
+from qr.harness.model import resolve_model
+from qr.investor.models import InvestorScope, PolicyContext, ResearchEvent
+from qr.ledger.service import PaperLedger
+from qr.policy.evidence import context_from_decision, facts_from_evidence
+from qr.roles.loader import load_roles
+from qr.router.models import RouterReport
+from qr.router.summary import build_report
+from qr.store.repository import InvestorRepository
+from qr.store.sqlite import DEFAULT_DB, StateStore
+from qr.tools.investor_tools import InvestorTools, investor_tools
+from qr.tools.research_tools import ResearchData, research_tools
+from qr.tools.router_tools import router_tools
+
+
+def market_now() -> dt.datetime:
+    return dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+
+
+@contextmanager
+def _workspace(path: Path, *, dry_run: bool, temporary_replay: bool):
+    if not dry_run:
+        with StateStore(path, threaded=True, temporary_replay=temporary_replay) as store:
+            yield store
+        return
+    with (
+        TemporaryDirectory(prefix="qr-preview-") as folder,
+        StateStore(Path(folder) / "state.sqlite3", threaded=True, temporary_replay=True) as store,
+    ):
+        if path.exists():
+            with StateStore(path, read_only=True) as source:
+                source.con.backup(store.con)
+        yield store
+
+
+class _Run:
+    def __init__(self, model, roles, definitions, store, data, as_of, clock, max_calls):
+        self.model, self.roles, self.definitions, self.store = model, roles, definitions, store
+        self.data, self.as_of, self.clock = data, as_of, clock
+        self.budget = CallBudget(max_calls, RLock())
+        self.repository = InvestorRepository(store)
+        self.run_id = f"harness-{uuid4().hex}"
+        self.started = self.clock().isoformat()
+        self.briefs, self.decisions, self.assigned = {}, {}, {}
+        self.errors = []
+        self.investors = {
+            definition.investor: InvestorTools(definition, as_of, store, clock=clock)
+            for definition in definitions
+        }
+
+    def _save_analysis(self, brief, matching, extra_facts):
+        ResearchEvent.valid_code(brief.ts_code)
+        run_ref = f"run:{self.run_id}"
+        assigned = {}
+        with self.store.transaction():
+            self.store.save_brief(self.run_id, brief, self.clock().date())
+            for name, bound in self.investors.items():
+                pool = self.roles[name].pool
+                if pool not in matching:
+                    continue
+                _, pool_facts, hits = matching[pool]
+                evidence = tuple(dict.fromkeys((*pool_facts, *extra_facts)))
+                context = PolicyContext(
+                    scope=bound.scope,
+                    as_of=self.as_of,
+                    facts=facts_from_evidence(evidence, trusted_feed=True),
+                )
+                package = self.repository.import_evidence(
+                    context,
+                    brief.ts_code,
+                    source_refs=(run_ref,),
+                    idempotency_key=f"brief:{self.run_id}:{brief.ts_code}",
+                    clock=self.clock,
+                    available_on=self.clock().date(),
+                )
+                scoped_brief = brief.model_copy(update={"db_evidence": evidence})
+                assigned[bound.scope] = (scoped_brief, hits, package.package_id)
+        self.briefs[brief.ts_code] = brief
+        for scope, item in assigned.items():
+            self.assigned.setdefault(scope, {})[brief.ts_code] = item
+        return {"ts_code": brief.ts_code, "run_ref": run_ref}
+
+    def _research_for(self, scope: InvestorScope) -> dict:
+        return {
+            code: {
+                "brief": brief.model_dump(mode="json"),
+                "filter_hits": [hit.model_dump(mode="json") for hit in hits],
+                "run_ref": f"run:{self.run_id}",
+                "package": f"evidence:{package_id}",
+            }
+            for code, (brief, hits, package_id) in self.assigned.get(scope, {}).items()
+        }
+
+    def _save_decision(self, bound, code, stance, conviction, thesis, risks, kb_claims):
+        assigned = self.assigned.get(bound.scope, {}).get(code)
+        if assigned is None:
+            raise ValueError("security has no research assigned to this investor")
+        brief, _, _ = assigned
+        decision = Decision(
+            agent=bound.scope.investor,
+            ts_code=code,
+            trade_date=self.as_of,
+            stance=stance,
+            conviction=conviction,
+            thesis=thesis,
+            risks=tuple(risks),
+            kb_claims=tuple(kb_claims),
+            db_evidence=brief.db_evidence,
+            llm_called=True,
+        )
+        ref = f"decision:{self.run_id}:{bound.scope.investor}:{code}"
+        scope = bound.scope
+        derived = context_from_decision(decision.model_copy(update={"db_evidence": ()}), scope)
+        with self.store.transaction():
+            self.repository.import_evidence(
+                derived,
+                code,
+                source_refs=(ref,),
+                idempotency_key=ref,
+                available_on=self.clock().date(),
+                clock=self.clock,
+            )
+            event = bound._event(
+                code,
+                "decision",
+                decision.model_dump_json(),
+                source_refs=(f"run:{self.run_id}",),
+                idempotency_key=ref,
+            )
+        self.decisions[scope, code] = decision
+        return {"decision_ref": ref, "event_id": event.event_id}
+
+    def report(self, *, persist=False):
+        status = JobStatus.DEGRADED if self.errors else JobStatus.DONE
+        run = RunReport(
+            run_id=self.run_id,
+            trade_date=self.as_of,
+            kind=JobKind.DAILY_SIGNAL,
+            started_at=self.started,
+            finished_at=self.clock().isoformat(),
+            status=status,
+            briefs=tuple(self.briefs.values()),
+            decisions=tuple(self.decisions.values()),
+            budget=Budget(max_llm_calls=self.budget.limit, used_llm_calls=self.budget.used),
+            errors=tuple(self.errors),
+        )
+        return build_report(run, self.definitions, self.store, persist=persist)
+
+    def phase(self, stage, instructions, children=()):
+        try:
+            graph = compile_role(
+                self.roles["router"],
+                self.model,
+                router_tools(self.report),
+                self.budget,
+                instruction=f"阶段 {stage}。当前业务日期 {self.as_of}。{instructions}",
+                subagents=children,
+            )
+            result = graph.invoke(
+                {"messages": [("user", f"完成 {stage} 阶段的任务。")]},
+                config={"recursion_limit": 80},
+            )
+            return result["messages"][-1].text.strip()
+        except (
+            ValueError,
+            RuntimeError,
+            OSError,
+            OpenAIError,
+            sqlite3.Error,
+            DuckDBError,
+            GraphRecursionError,
+        ) as exc:
+            self.errors.append(f"{stage}: {type(exc).__name__}: {exc}")
+            return None
+
+    def child(self, name, tools, instruction):
+        role = self.roles[name]
+        graph = compile_role(role, self.model, tools, self.budget, instruction=instruction)
+        return {"name": name, "description": role.description, "runnable": graph}
+
+    def daily(self):
+        pools = {self.roles[name].pool for name in self.investors}
+        observed = {}
+        research = self.child(
+            "researcher",
+            research_tools(self.data, pools, self._save_analysis, observed),
+            f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，再保存结构化摘要。",
+        )
+        self.phase("research", "调用 researcher 子角色生成并保存投研摘要。", [research])
+        if unseen := pools - observed.keys():
+            self.errors.append(f"research: missed candidate pools {', '.join(sorted(unseen))}")
+        if not self.briefs:
+            if any(observed.values()):
+                self.errors.append("research: no analysis briefs saved")
+            return
+        children = [
+            self.child(
+                name,
+                investor_tools(bound, self._research_for, self._save_decision),
+                f"业务日期 {self.as_of}。读取自身状态和 assigned_research。记录研究判断、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。",
+            )
+            for name, bound in self.investors.items()
+            if bound.scope in self.assigned
+        ]
+        self.phase("invest", "对每个可用子角色调用 task，要求各自完成其判断及预案。", children)
+        missing = {
+            f"{scope.investor}/{code}"
+            for scope, assignments in self.assigned.items()
+            for code in assignments
+            if (scope, code) not in self.decisions
+        }
+        if missing:
+            self.errors.append(f"invest: no decisions saved for {', '.join(sorted(missing))}")
+
+    def review(self):
+        prepared = self.report(persist=True)
+        pending = {
+            item.definition.investor
+            for item in prepared.investors
+            if any(request.proposal is None for request in item.requests)
+        }
+        if pending:
+            children = [
+                self.child(
+                    name,
+                    investor_tools(self.investors[name], None, None, review_only=True),
+                    f"业务日期 {self.as_of}。用 state 获取自身待答问题并用 respond_review 提交原因、优化候选和可重复验证计划。",
+                )
+                for name in sorted(pending)
+            ]
+            self.phase("review", "为每个可用子角色调用 task，要求回答自身待答追问。", children)
+            if any(self.investors[name].state().pending_requests for name in pending):
+                self.errors.append("review: pending requests remain unanswered")
+
+
+def run_harness(
+    as_of: dt.date,
+    *,
+    investors: tuple[str, ...] = (),
+    mode: Literal["daily", "review"] = "daily",
+    dry_run: bool = False,
+    state_db: Path = DEFAULT_DB,
+    model=None,
+    research_data=None,
+    temporary_replay: bool = False,
+    clock=market_now,
+    max_model_calls: int = 80,
+    top_n: int = 10,
+    settle_paper: Callable[[PaperLedger, RouterReport], None] | None = None,
+):
+    """Run the daily workflow with an optional host settlement step before review."""
+    if mode not in ("daily", "review") or max_model_calls < 1 or top_n < 1:
+        raise ValueError("invalid harness mode, budget or pool limit")
+    today = clock().date()
+    if as_of > today or (as_of < today and not (dry_run or temporary_replay)):
+        raise ValueError(
+            "historical runs require dry-run or explicit temporary replay; future dates are unavailable"
+        )
+    if as_of < today:
+        clock = lambda: dt.datetime.combine(
+            as_of, dt.time(23, 59), tzinfo=ZoneInfo("Asia/Shanghai")
+        )
+    roles = load_roles()
+    definitions = {
+        name: role.definition() for name, role in roles.items() if role.kind == "investor"
+    }
+    selected = list(dict.fromkeys(investors)) if investors else list(definitions)
+    if unknown := set(selected) - definitions.keys():
+        raise ValueError(f"unknown investor: {', '.join(sorted(unknown))}")
+    data = research_data if research_data is not None else ResearchData(as_of, top_n)
+    if data.as_of != as_of:
+        raise ValueError("research data date does not match harness date")
+    with _workspace(Path(state_db), dry_run=dry_run, temporary_replay=temporary_replay) as store:
+        run = _Run(
+            resolve_model(model),
+            roles,
+            [definitions[name] for name in selected],
+            store,
+            data,
+            as_of,
+            clock,
+            max_model_calls,
+        )
+        if mode == "daily":
+            run.daily()
+            if settle_paper is not None:
+                report = run.report()
+                with store.transaction():
+                    settle_paper(PaperLedger(store), report)
+        run.review()
+        summary = run.phase(
+            "summary", "读取 report_summary 并概括已记录的判断、审计、净值和复盘状态。"
+        )
+        return run.report(persist=True).model_copy(
+            update={"preview": dry_run, "router_summary": summary}
+        )

@@ -1,0 +1,236 @@
+import datetime as dt
+import json
+from uuid import uuid4
+
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import PrivateAttr
+
+from qr.contracts import DbEvidence, FilterHit, JobStatus
+from qr.harness.runner import run_harness
+from qr.investor.models import InvestorScope
+from qr.ledger.models import CashFlow
+from qr.roles.loader import load_roles
+from qr.router.models import PerformanceSnapshot
+from qr.store.sqlite import StateStore
+
+DAY = dt.date(2026, 11, 27)
+CODE = "000001.SZ"
+OTHER_CODE = "000002.SZ"
+
+
+class OfflineResearch:
+    as_of = DAY
+
+    def candidates(self, pool):
+        code = CODE if pool == "momentum" else OTHER_CODE
+        return {
+            code: (
+                code,
+                (DbEvidence(table="quotes", field="close_qfq", value=10, trade_date=DAY),),
+                (FilterHit(condition="sample", passed=True),),
+            )
+        }
+
+
+class ScriptedModel(BaseChatModel):
+    _seen: list = PrivateAttr(default_factory=list)
+
+    @property
+    def _llm_type(self):
+        return "qr-offline-test"
+
+    def bind_tools(self, tools, **kwargs):
+        return self.bind(qr_tools=tuple(tool.name for tool in tools))
+
+    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+        system = messages[0].text
+        self._seen.append((system, qr_tools))
+        previous = [message for message in messages if isinstance(message, ToolMessage)]
+        last = previous[-1] if previous else None
+
+        def call(name, **args):
+            return {"name": name, "args": args, "id": uuid4().hex, "type": "tool_call"}
+
+        if "阶段 research。" in system:
+            calls = (
+                [] if last else [call("task", subagent_type="researcher", description="形成摘要")]
+            )
+        elif "阶段 invest。" in system:
+            if not last:
+                calls = [call("task", subagent_type="buffett", description="完成判断及预案")]
+            elif len(previous) == 1:
+                calls = [call("task", subagent_type="weak_to_strong", description="完成判断及预案")]
+            else:
+                calls = []
+        elif "阶段 review。" in system:
+            calls = [] if last else [call("task", subagent_type="buffett", description="回答待办")]
+        elif "阶段 summary。" in system:
+            calls = [] if last else [call("report_summary")]
+        elif "candidate_pool" in qr_tools:
+            stages = [
+                call("candidate_pool", pool="momentum"),
+                call("candidate_pool", pool="broken_limit_up"),
+                call("save_analysis", ts_code=CODE, summary="价值研究"),
+                call("save_analysis", ts_code=OTHER_CODE, summary="弱转强研究"),
+            ]
+            calls = stages[len(previous) : len(previous) + 1]
+        elif "assigned_research" in qr_tools:
+            if not last:
+                calls = [call("state")]
+            elif last.name == "state":
+                calls = [call("ledger_fill")]
+            elif last.name == "ledger_fill":
+                assert last.status == "error"
+                calls = [call("assigned_research")]
+            else:
+                assigned = json.loads(
+                    next(
+                        message.content
+                        for message in previous
+                        if message.name == "assigned_research"
+                    )
+                )
+                assert len(assigned) == 1
+                code, details = next(iter(assigned.items()))
+                ref = details["run_ref"]
+                action = {
+                    "ts_code": code,
+                    "action": "observe",
+                    "reason": "跟踪",
+                    "source_refs": [ref],
+                    "idempotency_key": "action",
+                }
+                steps = {
+                    "assigned_research": call(
+                        "record_decision",
+                        ts_code=code,
+                        stance="pass",
+                        conviction=0,
+                        thesis="需要更多证据",
+                    ),
+                    "record_decision": call(
+                        "append_note",
+                        ts_code=code,
+                        body="跟踪研究",
+                        source_refs=[ref],
+                        idempotency_key="note",
+                    ),
+                    "append_note": call(
+                        "save_plan",
+                        ts_code=code,
+                        run_ref=ref,
+                        observation_conditions=["补足证据"],
+                        invalidation_conditions=["研究假设失效"],
+                        idempotency_key="plan",
+                    ),
+                    "save_plan": call("check_action", **action),
+                    "check_action": call("record_action", **action),
+                }
+                calls = [steps[last.name]] if last.name in steps else []
+        elif "respond_review" in qr_tools:
+            if not last:
+                calls = [call("state")]
+            elif last.name == "state":
+                result = last.content if isinstance(last.content, str) else last.text
+                request = json.loads(result)["pending_requests"][0]
+                calls = [
+                    call(
+                        "respond_review",
+                        request_id=request["request_id"],
+                        analysis="行业偏差是假设",
+                        changes=["比较分行业候选池"],
+                        validation_plan="固定版本走前推验证",
+                    )
+                ]
+            else:
+                calls = []
+        else:
+            raise AssertionError((system, qr_tools))
+        message = AIMessage(content="工作已汇总" if not calls else "", tool_calls=calls)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def test_roles_have_explicit_policy_and_prompts():
+    roles = load_roles()
+    assert roles["buffett"].policy_id == "buffett"
+    assert roles["weak_to_strong"].policy_id == "weak_to_strong"
+    assert roles["researcher"].policy_id is None
+    assert all(role.prompt for role in roles.values())
+
+
+def test_real_deepagents_offline_daily_and_review(tmp_path):
+    db = tmp_path / "state.sqlite"
+    with StateStore(db) as store:
+        store.import_snapshots(
+            [
+                PerformanceSnapshot(
+                    investor="buffett",
+                    account_id="buffett-paper",
+                    strategy_version="1",
+                    trade_date=DAY - dt.timedelta(days=20 - index),
+                    unit_nav=1 - index / 100,
+                    cash=100,
+                    equity=100,
+                    source_ref=f"paper:{index}",
+                )
+                for index in range(21)
+            ]
+        )
+    model = ScriptedModel()
+
+    def settle(ledger, report):
+        assert len(report.source_run.decisions) == 2
+        weak = InvestorScope(
+            investor="weak_to_strong", account_id="weak_to_strong-paper", strategy_version="1"
+        )
+        ledger.cash(weak, CashFlow(trade_date=DAY, amount=1000), key="seed")
+        ledger.mark_to_market(weak, DAY, {})
+
+    report = run_harness(
+        DAY,
+        model=model,
+        research_data=OfflineResearch(),
+        state_db=db,
+        settle_paper=settle,
+        clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
+    )
+    assert report.source_run.status == JobStatus.DONE, report.source_run.errors
+    assert {brief.ts_code for brief in report.source_run.briefs} == {CODE, OTHER_CODE}
+    assert report.router_summary == "工作已汇总"
+    assert all(
+        len(item.plans) == len(item.decisions) == len(item.actions) == 1
+        for item in report.investors
+    )
+    buffett, weak = report.investors
+    assert buffett.decisions[0].ts_code == CODE and weak.decisions[0].ts_code == OTHER_CODE
+    assert buffett.status.state == "needs_review"
+    assert weak.latest_snapshot.unit_nav == 1
+    assert buffett.requests[0].proposal.changes == ("比较分行业候选池",)
+    assert any("assigned_research" in tools for _, tools in model._seen)
+    for _, tools in model._seen:
+        assert not set(tools) & {
+            "execute",
+            "read_file",
+            "write_file",
+            "ledger_cash",
+            "ledger_fill",
+            "ledger_mark",
+        }
+        if "assigned_research" in tools:
+            assert not set(tools) & {"task", "candidate_pool", "save_analysis", "router_status"}
+    with StateStore(db, read_only=True) as store:
+        assert store.con.execute("SELECT count(*) FROM analysis_briefs").fetchone() == (2,)
+        assert store.con.execute("SELECT count(*) FROM paper_events").fetchone() == (1,)
+    before = db.read_bytes()
+    preview = run_harness(
+        DAY,
+        model=ScriptedModel(),
+        state_db=db,
+        mode="review",
+        dry_run=True,
+        clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
+    )
+    assert preview.preview and preview.source_run.status == JobStatus.DONE
+    assert db.read_bytes() == before

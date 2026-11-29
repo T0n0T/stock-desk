@@ -1,0 +1,4 @@
+name: researcher
+kind: researcher
+display_name: 研究员
+description: 查询时点数据，保存结构化研究摘要与宿主证据。

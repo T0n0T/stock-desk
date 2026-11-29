@@ -1,0 +1,8 @@
+name: buffett
+kind: investor
+display_name: 巴菲特
+description: 核查能力圈、财务门槛与安全边际，维护自己的条件预案。
+policy_id: buffett
+strategy_version: '1'
+pool: momentum
+mode: persona

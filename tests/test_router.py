@@ -15,8 +15,8 @@ from qr.router.models import (
     PerformanceSnapshot,
     ReviewPolicy,
 )
-from qr.router.state import StateStore
 from qr.router.summary import build_report
+from qr.store.sqlite import StateStore
 
 DAY = dt.date(2026, 11, 27)
 
@@ -381,18 +381,6 @@ def test_cli_preview_writes_neither_state_nor_output(tmp_path):
     assert not output.exists()
 
 
-def test_daily_cli_also_writes_router_report(tmp_path, monkeypatch, capsys):
-    from qr import cli
-
-    monkeypatch.setattr(cli, "run_daily_signal", lambda *a, **kw: run())
-    db = tmp_path / "s.db"
-    output = tmp_path / "reports"
-    assert cli.main(["daily", "--no-llm", "--state-db", str(db), "--output-dir", str(output)]) == 0
-    assert db.exists()
-    assert len(list(output.glob("*.json"))) == 1
-    assert "投研汇总" in capsys.readouterr().out
-
-
 def test_unknown_run_version_and_future_evidence_are_rejected(tmp_path):
     from qr.contracts import DbEvidence, Decision, Stance
 
@@ -559,156 +547,6 @@ def test_request_id_encoding_keeps_colon_containing_identities_isolated(tmp_path
         assert (second.investor, second.account_id) == (d2.investor, d2.account_id)
 
 
-def test_daily_json_format_outputs_one_json_document(tmp_path, monkeypatch, capsys):
-    import json
-
-    from qr import cli
-
-    monkeypatch.setattr(cli, "run_daily_signal", lambda *a, **kw: run())
-    assert (
-        cli.main(
-            [
-                "daily",
-                "--no-llm",
-                "--dry-run",
-                "--format",
-                "json",
-                "--state-db",
-                str(tmp_path / "s.db"),
-            ]
-        )
-        == 0
-    )
-    report = json.loads(capsys.readouterr().out)
-    assert report["source_run"]["run_id"] == run().run_id
-    assert len(report["investors"]) == 2
-
-
-@pytest.mark.parametrize("investor", ["buffett", "weak_to_strong"])
-def test_llm_preview_does_not_write_investor_memory(investor, tmp_path, monkeypatch):
-    from qr.agents import memory
-    from qr.agents.base import get_investor
-    from qr.contracts import Candidate, DbEvidence, MarketContext, Security
-    from qr.data import fundamentals
-
-    class FakeLlm:
-        def complete_json(self, *, schema, **kwargs):
-            return schema.model_validate(
-                {
-                    "stance": "neutral",
-                    "conviction": 30,
-                    "thesis": "仅观察已提供证据",
-                    "risks": [],
-                    "kb_claims": [],
-                }
-            )
-
-    monkeypatch.setattr(memory, "MEMORY_DIR", tmp_path / "memory")
-    monkeypatch.setattr(fundamentals, "evidence_for_prompt", lambda *a, **kw: [])
-    candidate = Candidate(
-        security=Security(ts_code="000001.SZ", name="测试"),
-        score=1,
-        context=MarketContext(
-            trade_date=DAY,
-            universe_size=1,
-            db_evidence=tuple(
-                DbEvidence(table="test", field=field, value=value, trade_date=DAY)
-                for field, value in (("close_qfq", 10), ("limit_up_t0", True), ("broken_t1", True))
-            ),
-        ),
-    )
-    worker = get_investor(investor, llm=FakeLlm(), write_memory=False)
-    monkeypatch.setattr(worker, "_macro_block", lambda *a, **kw: "")
-    if investor == "buffett":
-        monkeypatch.setattr(worker, "_sentiment_block", lambda *a, **kw: "")
-    decision = worker.judge(candidate)
-    assert decision.llm_called
-    assert not (tmp_path / "memory").exists()
-    worker.write_memory = True
-    assert worker.judge(candidate) == decision
-    assert memory.recall(investor, candidate.security.ts_code)
-
-
-def test_daily_preview_with_successful_llm_writes_no_memory_reports_or_state(
-    tmp_path, monkeypatch, capsys
-):
-    import json
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    import polars as pl
-
-    from qr import cli
-    from qr.agents import memory
-    from qr.agents.buffett import BuffettInvestor
-    from qr.data import fundamentals
-    from qr.factors import sentiment_cycle, themes
-    from qr.llm import cache, client
-    from qr.router import daily
-
-    monkeypatch.setattr(cache, "CACHE_DB", tmp_path / "llm-cache" / "cache.sqlite")
-    monkeypatch.setattr(client, "_load_provider", dict)
-    monkeypatch.setattr(
-        client.LlmClient,
-        "_post",
-        lambda *args: (
-            json.dumps(
-                {
-                    "stance": "neutral",
-                    "conviction": 30,
-                    "thesis": "仅观察已提供证据",
-                    "risks": [],
-                    "kb_claims": [],
-                }
-            ),
-            1,
-        ),
-    )
-    monkeypatch.setattr(memory, "MEMORY_DIR", tmp_path / "memory")
-    monkeypatch.setattr(daily, "REPORT_DIR", tmp_path / "runs")
-    monkeypatch.setattr(daily.sc, "connect", lambda: nullcontext(object()))
-    monkeypatch.setattr(daily.sc, "latest_trade_date", lambda *a: DAY)
-    monkeypatch.setattr(daily.sc, "data_is_ready", lambda *a: True)
-    monkeypatch.setattr(daily.sc, "tradable_universe", lambda *a: SimpleNamespace(height=1))
-    monkeypatch.setattr(daily.sc, "prev_trade_date", lambda *a: DAY - dt.timedelta(days=2))
-    monkeypatch.setattr(sentiment_cycle, "assess", lambda *a: None)
-    monkeypatch.setattr(themes, "market_mainline", lambda *a: {})
-    monkeypatch.setattr(
-        daily.pools,
-        "pool_for",
-        lambda *a, **kw: pl.DataFrame(
-            {
-                "ts_code": ["000001.SZ"],
-                "name": ["测试"],
-                "close": [10.0],
-                "gain": [0.2],
-            }
-        ),
-    )
-    monkeypatch.setattr(daily, "all_investors", lambda **kw: [BuffettInvestor(**kw)])
-    monkeypatch.setattr(fundamentals, "evidence_for_prompt", lambda *a, **kw: [])
-    monkeypatch.setattr(BuffettInvestor, "_macro_block", lambda *a, **kw: "")
-    monkeypatch.setattr(BuffettInvestor, "_sentiment_block", lambda *a, **kw: "")
-    assert (
-        cli.main(
-            [
-                "daily",
-                "--dry-run",
-                "--format",
-                "json",
-                "--state-db",
-                str(tmp_path / "state.db"),
-                "--output-dir",
-                str(tmp_path / "reports"),
-            ]
-        )
-        == 0
-    )
-    report = json.loads(capsys.readouterr().out)
-    assert report["source_run"]["decisions"][0]["llm_called"] is True
-    assert sorted(p.name for p in tmp_path.iterdir()) == []
-
-
 def test_request_conflict_is_rejected_and_identical_request_is_idempotent(tmp_path):
     with StateStore(tmp_path / "s.db") as store:
         store.import_snapshots(losing_snapshots())
@@ -734,79 +572,3 @@ def test_concurrent_snapshot_import_is_idempotent(tmp_path):
     assert sorted(results) == [0, 0, 0, 1]
     with StateStore(path) as store:
         assert store.snapshots(definition(), DAY) == [snapshot()]
-
-
-@pytest.mark.parametrize("problem", ["version", "mode", "duplicate", "missing", "unknown"])
-def test_daily_rejects_invalid_live_definitions_before_running(
-    problem, tmp_path, monkeypatch, capsys
-):
-    import json
-
-    from qr import cli
-    from qr.router.summary import builtin_definitions
-
-    definitions = [d.model_dump(mode="json") for d in builtin_definitions()]
-    if problem == "version":
-        definitions[0]["strategy_version"] = "2"
-    elif problem == "mode":
-        definitions[0]["mode"] = "strict_rules"
-    elif problem == "duplicate":
-        definitions.append(definitions[0])
-    elif problem == "missing":
-        definitions.pop()
-    else:
-        definitions.append(definitions[0] | {"investor": "not_registered"})
-    path = tmp_path / "investors.json"
-    path.write_text(json.dumps(definitions))
-    called = []
-    monkeypatch.setattr(cli, "run_daily_signal", lambda *a, **kw: called.append(True) or run())
-    assert (
-        cli.main(
-            [
-                "daily",
-                "--no-llm",
-                "--dry-run",
-                "--investors-file",
-                str(path),
-                "--state-db",
-                str(tmp_path / "s.db"),
-            ]
-        )
-        == 1
-    )
-    assert called == []
-    assert "investor" in capsys.readouterr().err
-
-
-def test_daily_allows_account_and_review_policy_configuration(tmp_path, monkeypatch, capsys):
-    import json
-
-    from qr import cli
-    from qr.router.summary import builtin_definitions
-
-    definitions = [d.model_dump(mode="json") for d in builtin_definitions()]
-    definitions[0]["account_id"] = "custom-paper"
-    definitions[0]["review_policy"]["return_threshold"] = -0.02
-    path = tmp_path / "investors.json"
-    path.write_text(json.dumps(definitions))
-    monkeypatch.setattr(cli, "run_daily_signal", lambda *a, **kw: run())
-    assert (
-        cli.main(
-            [
-                "daily",
-                "--no-llm",
-                "--dry-run",
-                "--format",
-                "json",
-                "--investors-file",
-                str(path),
-                "--state-db",
-                str(tmp_path / "s.db"),
-            ]
-        )
-        == 0
-    )
-    report = json.loads(capsys.readouterr().out)
-    configured = report["investors"][0]["definition"]
-    assert configured["account_id"] == "custom-paper"
-    assert configured["review_policy"]["return_threshold"] == -0.02

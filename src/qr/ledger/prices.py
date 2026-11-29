@@ -5,8 +5,8 @@ from pathlib import Path
 
 import duckdb
 
-from qr.data import stock_cache
 from qr.ledger.models import PRICES
+from qr.research import stock_cache
 
 
 def closing_prices(path: Path, day: date, symbols: list[str]):

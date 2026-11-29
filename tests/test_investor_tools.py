@@ -5,8 +5,8 @@ import sqlite3
 
 import pytest
 
-from qr.router.models import InvestorDefinition, InvestorStatus, PerformanceSnapshot
-from qr.router.state import SCHEMA, StateStore
+from qr.router.models import InvestorDefinition, PerformanceSnapshot
+from qr.store.sqlite import StateStore
 
 DAY = dt.date(2026, 11, 27)
 NOW = dt.datetime(2026, 11, 27, 16, tzinfo=dt.UTC)
@@ -38,41 +38,8 @@ def snapshot():
     )
 
 
-def test_v1_upgrade_preserves_legacy_rows_and_read_only_does_not_upgrade(tmp_path):
-    path = tmp_path / "v1.sqlite"
-    con = sqlite3.connect(path)
-    con.executescript(SCHEMA)
-    con.execute(
-        "INSERT INTO snapshots VALUES (?,?,?,?,?,?)",
-        ("buffett", "paper", "1", "paper", str(DAY), snapshot().model_dump_json()),
-    )
-    status = InvestorStatus(state="insufficient_data", as_of=DAY, reason="only one sample")
-    con.execute(
-        "INSERT INTO statuses VALUES (?,?,?,?,?)",
-        ("buffett", "paper", "1", str(DAY), status.model_dump_json()),
-    )
-    con.commit()
-    con.close()
-    before = path.read_bytes()
-    with StateStore(path, read_only=True) as store:
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (1,)
-    assert path.read_bytes() == before
-    with StateStore(path) as store:
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (3,)
-        assert store.snapshots(definition(), DAY) == [snapshot()]
-        assert (
-            store.con.execute("SELECT payload FROM statuses").fetchone()[0]
-            == status.model_dump_json()
-        )
-        assert {r[0] for r in store.con.execute("SELECT name FROM sqlite_master")} >= {
-            "research_events",
-            "evidence_packages",
-            "action_audits",
-        }
-
-
 def toolkit(store, day=DAY, **kwargs):
-    from qr.investor.tools import InvestorTools
+    from qr.tools.investor_tools import InvestorTools
 
     return InvestorTools(definition(), day, store, clock=lambda: NOW, **kwargs)
 
@@ -134,7 +101,7 @@ def test_missing_read_only_store_reports_tools_unavailable_without_file(tmp_path
 
 
 def test_events_are_append_only_idempotent_and_scope_date_filtered(tmp_path):
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -204,8 +171,8 @@ def test_preview_and_backdated_writes_never_mutate_live_history(tmp_path):
 
 def test_host_evidence_is_immutable_idempotent_and_checks_recompute(tmp_path):
     from qr.investor.models import AccountContext
-    from qr.investor.policy import evaluate_action, get_policy
-    from qr.investor.store import InvestorRepository
+    from qr.policy.rules import evaluate_action, get_policy
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -271,8 +238,8 @@ def test_actual_snapshot_cash_never_invents_holdings(tmp_path):
 
 
 def test_invalid_refs_future_availability_and_plan_contract(tmp_path):
-    from qr.investor.store import InvestorRepository
-    from qr.investor.tools import InvestorTools
+    from qr.store.repository import InvestorRepository
+    from qr.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -351,47 +318,6 @@ def test_cancel_revision_only_own_unimplemented_unwithdrawn_action(tmp_path):
         assert len(tools.history().actions) == 3
 
 
-def test_safe_legacy_projection_filters_owner_stock_date_and_never_rewrites(tmp_path):
-    import json
-
-    memory = tmp_path / "memory" / "buffett"
-    memory.mkdir(parents=True)
-    path = memory / "600519_SH.jsonl"
-    base = {
-        "investor": "buffett",
-        "ts_code": CODE,
-        "trade_date": str(DAY - dt.timedelta(days=1)),
-        "stance": "neutral",
-        "conviction": 10,
-        "thesis": "original",
-        "outcome": "future result",
-        "lesson": "future lesson",
-    }
-    path.write_text(
-        "\n".join(
-            json.dumps(row)
-            for row in (
-                base,
-                base | {"investor": "other"},
-                base | {"ts_code": "000001.SZ"},
-                base | {"trade_date": str(DAY + dt.timedelta(days=1))},
-            )
-        )
-    )
-    before = path.read_bytes()
-    with StateStore(tmp_path / "state.sqlite", read_only=True) as store:
-        tools = toolkit(store, memory_dir=tmp_path / "memory")
-        history = tools.legacy_history(CODE)
-        assert len(history) == 1
-        assert history[0].thesis == "original"
-        assert history[0].outcome is None and history[0].lesson is None
-        assert "future" not in tools.format_legacy_context(CODE)
-        assert (
-            tools.append_note(CODE, "preview", idempotency_key="n", dry_run=True).body == "preview"
-        )
-    assert path.read_bytes() == before
-
-
 def review_request():
     from qr.router.models import OptimizationRequest, PerformanceWindow
 
@@ -414,7 +340,7 @@ def review_request():
 
 
 def test_own_review_answer_preview_idempotency_scope_and_cooldown_inputs(tmp_path):
-    from qr.investor.tools import InvestorTools
+    from qr.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         store.create_request(review_request())
@@ -438,53 +364,6 @@ def test_own_review_answer_preview_idempotency_scope_and_cooldown_inputs(tmp_pat
         assert store.requests(definition(), DAY)[0].proposal == preview
 
 
-def test_v1_requests_proposals_survive_upgrade_and_failure_rolls_back_ddl(tmp_path, monkeypatch):
-    import qr.router.state as state_module
-    from qr.ledger import schema
-    from qr.router.models import OptimizationProposal
-
-    path = tmp_path / "v1.sqlite"
-    con = sqlite3.connect(path)
-    con.executescript(SCHEMA)
-    request = review_request()
-    proposal = OptimizationProposal(
-        request_id=request.request_id,
-        investor="buffett",
-        account_id="paper",
-        strategy_version="1",
-        submitted_on=DAY,
-        analysis="why",
-        changes=("collect",),
-        validation_plan="test",
-    )
-    con.execute(
-        "INSERT INTO requests VALUES (?,?,?,?,?,?)",
-        (request.request_id, "buffett", "paper", "1", str(DAY), request.model_dump_json()),
-    )
-    con.execute(
-        "INSERT INTO proposals VALUES (?,?,?)",
-        (request.request_id, str(DAY), proposal.model_dump_json()),
-    )
-    con.commit()
-    con.close()
-
-    def broken_upgrade(connection):
-        schema.upgrade(connection)
-        raise sqlite3.OperationalError("simulated migration interruption")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(state_module, "upgrade_ledger", broken_upgrade)
-        with pytest.raises(sqlite3.OperationalError, match="interruption"):
-            StateStore(path)
-    with StateStore(path, read_only=True) as store:
-        assert store.con.execute("SELECT version FROM metadata").fetchone() == (1,)
-        assert not store.con.execute(
-            "SELECT name FROM sqlite_master WHERE name='research_events'"
-        ).fetchall()
-    with StateStore(path) as store:
-        assert store.requests(definition(), DAY)[0].proposal == proposal
-
-
 def test_repository_event_conflict_rolls_back_entire_outer_transaction(tmp_path):
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -497,7 +376,7 @@ def test_repository_event_conflict_rolls_back_entire_outer_transaction(tmp_path)
 
 def test_all_write_previews_share_validation_and_leave_no_rows(tmp_path):
     from qr.investor.models import ThesisReview
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     path = tmp_path / "state.sqlite"
     with StateStore(path) as store:
@@ -537,7 +416,7 @@ def test_all_write_previews_share_validation_and_leave_no_rows(tmp_path):
 
 def test_future_business_facts_cannot_be_read_as_current_evidence(tmp_path):
     from qr.investor.models import EvidenceFact, PolicyContext
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -572,7 +451,7 @@ def test_future_business_facts_cannot_be_read_as_current_evidence(tmp_path):
 def test_typed_investor_assessments_are_visible_judgments_and_reject_raw_facts(tmp_path):
     from pydantic import ValidationError
 
-    from qr.investor.store import InvestorAssessment, InvestorRepository
+    from qr.store.repository import InvestorAssessment, InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -606,7 +485,7 @@ def test_typed_investor_assessments_are_visible_judgments_and_reject_raw_facts(t
 
 def test_conflicting_account_sources_reject_and_unknown_never_erases_snapshot_cash(tmp_path):
     from qr.investor.models import AccountContext
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -647,7 +526,7 @@ def test_account_conflicts_keep_original_dates_across_all_reference_permutations
     from itertools import permutations
 
     from qr.investor.models import AccountContext
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -699,7 +578,7 @@ def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fiel
     from itertools import permutations
 
     from qr.investor.models import AccountContext
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -751,9 +630,9 @@ def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fiel
 
 
 def test_audit_archives_exact_context_before_host_state_changes_and_retries_reuse_it(tmp_path):
-    from qr.investor.policy import evaluate_action, get_policy
-    from qr.investor.store import InvestorRepository
-    from qr.investor.tools import InvestorTools
+    from qr.policy.rules import evaluate_action, get_policy
+    from qr.store.repository import InvestorRepository
+    from qr.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -794,7 +673,7 @@ def test_audit_archives_exact_context_before_host_state_changes_and_retries_reus
 
 
 def test_audit_and_archived_context_roll_back_together(tmp_path, monkeypatch):
-    from qr.investor.store import InvestorRepository
+    from qr.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         insert = InvestorRepository._insert

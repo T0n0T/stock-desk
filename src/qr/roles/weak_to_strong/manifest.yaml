@@ -1,0 +1,8 @@
+name: weak_to_strong
+kind: investor
+display_name: 炒股养家
+description: 按情绪周期、题材主线和涨停时间轴研判弱转强。
+policy_id: weak_to_strong
+strategy_version: '1'
+pool: broken_limit_up
+mode: persona

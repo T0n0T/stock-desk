@@ -4,7 +4,6 @@ import pytest
 from pydantic import ValidationError
 
 from qr.contracts import DbEvidence, Decision, JobKind, RunReport, Stance
-from qr.investor.evidence import audit_decision, context_from_decision, context_from_run
 from qr.investor.models import (
     AccountContext,
     ActionIntent,
@@ -12,7 +11,8 @@ from qr.investor.models import (
     InvestorScope,
     PolicyContext,
 )
-from qr.investor.policy import evaluate_action, get_policy
+from qr.policy.evidence import audit_decision, context_from_decision, context_from_run
+from qr.policy.rules import evaluate_action, get_policy
 
 DAY = dt.date(2026, 11, 27)
 
@@ -594,7 +594,7 @@ def test_typed_source_records_support_annual_values_and_moat_assessments():
 def test_malformed_stance_and_moat_dimension_names_are_unknown(malformed):
     check = evaluate(weak_context(stance=malformed), investor="weak_to_strong")
     assert rule(check, "weak_to_strong.conviction_cap").status == "unknown"
-    from qr.investor.policy import evaluate_research
+    from qr.policy.rules import evaluate_research
 
     audit = evaluate_research(
         intent("observe", "weak_to_strong"),
@@ -628,7 +628,7 @@ def test_unrepresentable_numeric_evidence_is_unknown(field, huge):
 def test_buffett_research_audit_validates_raw_output_even_with_complete_financials(
     stance, conviction
 ):
-    from qr.investor.policy import evaluate_research
+    from qr.policy.rules import evaluate_research
 
     check = evaluate_research(
         intent("observe"),
@@ -649,7 +649,7 @@ def test_buffett_research_audit_validates_raw_output_even_with_complete_financia
     ],
 )
 def test_buffett_research_audit_enforces_ability_circle(ability, stance, conviction, expected):
-    from qr.investor.policy import evaluate_research
+    from qr.policy.rules import evaluate_research
 
     check = evaluate_research(
         intent("observe"),

@@ -6,11 +6,9 @@ import hashlib
 import json
 
 from qr.contracts import RunReport
-from qr.investor.evidence import context_from_run
 from qr.investor.models import ActionIntent, InvestorScope
-from qr.investor.policy import canonical_hash, evaluate_research, get_policy
-from qr.investor.store import InvestorRepository
-from qr.investor.tools import InvestorTools
+from qr.policy.evidence import context_from_run
+from qr.policy.rules import canonical_hash, evaluate_research, get_policy
 from qr.router.health import evaluate_health
 from qr.router.models import (
     DailyPlan,
@@ -19,22 +17,15 @@ from qr.router.models import (
     OptimizationRequest,
     RouterReport,
 )
-from qr.router.state import StateStore
+from qr.store.repository import InvestorRepository
+from qr.store.sqlite import StateStore
+from qr.tools.investor_tools import InvestorTools
 
 
 def builtin_definitions() -> list[InvestorDefinition]:
-    from qr.agents.base import all_investors
+    from qr.roles.loader import load_roles
 
-    return [
-        InvestorDefinition(
-            investor=w.name,
-            display_name=w.display_name,
-            strategy_version=getattr(w, "strategy_version", "1"),
-            mode=getattr(w, "strategy_mode", "persona"),
-            account_id=f"{w.name}-paper",
-        )
-        for w in all_investors()
-    ]
+    return [role.definition() for role in load_roles().values() if role.kind == "investor"]
 
 
 def build_report(
@@ -139,7 +130,20 @@ def build_report(
                 checker_unavailable = str(exc)
             else:
                 for decision in own_decisions:
-                    context = context_from_run(run, scope, decision.ts_code)
+                    decision_ref = f"decision:{run.run_id}:{scope.investor}:{decision.ts_code}"
+                    run_ref = f"run:{run.run_id}"
+                    packages = repository.packages(scope, run.trade_date, decision.ts_code)
+                    available_refs = {ref for package in packages for ref in package.source_refs}
+                    if {decision_ref, run_ref} <= available_refs:
+                        context = repository.resolve_context(
+                            scope,
+                            decision.ts_code,
+                            run.trade_date,
+                            (run_ref, decision_ref),
+                            definition=definition,
+                        )
+                    else:
+                        context = context_from_run(run, scope, decision.ts_code)
                     intent = ActionIntent(
                         action_id="research-"
                         + canonical_hash([run.run_id, scope, decision.ts_code])[:40],

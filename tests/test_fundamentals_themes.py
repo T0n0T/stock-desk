@@ -11,9 +11,9 @@ import datetime as dt
 
 import pytest
 
-from qr.data import fundamentals as fu
-from qr.data import stock_cache as sc
-from qr.factors import themes as th
+from qr.research import fundamentals as fu
+from qr.research import stock_cache as sc
+from qr.research import themes as th
 
 
 @pytest.fixture(scope="module")
@@ -201,61 +201,3 @@ def test_quiet_market_uses_absolute_floor(con):
     day = dt.date(2026, 11, 25)
     ranked = th.main_themes(con, day)
     assert all(n >= th.MIN_THEME_HITS for _, n in ranked), "清淡行情里不该出现低于绝对下限的题材"
-
-
-def test_theme_gate_blocks_non_mainline():
-    """不在主线必须硬 pass，且不进 LLM。"""
-    from qr.agents.base import get_investor
-    from qr.contracts import Candidate, DbEvidence, MarketContext, Security
-
-    ctx = MarketContext(
-        trade_date=dt.date(2026, 11, 27),
-        universe_size=5000,
-        db_evidence=(
-            DbEvidence(
-                table="stock_limit_list_ths",
-                field="theme_is_mainline",
-                value=False,
-                trade_date=dt.date(2026, 11, 27),
-                note="",
-            ),
-            DbEvidence(
-                table="stock_limit_list_ths",
-                field="theme_tags",
-                value="饲料主业+养殖业",
-                trade_date=dt.date(2026, 11, 27),
-                note="",
-            ),
-            DbEvidence(
-                table="stock_limit_list_ths",
-                field="theme_top5",
-                value="人形机器人(56家)、算力租赁(55家)",
-                trade_date=dt.date(2026, 11, 27),
-                note="",
-            ),
-        ),
-        filter_hits=(),
-    )
-    cand = Candidate(security=Security(ts_code="000702.SZ", name="测试"), score=1.0, context=ctx)
-    w = get_investor("weak_to_strong", llm=None)
-    d = w.judge(cand)
-    assert d.stance.value == "pass"
-    assert d.llm_called is False
-    assert "不在主线" in d.thesis
-
-
-def test_theme_gate_missing_data_does_not_block():
-    """题材数据缺失时不该误杀。"""
-    from qr.agents.base import get_investor
-    from qr.contracts import Candidate, MarketContext, Security
-
-    ctx = MarketContext(
-        trade_date=dt.date(2026, 11, 27),
-        universe_size=5000,
-        db_evidence=(),
-        filter_hits=(),
-    )
-    cand = Candidate(security=Security(ts_code="000001.SZ", name="测试"), score=1.0, context=ctx)
-    w = get_investor("weak_to_strong", llm=None)
-    d = w.judge(cand)
-    assert "不在主线" not in d.thesis

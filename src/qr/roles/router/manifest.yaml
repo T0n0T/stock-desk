@@ -1,0 +1,4 @@
+name: router
+kind: router
+display_name: 投研 Router
+description: 编排研究、投资人预案和复盘，按结构化结果向用户汇总。

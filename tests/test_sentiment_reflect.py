@@ -12,9 +12,7 @@ import datetime as dt
 
 import pytest
 
-from qr.agents.memory import MemoryEntry
-from qr.agents import reflect as rf
-from qr.data import sentiment as sent
+from qr.research import sentiment as sent
 
 
 @pytest.fixture(scope="module")
@@ -60,44 +58,3 @@ def test_format_distinguishes_empty_and_failed():
 
 
 # ───────────── 反思 ─────────────
-
-
-def test_low_conviction_wrong_is_unlucky():
-    """低信心判断错不算失误——否则会把随机性当能力问题。"""
-    verdict, lesson = rf._judge("bullish", 40, -0.10)
-    assert verdict == "unlucky"
-    assert lesson and "信心仅" in lesson
-
-
-def test_high_conviction_wrong_is_wrong():
-    verdict, _ = rf._judge("bullish", 85, -0.10)
-    assert verdict == "wrong"
-
-
-def test_correct_direction_is_correct():
-    assert rf._judge("bullish", 80, 0.12)[0] == "correct"
-    assert rf._judge("bearish", 80, -0.12)[0] == "correct"
-
-
-def test_small_move_not_counted_as_correct():
-    """方向对但幅度极小，不算判断成功。"""
-    assert rf._judge("bullish", 80, 0.005)[0] == "unlucky"
-
-
-def test_neutral_with_big_move_is_wrong():
-    """看清不是免责——大幅波动说明有信号被忽略。"""
-    assert rf._judge("neutral", 50, 0.15)[0] == "wrong"
-
-
-def test_insufficient_when_no_data():
-    assert rf._judge("bullish", 80, None)[0] == "insufficient"
-
-
-def test_summary_hit_rate_excludes_luck():
-    class _R:
-        def __init__(self, v):
-            self.verdict = v
-
-    rs = [_R("correct"), _R("wrong"), _R("unlucky"), _R("insufficient")]
-    s = rf.summary(rs)  # type: ignore[arg-type]
-    assert s["hit_rate_excl_luck"] == 0.5, "命中率只算 correct/wrong"

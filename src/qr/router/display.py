@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from qr.contracts import AnalysisBrief, Decision
-from qr.router.models import RouterReport, RouterReportV1
+from qr.router.models import RouterReport
 
 
 def _provenance(item: AnalysisBrief | Decision) -> list[str]:
@@ -47,6 +47,10 @@ class MarkdownDisplaySkill(DisplaySkill):
         ]
         if report.preview:
             lines.insert(2, "只读预览：本次状态及新追问未落盘。\n")
+        if report.router_summary:
+            lines[6:6] = ["## Router 回顾", "", report.router_summary, ""]
+        if source.errors:
+            lines[6:6] = ["## 运行异常", "", *[f"- {error}" for error in source.errors], ""]
         degraded = sum(bool(x.degraded_reason) for x in (*source.decisions, *source.briefs))
         if degraded:
             lines.insert(3, f"降级结果：{degraded} 条；具体原因见下方对应记录。\n")
@@ -87,7 +91,7 @@ class MarkdownDisplaySkill(DisplaySkill):
                         f"{w.intervals} 个估值间隔 / {w.total_return:+.2%}"
                     )
                 ]
-            if isinstance(report, RouterReportV1) or not investor.tools_available:
+            if not investor.tools_available:
                 lines += ["- 投资人工具：未接入（只读旧版或缺少新表）"]
             else:
                 lines += [

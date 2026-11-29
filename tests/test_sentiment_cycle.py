@@ -9,10 +9,9 @@ import datetime as dt
 
 import pytest
 
-from qr.agents.base import get_investor
 from qr.contracts import Candidate, DbEvidence, MarketContext, Security
-from qr.data import stock_cache as sc
-from qr.factors import sentiment_cycle as cyc
+from qr.research import sentiment_cycle as cyc
+from qr.research import stock_cache as sc
 
 
 @pytest.fixture(scope="module")
@@ -26,7 +25,7 @@ def test_board_height_parsing():
     assert cyc._board_height("首板") == 1
     assert cyc._board_height("2天2板") == 2
     assert cyc._board_height("5天5板") == 5
-    assert cyc._board_height("4天2板") == 2   # 取板数不是天数
+    assert cyc._board_height("4天2板") == 2  # 取板数不是天数
     assert cyc._board_height(None) == 1
     assert cyc._board_height("") == 1
 
@@ -62,46 +61,28 @@ def _cand_with_phase(phase: str) -> Candidate:
         trade_date=dt.date(2026, 11, 27),
         universe_size=5000,
         db_evidence=(
-            DbEvidence(table="stock_limit_list_ths", field="mkt_phase",
-                       value=phase, trade_date=dt.date(2026, 11, 27),
-                       note="情绪周期阶段"),
-            DbEvidence(table="stock_limit_list_ths", field="mkt_limit_up_count",
-                       value=30, trade_date=dt.date(2026, 11, 27), note="涨停家数"),
-            DbEvidence(table="stock_limit_list_ths", field="mkt_limit_up_ma5",
-                       value=60.0, trade_date=dt.date(2026, 11, 27), note="5日均值"),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="mkt_phase",
+                value=phase,
+                trade_date=dt.date(2026, 11, 27),
+                note="情绪周期阶段",
+            ),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="mkt_limit_up_count",
+                value=30,
+                trade_date=dt.date(2026, 11, 27),
+                note="涨停家数",
+            ),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="mkt_limit_up_ma5",
+                value=60.0,
+                trade_date=dt.date(2026, 11, 27),
+                note="5日均值",
+            ),
         ),
         filter_hits=(),
     )
-    return Candidate(security=Security(ts_code="000001.SZ", name="测试"),
-                     score=1.0, context=ctx)
-
-
-def test_ebb_gate_blocks_before_llm():
-    """退潮期必须在进 LLM 之前就被拦下。"""
-    w = get_investor("weak_to_strong", llm=None)
-    d = w.judge(_cand_with_phase("ebb"))
-    assert d.stance.value == "pass"
-    assert d.conviction == 0
-    assert d.llm_called is False, "退潮期不该调用 LLM"
-    assert "退潮" in d.thesis
-
-
-def test_non_ebb_passes_gate():
-    """非退潮期不拦，交给后续流程。"""
-    w = get_investor("weak_to_strong", llm=None)
-    d = w.judge(_cand_with_phase("launch"))
-    # 会继续走时间轴闸门（缺 T+0/T+1 证据 → pass），但不是被周期拦的
-    assert "退潮" not in d.thesis
-
-
-def test_missing_phase_does_not_block():
-    """周期数据缺失时不该静默拦掉所有标的。"""
-    ctx = MarketContext(
-        trade_date=dt.date(2026, 11, 27), universe_size=5000,
-        db_evidence=(), filter_hits=(),
-    )
-    cand = Candidate(security=Security(ts_code="000001.SZ", name="测试"),
-                     score=1.0, context=ctx)
-    w = get_investor("weak_to_strong", llm=None)
-    d = w.judge(cand)
-    assert "退潮" not in d.thesis
+    return Candidate(security=Security(ts_code="000001.SZ", name="测试"), score=1.0, context=ctx)

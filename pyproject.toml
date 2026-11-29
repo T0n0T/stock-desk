@@ -1,7 +1,7 @@
 [project]
 name = "quant-research"
 version = "0.1.0"
-description = "A股量化投研系统：router 编排 + 分析/决策/回测三层 worker"
+description = "A股量化投研、声明式投资人和 Deep Agents 编排"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
@@ -12,6 +12,8 @@ dependencies = [
     "akquant==0.4.6",
     "tushare>=1.4",
     "six>=1.16",
+    "deepagents>=0.7.43",
+    "langchain-openai>=1.8.5",
 ]
 
 [dependency-groups]
@@ -20,6 +22,9 @@ dev = ["pytest>=8.0", "ruff>=0.6"]
 [tool.ruff]
 line-length = 100
 target-version = "py313"
+
+[tool.ruff.lint.per-file-ignores]
+"src/qr/research/{fundamentals,macro,sentiment}.py" = ["BLE001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -6,7 +6,7 @@ import datetime as dt
 
 import pytest
 
-from qr.data import stock_cache as sc
+from qr.research import stock_cache as sc
 
 
 @pytest.fixture(scope="module")
@@ -56,8 +56,9 @@ def test_momentum_screen_respects_threshold(con):
 def test_ohlcv_panel_guard(con):
     """超过 300 只必须拒绝（akquant 逐 bar 遍历会跑不完）。"""
     with pytest.raises(sc.DataLayerError):
-        sc.ohlcv_panel(con, [f"{i:06d}.SZ" for i in range(301)],
-                       dt.date(2026, 1, 1), dt.date(2026, 11, 27))
+        sc.ohlcv_panel(
+            con, [f"{i:06d}.SZ" for i in range(301)], dt.date(2026, 1, 1), dt.date(2026, 11, 27)
+        )
 
 
 def test_backtest_uses_real_capital_not_fixed_lots(con):

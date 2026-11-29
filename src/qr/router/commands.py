@@ -16,8 +16,8 @@ from qr.router.models import (
     OptimizationProposal,
     PerformanceSnapshot,
 )
-from qr.router.state import DEFAULT_DB, StateStore
 from qr.router.summary import build_report, builtin_definitions
+from qr.store.sqlite import DEFAULT_DB, StateStore
 
 REPORT_DIR = DEFAULT_DB.parent / "reports"
 
@@ -39,7 +39,7 @@ def summarize_run(
     with StateStore(args.state_db, read_only=args.dry_run) as store:
         if not args.dry_run and run.trade_date == dt.datetime.now(dt.UTC).date():
             from qr.investor.models import InvestorScope
-            from qr.investor.store import InvestorRepository
+            from qr.store.repository import InvestorRepository
 
             repository = InvestorRepository(store)
             for definition in definitions:
@@ -49,8 +49,17 @@ def summarize_run(
                     strategy_version=definition.strategy_version,
                 )
                 for code in {d.ts_code for d in run.decisions if d.agent == definition.investor}:
-                    repository.import_run(run, scope, code)
+                    if not any(
+                        f"run:{run.run_id}" in package.source_refs
+                        for package in repository.packages(scope, run.trade_date, code)
+                    ):
+                        repository.import_run(run, scope, code)
         report = build_report(run, definitions, store, plans=plans, persist=not args.dry_run)
+    return output_report(report, args)
+
+
+def output_report(report, args):
+    run = report.source_run
     md = MarkdownDisplaySkill().render(report)
     if not args.dry_run:
         args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -60,7 +69,23 @@ def summarize_run(
         stem.with_suffix(".json").write_text(JsonDisplaySkill().render(report), encoding="utf-8")
         stem.with_suffix(".md").write_text(md, encoding="utf-8")
     print(JsonDisplaySkill().render(report) if args.format == "json" else md)
-    return 1 if run.status.value == "failed" else 0
+    return 1 if run.status.value in {"failed", "degraded"} else 0
+
+
+def cmd_harness(args):
+    from qr.harness.runner import run_harness
+
+    report = run_harness(
+        args.date,
+        investors=tuple(args.investor or ()),
+        mode=args.mode,
+        state_db=args.state_db,
+        dry_run=args.dry_run,
+        temporary_replay=args.temporary_replay,
+        max_model_calls=args.max_model_calls,
+        top_n=args.top_n,
+    )
+    return output_report(report, args)
 
 
 def cmd_report(args) -> int:
@@ -109,11 +134,25 @@ def report_options(parser):
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="只读预览，不写运行产物、投资记忆、状态库或 LLM 缓存",
+        help="只读预览，不写报告或源状态库",
     )
 
 
 def register_commands(sub):
+    harness = sub.add_parser("run-harness", help="运行 Deep Agents 投研与复盘")
+    harness.add_argument("--date", type=dt.date.fromisoformat, required=True)
+    harness.add_argument("--investor", action="append", help="可重复传入，默认所有投资人")
+    harness.add_argument("--mode", choices=("daily", "review"), default="daily")
+    harness.add_argument("--state-db", type=Path, default=DEFAULT_DB)
+    harness.add_argument("--output-dir", type=Path, default=REPORT_DIR)
+    harness.add_argument("--format", choices=("markdown", "json"), default="markdown")
+    harness.add_argument("--dry-run", action="store_true", help="在临时副本执行，保留源库")
+    harness.add_argument(
+        "--temporary-replay", action="store_true", help="允许指定临时库用于历史回放"
+    )
+    harness.add_argument("--max-model-calls", type=int, default=80)
+    harness.add_argument("--top-n", type=int, default=10)
+    harness.set_defaults(func=cmd_harness)
     report = sub.add_parser("router-report", help="离线汇总研究结果、投资人状态与优化追问")
     report.add_argument("--run", type=Path, required=True)
     report_options(report)

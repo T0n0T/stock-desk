@@ -133,7 +133,7 @@ class OptimizationRequest(RouterModel):
         return self
 
 
-class InvestorReportV1(RouterModel):
+class InvestorReport(RouterModel):
     definition: InvestorDefinition
     status: InvestorStatus
     decisions: tuple[Decision, ...] = ()
@@ -141,14 +141,6 @@ class InvestorReportV1(RouterModel):
     latest_snapshot: PerformanceSnapshot | None = None
     requests: tuple[OptimizationRequest, ...] = ()
 
-
-class RouterReportV1(RouterModel):
-    source_run: RunReport
-    investors: tuple[InvestorReportV1, ...]
-    preview: bool = False
-
-
-class InvestorReport(InvestorReportV1):
     tools_available: bool = False
     watchlist: tuple[Text, ...] = ()
     research_events: tuple[ResearchEvent, ...] = ()
@@ -163,16 +155,4 @@ class RouterReport(RouterModel):
     source_run: RunReport
     investors: tuple[InvestorReport, ...]
     preview: bool = False
-
-
-def parse_router_report(payload: str | bytes | dict) -> RouterReport | RouterReportV1:
-    """Read each historical schema explicitly; never relabel old reports."""
-    import json
-
-    data = json.loads(payload) if isinstance(payload, (str, bytes)) else payload
-    version = data.get("schema_version")
-    if version == 1:
-        return RouterReportV1.model_validate(data)
-    if version == 2:
-        return RouterReport.model_validate(data)
-    raise ValueError(f"unsupported RouterReport schema version: {version}")
+    router_summary: str | None = None

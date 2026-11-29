@@ -11,22 +11,20 @@ import datetime as dt
 
 import pytest
 
-from qr.data import macro
+from qr.research import macro
 
 
 @pytest.fixture(scope="module")
 def ts_ok():
     try:
         macro._pro()
-    except Exception as e:
+    except macro.Unavailable as e:
         pytest.skip(f"tushare 不可用: {e}")
     return True
 
 
 def _item(title: str, body: str = "", kind: str = "cctv") -> macro.MacroItem:
-    return macro.MacroItem(
-        day=dt.date(2026, 11, 27), kind=kind, title=title, body=body
-    )
+    return macro.MacroItem(day=dt.date(2026, 11, 27), kind=kind, title=title, body=body)
 
 
 def test_title_hit_is_strong():
@@ -41,8 +39,7 @@ def test_body_only_hit_is_weak():
     实测：'河湖安澜 碧水长流' 正文 1331 字提了一句'人工智能'，
     如果按全文匹配就会把它当成 AI 政策。
     """
-    it = _item("【新思想引领新征程】河湖安澜 碧水长流",
-               body="……推进人工智能在水利领域的应用……")
+    it = _item("【新思想引领新征程】河湖安澜 碧水长流", body="……推进人工智能在水利领域的应用……")
     assert macro.relevance(it, ["人工智能"]) == "weak"
 
 
@@ -53,14 +50,25 @@ def test_no_hit():
 
 def test_strong_before_weak_in_evidence():
     """强命中必须排在弱命中前面。"""
-    b = macro.MacroBundle(items=[
-        macro.MacroItem(day=dt.date(2026, 11, 26), kind="cctv",
-                        title="河湖安澜", body="人工智能",
-                        hits=("人工智能",), strength="weak"),
-        macro.MacroItem(day=dt.date(2026, 11, 26), kind="policy",
-                        title="人工智能+制造专项行动",
-                        hits=("人工智能",), strength="strong"),
-    ])
+    b = macro.MacroBundle(
+        items=[
+            macro.MacroItem(
+                day=dt.date(2026, 11, 26),
+                kind="cctv",
+                title="河湖安澜",
+                body="人工智能",
+                hits=("人工智能",),
+                strength="weak",
+            ),
+            macro.MacroItem(
+                day=dt.date(2026, 11, 26),
+                kind="policy",
+                title="人工智能+制造专项行动",
+                hits=("人工智能",),
+                strength="strong",
+            ),
+        ]
+    )
     rows = macro.evidence_for_prompt(b)
     strong_idx = [i for i, r in enumerate(rows) if "标题命中" in str(r[2])]
     weak_idx = [i for i, r in enumerate(rows) if "仅正文提及" in str(r[2])]
@@ -78,9 +86,9 @@ def test_numbers_have_labels():
 
 def test_collect_real_data(ts_ok):
     """真实取数：应拿到政策条目和宏观数值。"""
-    b = macro.collect(dt.date(2026, 11, 27),
-                      keywords=["通信", "人工智能", "半导体"],
-                      policy_days=20, news_days=3)
+    b = macro.collect(
+        dt.date(2026, 11, 27), keywords=["通信", "人工智能", "半导体"], policy_days=20, news_days=3
+    )
     assert not b.failed, f"不应有取数失败: {b.failed}"
     assert b.numbers, "应拿到 M1/M2 或 LPR 数值"
     assert "M1同比" in b.numbers
@@ -95,15 +103,13 @@ def test_news_returns_data_either_way(ts_ok):
     重试后证明是瞬时波动。这条测试防止再犯"一次观察当规律"的错。
     """
     pro = macro._pro()
-    df = pro.major_news(start_date="20261120 00:00:00",
-                        end_date="20261127 23:00:00")
+    df = pro.major_news(start_date="20261120 00:00:00", end_date="20261127 23:00:00")
     assert len(df) > 0, "带区间应返回数据（若为 0 需重试确认再改代码）"
 
 
 def test_fetch_news_falls_back_when_range_empty(ts_ok):
     """即使区间查询为空，fetch_news 也要能兜底拿到数据。"""
-    items = macro.fetch_news(dt.date(2026, 11, 27), lookback_days=7,
-                             keywords=None)
+    items = macro.fetch_news(dt.date(2026, 11, 27), lookback_days=7, keywords=None)
     # keywords=None → 全部视为 none，_finalize 会过滤掉，
     # 所以这里直接验证底层不抛异常且时间过滤正确
     assert isinstance(items, list)
@@ -111,8 +117,7 @@ def test_fetch_news_falls_back_when_range_empty(ts_ok):
 
 def test_policy_has_no_body(ts_ok):
     """政策库只有标题，没有正文——这是接口限制，代码不该假装有。"""
-    items = macro.fetch_policy(dt.date(2026, 11, 27),
-                               lookback_days=20, keywords=["通信"])
+    items = macro.fetch_policy(dt.date(2026, 11, 27), lookback_days=20, keywords=["通信"])
     assert items, "应取到政策"
     assert all(not it.body for it in items), "政策库不该有正文"
 
@@ -134,7 +139,6 @@ def test_policy_library_is_sparse_for_themes(ts_ok):
 
 def test_cctv_is_the_strongest_source(ts_ok):
     """新闻联播是题材信号最强的源——有正文、每天十余条。"""
-    items = macro.fetch_cctv(dt.date(2026, 11, 27), lookback_days=3,
-                             keywords=["人工智能", "通信"])
+    items = macro.fetch_cctv(dt.date(2026, 11, 27), lookback_days=3, keywords=["人工智能", "通信"])
     assert items, "应取到新闻联播"
     assert any(it.body for it in items), "新闻联播应有正文"
