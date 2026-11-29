@@ -7,7 +7,7 @@ description: Use when an investor maintains its own research history, watchlist,
 
 Use the host-bound `InvestorTools` for the assigned investor, account and strategy version. The host chooses the binding and imports dated source evidence. Load the matching persona's SOUL/SKILL for investment reasoning; the checker supplies executable discipline.
 
-1. Read `state()` and `history(ts_code)` before proposing an action. Report missing holdings, cash or NAV as unknown. `legacy_history()` supplies original judgments and excludes undated outcomes/lessons.
+1. Read `state()` and `history(ts_code)` before proposing an action. Report missing holdings, cash or NAV as unknown. Use `assigned_research()` for the current brief and source references.
 2. Maintain notes, watch events and thesis reviews with source references. Save ability-circle and moat judgments with `save_assessment()`; they remain qualitative assessments. Financial facts come from host evidence packages.
 3. Save a same-date conditional plan using a visible run/decision reference, observation conditions and invalidation conditions. Keep returned event IDs for later references.
 4. Propose an explicit action and run `check_action()` with current source and plan references. Inspect applicable rules, reasons and evidence. An observe check applies only to observe. An old result is stale after any action, evidence, date, account or rule change.

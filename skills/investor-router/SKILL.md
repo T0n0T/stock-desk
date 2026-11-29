@@ -9,11 +9,9 @@ Use the top-level router to assemble one date-bounded view for each independent 
 
 ## Daily report
 
-1. Read the matching `data/runs/<date>_<run-id>.json` and build a `RunReport`.
-2. Run `PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run <run.json>` to combine it with paper NAV, investor definitions, and optional conditional plans.
-   Use `--dry-run` for read-only historical replay; use `--investors-file` for that date's account, mode, and strategy-version definitions. Old runs do not identify their own strategy version.
-   Live `daily` configurations must match every registered worker's identity, mode, and strategy version; account and review policy remain configurable.
-3. Review the generated Markdown or JSON. RouterReport v2 adds scoped watchlists, conditions, thesis changes and rule results. Keep each investor section even when candidates or account samples are absent. Read older reports with `qr.router.models.parse_router_report()`.
+1. Run `PYTHONPATH=src .venv/bin/python -m qr.cli run-harness --date YYYY-MM-DD` to delegate research and decisions for the selected roles. Use `--dry-run` to run in a temporary state copy.
+2. Use `router-report --run <run.json>` when the current `RunReport` already exists. Pass `--investors-file` to load a dated definition for offline aggregation.
+3. Review the Markdown or JSON. Keep each investor section when candidate or NAV samples are absent.
 4. Label a missing or stale NAV window `insufficient_data`; never substitute decision hit-rate or individual stock return for account NAV.
 5. Present a conditional plan when the investor supplies observation and invalidation conditions. Apply the [investor-tools skill](../investor-tools/SKILL.md) when routing a plan, intent, strategy check or audit to its investor. Keep all records in the bound account and strategy version.
 
@@ -21,7 +19,7 @@ Use the top-level router to assemble one date-bounded view for each independent 
 
 When status is `needs_review`, keep the generated question attached to its investor, strategy version, account, evidence window, and source run. From the repository root, run `PYTHONPATH=src .venv/bin/python -m qr.cli review-prompt <request-id>` with the same `--state-db` used for the report.
 
-Resolve the request's mode using the matching date's investor configuration. For persona investors, load `src/qr/agents/personas/<investor>/{SOUL,SKILL}.md`; for strict rules, supply the exact versioned rules. Pass the question, original run, and cited NAV sources to that investor. If its worker or evidence is unavailable, report the pending request and missing input rather than inventing a response. The CLI exports a prompt; it does not automatically invoke a worker or an LLM.
+Run `run-harness --mode review --date YYYY-MM-DD` to delegate each pending request to its bound investor role. For manual handoff, use the role package at `src/qr/roles/<investor>/` and the policy registered for the request's strategy version. Include the question, source run, and cited NAV window. Report pending requests and missing evidence.
 
 When the host exposes bound tools, have the investor respond through `InvestorTools.respond_review()` or `investor-answer`. For the host import workflow, save an actual investor response as a JSON `OptimizationProposal` and record it with `PYTHONPATH=src .venv/bin/python -m qr.cli review-answer <file> --state-db <db>`. Use the real request identity and answer date; then regenerate the report to show the response.
 

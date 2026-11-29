@@ -1,28 +1,26 @@
 # 顶层 router 与投资人状态
 
 设计背景见 [已批准设计](superpowers/specs/2026-11-29-investor-router-design.md)。
-顶层汇总通过 `qr.cli daily` 随日运行生成，也可离线读取历史 JSON。
-采用 Python/Pydantic + SQLite，行情与回测继续使用已有 DuckDB/akquant，无新增依赖。
+顶层汇总通过 `qr.cli run-harness` 随日运行生成，也可用当前 `RunReport` 离线汇总。Deep Agents 编排角色，Python/Pydantic 与 SQLite 管理结构化状态。
 
 ## 命令
 
 在仓库根目录运行：
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m qr.cli daily --no-llm
-PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run data/runs/2026-11-27_daily-3c9e4e89075e.json
+PYTHONPATH=src .venv/bin/python -m qr.cli run-harness --date 2026-11-27 --state-db /tmp/qr-preview.sqlite3 --dry-run
+PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run run.json --state-db /tmp/qr-preview.sqlite3 --dry-run
 PYTHONPATH=src .venv/bin/python -m qr.cli performance-import data/nav.json
 PYTHONPATH=src .venv/bin/python -m qr.cli review-prompt review-ID
 PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 ```
 
-`router-report` 与 `daily` 均支持 `--format json`、`--investors-file`、`--plans-file`、
-`--state-db`、`--output-dir`、`--dry-run`。默认 Markdown，落盘同时包含 JSON 和 Markdown。
+`router-report` 与 `run-harness` 均支持 `--format json`、`--state-db`、`--output-dir` 和 `--dry-run`。`router-report` 还接受 `--investors-file` 和 `--plans-file`。默认 Markdown，落盘同时包含 JSON 和 Markdown。
 `--format json` 的标准输出为单个 JSON 文档。状态库默认 `data/router_state.sqlite3`，产物在
-`data/reports/<日期>_<run_id摘要>.{json,md}`，保留原 `data/runs/` 和 RunReport schema v1。
+`data/reports/<日期>_<run_id摘要>.{json,md}`，汇总内嵌 `source_run`。已有旧状态库需通过 `--state-db` 切换到新库。
 
 `router-report --dry-run` 只读状态库、不创建状态库或产物；可能显示尚未落盘的预览追问。
-`daily --dry-run` 跳过运行产物、记忆、状态和 LLM 持久缓存，仍可实时取数与调用 LLM。
+`run-harness --dry-run` 在一次性 SQLite 副本中执行并调用模型，源库和报告目录保持原样。
 离线只读回放使用 `router-report --dry-run`。同一运行重新汇总会覆盖其汇总文件，原始运行不变。
 
 ## 收益快照
@@ -58,8 +56,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 旧 RunReport 没有策略版本元数据；离线汇总使用传入定义的版本，无法从历史 JSON 自动推断版本。
 重放旧版本时必须提供当时的投资人定义，不能把当前定义当成历史版本证明。
 
-实时 `daily` 要求配置恰好覆盖所有已注册 worker，且模式与策略版本与 worker 的声明一致；
-重复、缺失、未知身份或版本/模式错配会在取数与 LLM 调用前拒绝。账户、展示名称和复盘阈值可配置。
+`run-harness` 从 `roles/` 清单加载策略版本及模式，默认覆盖所有投资人。通过 `--investor` 选择单个或多个角色。
 历史 `router-report` 可显式传入当时的定义，包括尚未注册的严格规则投资人；该命令只做汇总。
 
 `--investors-file investors.json` **替代**内置列表，需覆盖原运行中的每位投资人，例如：
@@ -109,10 +106,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 即使冷却期为 0，同一身份同一业务日也最多产生一条。历史查询隐藏未来请求与未来回答。
 已有较晚日期请求时，不允许补写更早的新请求，避免出现重复待办；这种回放使用 `--dry-run`。
 
-顶层 agent 按 [investor-router skill](../skills/investor-router/SKILL.md) 将 `review-prompt` 输出、
-来源窗口和原运行交给对应投资人。人格投资人加载其 `SOUL.md` / `SKILL.md`；严格规则投资人依对应版本规则复盘。
-请求本身不保存 mode，转交时使用对应业务日期的投资人配置映射。未知 worker 保留待办并报告缺失。
-CLI 只导出问题和记录回答，不自动调用 LLM 或改策略。
+`run-harness` 自动将同身份待答问题交给投资人。`--mode review` 专门处理追问与汇总，`review-prompt` 和 `review-answer` 提供手动工作流。
 
 回复 `proposal.json` 示例（用真实请求替换 `request_id`、身份和日期）：
 
@@ -153,13 +147,11 @@ CLI 只导出问题和记录回答，不自动调用 LLM 或改策略。
 示例仅说明输入格式；实际条件由投资人明确提供。预案的投资人、版本、日期和 run_id 必须匹配汇总输入。
 没有预案时展示“尚未提供条件预案”，`bullish` 不会自动转换为交易动作。
 Markdown 与 JSON 消费同一个 `RouterReport` v2，保留原 `RunReport` v1 及数据引用、模型知识、LLM/降级标记与错误。
-新报告还包含关注、假设变更、动作审计与规则明细。用 `qr.router.models.parse_router_report()` 读取历史 v1 或当前 v2 汇总。
-使用旧版状态库只读预览时显示工具未接入。维护预案、记录动作和回答复盘见 [投资人工具与策略自查](05-投资人工具与策略自查.md)。
+报告包含关注、假设变更、动作审计和规则明细，使用 `RouterReport.model_validate_json()` 解析当前结构。维护预案、记录动作和回答复盘见 [投资人工具与策略自查](05-投资人工具与策略自查.md)。
 
 ## 当前边界与验证
 
-宿主已可记录出入金、模拟成交和当日估值。后续范围包括自动撮合与定时估值、独立研究 worker 编排、strict_rules 执行器及外部推送。
-现有组合回测尚未纳入弱转强情绪/题材闸门，按当前策略版本回测按需推进。
+宿主可记录出入金、模拟成交和当日估值。自动撮合、定时估值、严格规则执行器、外部推送和按策略版本回测见路线图。
 
 运行测试：`.venv/bin/python -m pytest tests/ -q`。新增用例使用临时 SQLite 和人工样本验证行为；
 人工样本不会导入默认账户库。真实历史运行的汇总保留样本不足，不编造投资人收益。

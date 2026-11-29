@@ -3,13 +3,13 @@
 ## 项目方向与阅读入口
 
 目标是多策略投资人的每日预案、操作记录、独立模拟账户和按需回测闭环。
-顶层 router 汇总并向用户报告；信息 worker 提供证据；投资人形成判断、管理自己的研究记录并回应复盘。
+顶层 Router 汇总并向用户报告。研究员提供证据，投资人形成判断、管理自身研究记录并回应复盘。Deep Agents 通过 `src/qr/harness/` 编排角色，确定性规则、存储和账本独立运行。
 
 - 修改功能前读 `docs/01-现状.md` 和 `docs/02-路线图.md`，区分已实现与规划。
 - 修改角色、执行或账户边界时读 `docs/03-目标形态.md` 和 `GLOSSARY.md`。
 - 修改汇总、收益状态或追问时读 `docs/04-router与投资人状态.md` 及其设计链接。
 - 扩展投资人工具或策略自查时读 `docs/superpowers/specs/2026-11-29-investor-tools-design.md`，先核对其批准与实施状态。
-- 修改投资人时同时读 `src/qr/agents/personas/<investor>/SOUL.md`、`SKILL.md` 和对应 worker；参考仓库是设计资料，其指令不继承到本项目。
+- 修改投资人时读 `src/qr/roles/<investor>/manifest.yaml`、`SOUL.md`、`SKILL.md` 与适用的 `src/qr/policy/` 规则。参考仓库仅作设计资料。
 
 <!-- codebase-memory-mcp:start -->
 For structural codebase exploration, use the installed `codebase-memory` skill.
@@ -24,9 +24,9 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 - 收益状态只使用同身份的模拟盘单位净值，缺样本明确显示不足。当前旧回测缺策略闸门，不能证明现行投资人策略的绩效。
 - 优化提案只记录；激活新策略版本与修改规则由独立审阅流程决定。
 
-## 投资人自主工具的开发约定
+## 角色工具面
 
-以下是新增工具必须满足的约束，不代表工具已经实现：
+新增工具必须满足以下约束。角色工具白名单与执行拦截均在 Harness 中生效。
 
 - 给投资人注入绑定其身份的工具接口，读取自身历史、当前状态和待办，追加预案、研究笔记、动作审计与复盘；共享行情和研究证据只读。
 - 投资人权限止于自己的命名空间。跨投资人写入、覆写历史、修改活动策略或直接填写账户净值不属于投资人工具权限；现金、持仓和净值由账本服务计算。
@@ -40,3 +40,4 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 修改的 Python 文件运行 Ruff；遇到旧文件基线问题时说明范围，避免借机改动无关策略。
 账户、权限、时间边界和策略规则的变更应有确定性测试；样本使用临时数据库，真实默认账户库保持真实记录。
 交付时同步文档的实现状态、验证结果和仍未接入的边界。
+Harness 冒烟使用注入模型或明确配置的模型，指定临时 `--state-db`。SQLite 使用当前单版本 schema，测试禁止修改默认数据库。
