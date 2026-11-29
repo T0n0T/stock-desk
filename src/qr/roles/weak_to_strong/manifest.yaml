@@ -6,3 +6,44 @@ policy_id: weak_to_strong
 strategy_version: '1'
 pool: broken_limit_up
 mode: persona
+factors:
+  - factor_id: mkt_phase
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 情绪周期决定环境是否允许出手；退潮期(ebb)禁止开仓，高潮期(climax)禁止加仓。
+  - factor_id: theme_is_mainline
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 资金合力只看主线，非主线标的禁止新增风险。
+  - factor_id: limit_up_t0
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 严格时间轴前置：T+0 必须涨停。
+  - factor_id: broken_t1
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 严格时间轴前置：T+1 必须断板，T+2 才进入观察。
+  - factor_id: dist_ma5_pct
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 距5日线偏离度；贴近5日线优先，跌破过深（如<-10%）显著扣分。
+  - factor_id: t1_long_lower_shadow
+    factor_version: '1'
+    role: context_filter
+    interpretation: T+1 长下影说明承接已提前消耗，弱转强需扣分。
+  - factor_id: t1_gap_up_recover
+    factor_version: '1'
+    role: context_filter
+    interpretation: T+1 低开高走提前释放反包动能，弱转强需扣分。
+  - factor_id: mkt_limit_up_count
+    factor_version: '1'
+    role: reference
+    interpretation: 全市场涨停家数，辅助判断情绪广度。
+  - factor_id: mkt_max_board
+    factor_version: '1'
+    role: reference
+    interpretation: 全市场最高连板高度，辅助判断空间压制或打开。
+  - factor_id: turnover_rate
+    factor_version: '1'
+    role: reference
+    interpretation: 当日换手率，辅助观察筹码承接与分歧程度。

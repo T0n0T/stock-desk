@@ -12,6 +12,7 @@ from decimal import Decimal
 from pydantic import Field
 
 from qr.contracts import KbClaim, Stance
+from qr.factors.models import FactorCitation
 from qr.investor.models import (
     AccountContext,
     ActionAudit,
@@ -450,7 +451,14 @@ class InvestorTools:
             return proposal
 
 
-def investor_tools(bound: InvestorTools, research, save_decision, *, review_only: bool = False):
+def investor_tools(
+    bound: InvestorTools,
+    research,
+    save_decision,
+    *,
+    factor_sheet=None,
+    review_only: bool = False,
+):
     def state() -> ToolState:
         """Read your account, investor health, watchlist and pending review requests."""
         return bound.state()
@@ -471,8 +479,14 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         return [state, history, respond_review]
 
     def assigned_research() -> dict:
-        """Read research assigned to you for this run, including the source references."""
+        """Read research assigned to you for this run, including source references and factor sheets."""
         return research(bound.scope)
+
+    def read_factor_sheet(ts_code: str) -> dict:
+        """Read host-computed strategy factors for an assigned candidate to ground your explanation."""
+        if factor_sheet is None:
+            return {"ts_code": ts_code, "factors": []}
+        return factor_sheet(bound.scope, ts_code)
 
     def record_decision(
         ts_code: str,
@@ -481,8 +495,24 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         thesis: str,
         risks: list[str] | None = None,
         kb_claims: list[KbClaim] | None = None,
+        factor_citations: list[FactorCitation] | None = None,
     ) -> dict:
-        """Record a research judgment on an assigned candidate, with confidence from 0 to 100."""
+        """Record a research judgment on an assigned candidate, with confidence from 0 to 100.
+
+        Optionally attach factor_citations referencing host-computed factor_id/factor_version
+        and observed_value from factor_sheet; fabricated values are rejected by the host.
+        """
+        if factor_citations is not None:
+            return save_decision(
+                bound,
+                ts_code,
+                stance,
+                conviction,
+                thesis,
+                risks or [],
+                kb_claims or [],
+                factor_citations,
+            )
         return save_decision(
             bound, ts_code, stance, conviction, thesis, risks or [], kb_claims or []
         )
@@ -608,6 +638,7 @@ def investor_tools(bound: InvestorTools, research, save_decision, *, review_only
         state,
         history,
         assigned_research,
+        read_factor_sheet,
         record_decision,
         append_note,
         watch,

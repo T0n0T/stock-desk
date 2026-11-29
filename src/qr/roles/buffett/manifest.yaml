@@ -6,3 +6,36 @@ policy_id: buffett
 strategy_version: '1'
 pool: momentum
 mode: persona
+factors:
+  - factor_id: roe_5y_pass_cnt
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 近5个已完成年度中 ROE>15% 至少4年且最低>12%，作为核心盈利能力硬门槛。
+  - factor_id: fcf_value
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 经营现金流净额减去资本开支必须为正，验证真实赚取现金能力。
+  - factor_id: pe_quantile_5y
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 同口径近5年 PE 分位低于 50% 且当前 PE>0，提供估值安全边际。
+  - factor_id: net_margin
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 净利率 >15% 体现定价权与商业模式质量。
+  - factor_id: debt_to_assets
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 资产负债率 <50% 体现保守财务结构与抗风险能力。
+  - factor_id: dividend_consecutive_years
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 连续现金分红年数 >=5 年体现股东回报纪律。
+  - factor_id: pe_ttm
+    factor_version: '1'
+    role: reference
+    interpretation: 当前滚动市盈率，与历史分位联合评估估值绝对水平。
+  - factor_id: ret_20d
+    factor_version: '1'
+    role: reference
+    interpretation: 20日区间涨幅，仅用于理解候选池来源，不作为价值买入依据。

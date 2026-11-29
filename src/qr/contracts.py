@@ -121,6 +121,9 @@ class Decision(Frozen):
     risks: tuple[str, ...] = Field(default=(), description="反面风险")
     db_evidence: tuple[DbEvidence, ...] = Field(default=(), description="引用的数据事实")
     kb_claims: tuple[KbClaim, ...] = Field(default=(), description="引用的知识断言")
+    factor_citations: tuple[dict[str, Any], ...] = Field(
+        default=(), description="经宿主校验的策略因子解释条目"
+    )
     llm_called: bool = Field(description="是否真正调用了 LLM；False 表示规则兜底")
     degraded_reason: str | None = Field(default=None, description="未调用 LLM 的原因")
 

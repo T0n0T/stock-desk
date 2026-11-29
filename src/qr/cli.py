@@ -28,6 +28,18 @@ def cmd_sentiment(args):
     return 0
 
 
+def cmd_factors(args):
+    from qr.factors.builtin import DEFAULT_REGISTRY
+
+    specs = DEFAULT_REGISTRY.list_specs(category=args.category, status=args.status)
+    for spec in specs:
+        print(
+            f"{spec.qualified_id}  [{spec.category}/{spec.scope}/{spec.status}]  "
+            f"{spec.name}  ({spec.unit or '-'})"
+        )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     from qr.ledger.commands import register_commands as register_ledger
     from qr.tools.investor_commands import register_commands as register_investor
@@ -35,6 +47,16 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="qr", description="A股量化投研系统")
     commands = parser.add_subparsers(dest="cmd", required=True)
     commands.add_parser("investors", help="列出已注册投资人角色").set_defaults(func=cmd_investors)
+    factors = commands.add_parser("factors", help="列出已注册因子库条目")
+    factors.add_argument(
+        "--category",
+        choices=("price_volume", "sentiment", "theme", "fundamental"),
+    )
+    factors.add_argument(
+        "--status",
+        choices=("active", "candidate", "deprecated"),
+    )
+    factors.set_defaults(func=cmd_factors)
     sentiment = commands.add_parser("sentiment", help="查公告、研报和互动易")
     sentiment.add_argument("code")
     sentiment.add_argument("--date", type=dt.date.fromisoformat)

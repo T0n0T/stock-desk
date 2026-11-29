@@ -16,6 +16,8 @@ from langgraph.errors import GraphRecursionError
 from openai import OpenAIError
 
 from qr.contracts import Budget, Decision, JobKind, JobStatus, RunReport
+from qr.factors.builtin import DEFAULT_REGISTRY
+from qr.factors.models import FactorBundle, FactorCitation, FactorContext
 from qr.harness.factory import CallBudget, compile_role
 from qr.harness.model import resolve_model
 from qr.investor.models import InvestorScope, PolicyContext, ResearchEvent
@@ -61,6 +63,7 @@ class _Run:
         self.run_id = f"harness-{uuid4().hex}"
         self.started = self.clock().isoformat()
         self.briefs, self.decisions, self.assigned = {}, {}, {}
+        self.factor_bundles: dict[tuple[InvestorScope, str], FactorBundle] = {}
         self.errors = []
         self.investors = {
             definition.investor: InvestorTools(definition, as_of, store, clock=clock)
@@ -99,6 +102,64 @@ class _Run:
             self.assigned.setdefault(scope, {})[brief.ts_code] = item
         return {"ts_code": brief.ts_code, "run_ref": run_ref}
 
+    def _factor_bundle_for(self, scope: InvestorScope, code: str) -> FactorBundle | None:
+        key = (scope, code)
+        if key in self.factor_bundles:
+            return self.factor_bundles[key]
+        assigned = self.assigned.get(scope, {}).get(code)
+        if assigned is None:
+            return None
+        brief, _, _ = assigned
+        role = self.roles.get(scope.investor)
+        bindings = role.factors if role else ()
+        if not bindings:
+            return None
+        ctx = FactorContext(evidence=brief.db_evidence)
+        bundle = DEFAULT_REGISTRY.compute_bundle(bindings, ctx, code, self.as_of)
+        self.factor_bundles[key] = bundle
+        return bundle
+
+    def _factor_sheet_for(self, scope: InvestorScope, code: str) -> dict:
+        available = self.assigned.get(scope, {})
+        if code not in available:
+            raise ValueError(
+                "security has no research assigned to this investor; assigned: "
+                + (", ".join(sorted(available)) or "none")
+            )
+        bundle = self._factor_bundle_for(scope, code)
+        if bundle is None:
+            return {"ts_code": code, "as_of": self.as_of.isoformat(), "factors": []}
+        obs_by_key = {(o.factor_id, o.factor_version): o for o in bundle.observations}
+        rows = []
+        for binding in bundle.bindings:
+            obs = obs_by_key.get((binding.factor_id, binding.factor_version))
+            spec = DEFAULT_REGISTRY.get(binding.factor_id, binding.factor_version).spec
+            rows.append(
+                {
+                    "factor_id": binding.factor_id,
+                    "factor_version": binding.factor_version,
+                    "name": spec.name,
+                    "category": spec.category,
+                    "role": binding.role,
+                    "interpretation": binding.interpretation,
+                    "unit": spec.unit,
+                    "value": obs.value if obs else None,
+                    "label": obs.label if obs else None,
+                    "display_value": obs.display_value if obs else None,
+                    "status": obs.status if obs else "missing",
+                    "available_on": obs.available_on.isoformat() if obs else self.as_of.isoformat(),
+                    "source_refs": list(obs.source_refs) if obs else [],
+                    "inputs_hash": obs.inputs_hash if obs else "",
+                }
+            )
+        return {
+            "ts_code": code,
+            "as_of": self.as_of.isoformat(),
+            "investor": scope.investor,
+            "strategy_version": scope.strategy_version,
+            "factors": rows,
+        }
+
     def _research_for(self, scope: InvestorScope) -> dict:
         return {
             code: {
@@ -106,11 +167,22 @@ class _Run:
                 "filter_hits": [hit.model_dump(mode="json") for hit in hits],
                 "run_ref": f"run:{self.run_id}",
                 "package": f"evidence:{package_id}",
+                "factor_sheet": self._factor_sheet_for(scope, code),
             }
             for code, (brief, hits, package_id) in self.assigned.get(scope, {}).items()
         }
 
-    def _save_decision(self, bound, code, stance, conviction, thesis, risks, kb_claims):
+    def _save_decision(
+        self,
+        bound,
+        code,
+        stance,
+        conviction,
+        thesis,
+        risks,
+        kb_claims,
+        factor_citations=(),
+    ):
         available = self.assigned.get(bound.scope, {})
         assigned = available.get(code)
         if assigned is None:
@@ -119,6 +191,16 @@ class _Run:
                 + (", ".join(sorted(available)) or "none")
             )
         brief, _, _ = assigned
+        validated_citations: tuple[FactorCitation, ...] = tuple(
+            c if isinstance(c, FactorCitation) else FactorCitation.model_validate(c)
+            for c in (factor_citations or ())
+        )
+        uncovered_hard_gates: tuple[str, ...] = ()
+        bundle = self._factor_bundle_for(bound.scope, code)
+        if bundle is not None and validated_citations:
+            uncovered_hard_gates = bundle.validate_citations(validated_citations)
+        elif bundle is not None:
+            uncovered_hard_gates = bundle.missing_hard_gates(())
         decision = Decision(
             agent=bound.scope.investor,
             ts_code=code,
@@ -129,6 +211,7 @@ class _Run:
             risks=tuple(risks),
             kb_claims=tuple(kb_claims),
             db_evidence=brief.db_evidence,
+            factor_citations=tuple(c.model_dump(mode="json") for c in validated_citations),
             llm_called=True,
         )
         ref = f"decision:{self.run_id}:{bound.scope.investor}:{code}"
@@ -153,7 +236,10 @@ class _Run:
                 idempotency_key=ref,
             )
         self.decisions[scope, code] = decision
-        return {"decision_ref": ref, "event_id": event.event_id}
+        result = {"decision_ref": ref, "event_id": event.event_id}
+        if uncovered_hard_gates:
+            result["uncovered_hard_gate_factors"] = list(uncovered_hard_gates)
+        return result
 
     def report(self, *, persist=False):
         status = JobStatus.DEGRADED if self.errors else JobStatus.DONE
@@ -228,8 +314,13 @@ class _Run:
         children = [
             self.child(
                 name,
-                investor_tools(bound, self._research_for, self._save_decision),
-                f"业务日期 {self.as_of}。读取自身状态和 assigned_research。记录研究判断、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。",
+                investor_tools(
+                    bound,
+                    self._research_for,
+                    self._save_decision,
+                    factor_sheet=self._factor_sheet_for,
+                ),
+                f"业务日期 {self.as_of}。读取自身状态、assigned_research 和 factor_sheet。记录研究判断（尽量附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。",
             )
             for name, bound in self.investors.items()
             if bound.scope in self.assigned

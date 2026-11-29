@@ -1,0 +1,838 @@
+"""Seed factor implementations wrapping existing deterministic research modules.
+
+Every factor supports two deterministic resolution paths:
+1. From host-provided `DbEvidence` inside `FactorContext` (zero extra I/O,
+   offline-safe, guaranteed identical to the evidence package audited by policy).
+2. Directly from DuckDB (`stock-cache`) / Tushare fundamentals with strict
+   `trade_date <= as_of` and `ann_date <= as_of` guards for batch evaluation
+   and akquant backtesting.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from collections.abc import Callable, Sequence
+from typing import Any
+
+import duckdb
+import polars as pl
+
+from qr.factors.models import (
+    FACTOR_PANEL_SCHEMA,
+    Factor,
+    FactorContext,
+    FactorObservation,
+    FactorSpec,
+    empty_factor_panel,
+)
+from qr.factors.registry import FactorRegistry
+from qr.research import fundamentals, sentiment_cycle, stock_cache, themes
+
+MARKET_PHASES: tuple[str, ...] = ("ebb", "launch", "diffuse", "climax")
+
+
+def _parse_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
+def _parse_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        try:
+            num = float(value.strip())
+        except ValueError:
+            return None
+        return num if math.isfinite(num) else None
+    return None
+
+
+class _EvidenceOrComputeFactor(Factor):
+    """Factor that resolves from context evidence first, then falls back to DB/provider."""
+
+    def __init__(
+        self,
+        spec: FactorSpec,
+        *,
+        compute_from_ctx: Callable[[FactorContext, str, dt.date], FactorObservation] | None = None,
+        value_transform: Callable[[Any], tuple[float | None, str | None]] | None = None,
+        panel_sql: Callable[[FactorContext, Sequence[dt.date], Sequence[str]], pl.DataFrame]
+        | None = None,
+    ) -> None:
+        super().__init__(spec)
+        self._compute_from_ctx = compute_from_ctx
+        self._value_transform = value_transform
+        self._panel_sql = panel_sql
+
+    def _from_evidence(
+        self, ctx: FactorContext, ts_code: str, as_of: dt.date
+    ) -> FactorObservation | None:
+        if not ctx.evidence or not self.spec.evidence_fields:
+            return None
+        ev_map = ctx.evidence_map(as_of)
+        for field in self.spec.evidence_fields:
+            if field not in ev_map:
+                continue
+            item = ev_map[field]
+            raw = item.value
+            if raw is None:
+                return self.make_observation(
+                    ts_code=ts_code,
+                    trade_date=as_of,
+                    available_on=item.trade_date,
+                    status="missing",
+                    source_refs=(f"{item.table}:{item.field}",),
+                    inputs={"field": field, "raw": None},
+                )
+            if self._value_transform is not None:
+                num, label = self._value_transform(raw)
+            else:
+                num = _parse_float(raw)
+                label = None if num is not None else str(raw)
+            if num is None and label is None:
+                return self.make_observation(
+                    ts_code=ts_code,
+                    trade_date=as_of,
+                    available_on=item.trade_date,
+                    status="missing",
+                    source_refs=(f"{item.table}:{item.field}",),
+                    inputs={"field": field, "raw": raw},
+                )
+            return self.make_observation(
+                ts_code=ts_code,
+                trade_date=as_of,
+                available_on=item.trade_date,
+                value=num,
+                label=label,
+                source_refs=(f"{item.table}:{item.field}",),
+                inputs={"field": field, "raw": raw},
+            )
+        return None
+
+    def compute_point(
+        self,
+        ctx: FactorContext,
+        ts_code: str,
+        as_of: dt.date,
+    ) -> FactorObservation:
+        if (obs := self._from_evidence(ctx, ts_code, as_of)) is not None:
+            return obs
+        if self._compute_from_ctx is not None:
+            return self._compute_from_ctx(ctx, ts_code, as_of)
+        return self.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            status="missing",
+        )
+
+    def compute_panel(
+        self,
+        ctx: FactorContext,
+        dates: Sequence[dt.date],
+        universe: Sequence[str],
+    ) -> pl.DataFrame:
+        if self._panel_sql is not None and ctx.con is not None:
+            return self._panel_sql(ctx, dates, universe)
+        return super().compute_panel(ctx, dates, universe)
+
+
+def _bool_transform(raw: Any) -> tuple[float | None, str | None]:
+    flag = _parse_bool(raw)
+    if flag is None:
+        return None, None
+    return (1.0 if flag else 0.0), ("true" if flag else "false")
+
+
+def _phase_transform(raw: Any) -> tuple[float | None, str | None]:
+    text = str(raw).strip().lower()
+    if text not in MARKET_PHASES:
+        return None, None
+    return float(MARKET_PHASES.index(text)), text
+
+
+# ─────────────────────────── Stock-cache helpers ───────────────────────────
+
+
+def _daily_pro_row(ctx: FactorContext, ts_code: str, as_of: dt.date) -> dict[str, Any] | None:
+    if ctx.con is None:
+        return None
+
+    def _fetch():
+        cur = ctx.con.execute(
+            """
+            SELECT close_qfq, ma_qfq_5, pe_ttm, pb, dv_ttm, total_mv, turnover_rate, volume_ratio
+            FROM stock_stk_factor_pro
+            WHERE ts_code = ? AND trade_date = ?
+            LIMIT 1
+            """,
+            [ts_code, as_of],
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row))
+
+    return ctx.cached(("pro_row", ts_code, as_of), _fetch)
+
+
+def _pro_column_panel(
+    spec: FactorSpec,
+    column_expr: str,
+) -> Callable[[FactorContext, Sequence[dt.date], Sequence[str]], pl.DataFrame]:
+    def _runner(
+        ctx: FactorContext,
+        dates: Sequence[dt.date],
+        universe: Sequence[str],
+    ) -> pl.DataFrame:
+        if ctx.con is None or not dates or not universe:
+            return empty_factor_panel()
+        date_list = sorted(set(dates))
+        sym_list = sorted(set(universe))
+        date_ph = ",".join("?" for _ in date_list)
+        sym_ph = ",".join("?" for _ in sym_list)
+        sql = f"""
+            SELECT
+                ts_code,
+                trade_date,
+                CAST({column_expr} AS DOUBLE) AS value
+            FROM stock_stk_factor_pro
+            WHERE trade_date IN ({date_ph})
+              AND ts_code IN ({sym_ph})
+        """
+        cur = ctx.con.execute(sql, [*date_list, *sym_list])
+        rows = cur.fetchall()
+        if not rows:
+            return empty_factor_panel()
+        records = []
+        for code, day, val in rows:
+            num = _parse_float(val)
+            records.append(
+                {
+                    "ts_code": str(code),
+                    "trade_date": day,
+                    "available_on": day,
+                    "factor_id": spec.factor_id,
+                    "factor_version": spec.version,
+                    "value": num,
+                    "label": None,
+                    "status": "ok" if num is not None else "missing",
+                }
+            )
+        return pl.DataFrame(records, schema=FACTOR_PANEL_SCHEMA)
+
+    return _runner
+
+
+def _ret_20d_panel(
+    spec: FactorSpec,
+) -> Callable[[FactorContext, Sequence[dt.date], Sequence[str]], pl.DataFrame]:
+    def _runner(
+        ctx: FactorContext,
+        dates: Sequence[dt.date],
+        universe: Sequence[str],
+    ) -> pl.DataFrame:
+        if ctx.con is None or not dates or not universe:
+            return empty_factor_panel()
+        date_list = sorted(set(dates))
+        sym_list = sorted(set(universe))
+        min_start = min(date_list) - dt.timedelta(days=60)
+        max_end = max(date_list)
+        sym_ph = ",".join("?" for _ in sym_list)
+        cur = ctx.con.execute(
+            f"""
+            WITH lagged AS (
+                SELECT
+                    ts_code,
+                    trade_date,
+                    close_qfq,
+                    LAG(close_qfq, 20) OVER (PARTITION BY ts_code ORDER BY trade_date) AS prev_close
+                FROM stock_stk_factor_pro
+                WHERE trade_date >= ? AND trade_date <= ?
+                  AND ts_code IN ({sym_ph})
+                  AND vol > 0
+            )
+            SELECT ts_code, trade_date,
+                   CASE WHEN prev_close > 0 THEN close_qfq / prev_close - 1.0 ELSE NULL END AS value
+            FROM lagged
+            WHERE trade_date IN ({",".join("?" for _ in date_list)})
+            """,
+            [min_start, max_end, *sym_list, *date_list],
+        )
+        rows = cur.fetchall()
+        if not rows:
+            return empty_factor_panel()
+        records = []
+        for code, day, val in rows:
+            num = _parse_float(val)
+            records.append(
+                {
+                    "ts_code": str(code),
+                    "trade_date": day,
+                    "available_on": day,
+                    "factor_id": spec.factor_id,
+                    "factor_version": spec.version,
+                    "value": num,
+                    "label": None,
+                    "status": "ok" if num is not None else "missing",
+                }
+            )
+        return pl.DataFrame(records, schema=FACTOR_PANEL_SCHEMA)
+
+    return _runner
+
+
+def _cycle_for(ctx: FactorContext, as_of: dt.date) -> sentiment_cycle.MarketCycle | None:
+    if ctx.con is None:
+        return None
+    return ctx.cached(("cycle", as_of), lambda: sentiment_cycle.assess(ctx.con, as_of))
+
+
+def _theme_for(ctx: FactorContext, ts_code: str, as_of: dt.date) -> themes.ThemeAssessment | None:
+    if ctx.con is None:
+        return None
+
+    def _fetch():
+        try:
+            t0 = stock_cache.prev_trade_date(ctx.con, as_of, 2)
+        except (duckdb.Error, ValueError, IndexError):
+            return None
+        return themes.assess(ctx.con, t0, ts_code, rank_day=as_of)
+
+    return ctx.cached(("theme", ts_code, as_of), _fetch)
+
+
+def _fundamentals_for(
+    ctx: FactorContext, ts_code: str, as_of: dt.date
+) -> fundamentals.FundamentalSnapshot | None:
+    fetcher = ctx.fundamentals_fetcher
+    if fetcher is None:
+        return None
+
+    def _fetch():
+        try:
+            return fetcher(ts_code, as_of)
+        except fundamentals.Unavailable:
+            return None
+
+    return ctx.cached(("fundamentals", ts_code, as_of), _fetch)
+
+
+def _ret_20d_point(spec: FactorSpec) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        if ctx.con is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        try:
+            t_prev = stock_cache.prev_trade_date(ctx.con, as_of, 20)
+        except (duckdb.Error, ValueError, IndexError):
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        row = ctx.con.execute(
+            """
+            SELECT
+                MAX(CASE WHEN trade_date = ? THEN close_qfq END) AS c_now,
+                MAX(CASE WHEN trade_date = ? THEN close_qfq END) AS c_prev
+            FROM stock_stk_factor_pro
+            WHERE ts_code = ? AND trade_date IN (?, ?)
+            """,
+            [as_of, t_prev, ts_code, as_of, t_prev],
+        ).fetchone()
+        if not row or row[0] is None or row[1] is None or float(row[1]) <= 0:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        gain = float(row[0]) / float(row[1]) - 1.0
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=round(gain, 6),
+            source_refs=("stock_stk_factor_pro:close_qfq",),
+            inputs={"c_now": float(row[0]), "c_prev": float(row[1]), "t_prev": t_prev.isoformat()},
+        )
+
+    return _compute
+
+
+def _dist_ma5_point(spec: FactorSpec) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        row = _daily_pro_row(ctx, ts_code, as_of)
+        if not row or row.get("close_qfq") is None or not row.get("ma_qfq_5"):
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        close_qfq = float(row["close_qfq"])
+        ma5 = float(row["ma_qfq_5"])
+        if ma5 <= 0:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=round(close_qfq / ma5 - 1.0, 6),
+            source_refs=("stock_stk_factor_pro:close_qfq", "stock_stk_factor_pro:ma_qfq_5"),
+            inputs={"close_qfq": close_qfq, "ma_qfq_5": ma5},
+        )
+
+    return _compute
+
+
+def _pro_field_point(
+    spec: FactorSpec, column: str
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        row = _daily_pro_row(ctx, ts_code, as_of)
+        val = _parse_float(row.get(column)) if row else None
+        if val is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=val,
+            source_refs=(f"stock_stk_factor_pro:{column}",),
+            inputs={column: val},
+        )
+
+    return _compute
+
+
+def _cycle_field_point(
+    spec: FactorSpec,
+    extractor: Callable[[sentiment_cycle.MarketCycle], tuple[float | None, str | None]],
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        cycle = _cycle_for(ctx, as_of)
+        if cycle is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        num, label = extractor(cycle)
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=num,
+            label=label,
+            source_refs=("stock_limit_list_ths:tag",),
+            inputs={"trade_date": cycle.trade_date.isoformat(), "phase": cycle.phase},
+        )
+
+    return _compute
+
+
+def _theme_mainline_point(
+    spec: FactorSpec,
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        assessment = _theme_for(ctx, ts_code, as_of)
+        if assessment is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=1.0 if assessment.is_mainline else 0.0,
+            label="true" if assessment.is_mainline else "false",
+            source_refs=("stock_limit_list_ths:lu_desc",),
+            inputs={"matched": list(assessment.matched_mainlines)},
+        )
+
+    return _compute
+
+
+def _fundamental_point(
+    spec: FactorSpec,
+    extractor: Callable[[fundamentals.FundamentalSnapshot], tuple[float | None, str | None]],
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        snap = _fundamentals_for(ctx, ts_code, as_of)
+        if snap is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        num, label = extractor(snap)
+        if num is None and label is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=num,
+            label=label,
+            source_refs=("tushare.fundamentals",),
+            inputs={"as_of": snap.as_of.isoformat()},
+        )
+
+    return _compute
+
+
+def build_default_registry() -> FactorRegistry:
+    """Create and populate the built-in deterministic seed factor registry."""
+    reg = FactorRegistry()
+
+    # ── Price / Volume / Momentum ──
+    ret_20d_spec = FactorSpec(
+        factor_id="ret_20d",
+        name="20日区间涨幅",
+        category="price_volume",
+        unit="ratio",
+        direction="higher_better",
+        as_of_rule="trade_date <= as_of (close_qfq / close_qfq_t-20 - 1)",
+        description="前复权收盘价近20个交易日涨幅（小数，如 0.15 表示 +15%）。",
+        evidence_fields=("gain_20d", "ret_20d"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            ret_20d_spec,
+            compute_from_ctx=_ret_20d_point(ret_20d_spec),
+            panel_sql=_ret_20d_panel(ret_20d_spec),
+        )
+    )
+
+    dist_ma5_spec = FactorSpec(
+        factor_id="dist_ma5_pct",
+        name="距5日均线偏离度",
+        category="price_volume",
+        unit="ratio",
+        direction="higher_better",
+        as_of_rule="trade_date <= as_of (close_qfq / ma_qfq_5 - 1)",
+        description="前复权收盘价相对5日均线的偏离比例（小数，如 -0.03 表示低于MA5 3%）。",
+        evidence_fields=("dist_ma5_pct",),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            dist_ma5_spec,
+            compute_from_ctx=_dist_ma5_point(dist_ma5_spec),
+            panel_sql=_pro_column_panel(
+                dist_ma5_spec,
+                "CASE WHEN ma_qfq_5 > 0 THEN close_qfq / ma_qfq_5 - 1.0 ELSE NULL END",
+            ),
+        )
+    )
+
+    turnover_spec = FactorSpec(
+        factor_id="turnover_rate",
+        name="当日换手率",
+        category="price_volume",
+        unit="pct",
+        direction="regime",
+        as_of_rule="trade_date <= as_of (stock_stk_factor_pro.turnover_rate)",
+        description="当日成交换手率（百分比）。",
+        evidence_fields=("turnover_rate",),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            turnover_spec,
+            compute_from_ctx=_pro_field_point(turnover_spec, "turnover_rate"),
+            panel_sql=_pro_column_panel(turnover_spec, "turnover_rate"),
+        )
+    )
+
+    vol_ratio_spec = FactorSpec(
+        factor_id="volume_ratio",
+        name="量比",
+        category="price_volume",
+        unit="ratio",
+        direction="regime",
+        as_of_rule="trade_date <= as_of (stock_stk_factor_pro.volume_ratio)",
+        description="当日成交量相对近期均量的比值。",
+        evidence_fields=("volume_ratio",),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            vol_ratio_spec,
+            compute_from_ctx=_pro_field_point(vol_ratio_spec, "volume_ratio"),
+            panel_sql=_pro_column_panel(vol_ratio_spec, "volume_ratio"),
+        )
+    )
+
+    for fid, name, desc, ev_field in (
+        (
+            "limit_up_t0",
+            "T+0涨停标志",
+            "观察日前2个交易日（T+0）是否进入涨停池。",
+            "limit_up_t0",
+        ),
+        (
+            "broken_t1",
+            "T+1断板标志",
+            "观察日前1个交易日（T+1）是否断板（未涨停）。",
+            "broken_t1",
+        ),
+        (
+            "t1_long_lower_shadow",
+            "T+1长下影标志",
+            "T+1 断板日是否出现长下影线形态（弱转强扣分项）。",
+            "t1_long_lower_shadow",
+        ),
+        (
+            "t1_gap_up_recover",
+            "T+1低开高走标志",
+            "T+1 断板日是否低开高走提前释放反包动能（弱转强扣分项）。",
+            "t1_gap_up_recover",
+        ),
+    ):
+        spec = FactorSpec(
+            factor_id=fid,
+            name=name,
+            category="price_volume",
+            unit="bool",
+            direction="regime",
+            as_of_rule="trade_date <= as_of (T+0/T+1 连续交易日口径)",
+            description=desc,
+            evidence_fields=(ev_field,),
+            categories=("false", "true"),
+        )
+        reg.register(_EvidenceOrComputeFactor(spec, value_transform=_bool_transform))
+
+    # ── Market Sentiment Cycle ──
+    mkt_phase_spec = FactorSpec(
+        factor_id="mkt_phase",
+        name="市场情绪周期阶段",
+        category="sentiment",
+        scope="market",
+        unit="enum",
+        direction="regime",
+        as_of_rule="trade_date <= as_of (stock_limit_list_ths)",
+        description="情绪周期四阶段：ebb(0)/launch(1)/diffuse(2)/climax(3)。",
+        evidence_fields=("mkt_phase",),
+        categories=MARKET_PHASES,
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            mkt_phase_spec,
+            compute_from_ctx=_cycle_field_point(
+                mkt_phase_spec,
+                lambda c: (float(MARKET_PHASES.index(c.phase)), c.phase),
+            ),
+            value_transform=_phase_transform,
+        )
+    )
+
+    mkt_lu_spec = FactorSpec(
+        factor_id="mkt_limit_up_count",
+        name="全市场涨停家数",
+        category="sentiment",
+        scope="market",
+        unit="count",
+        direction="regime",
+        as_of_rule="trade_date <= as_of (stock_limit_list_ths)",
+        description="当日全市场涨停股数量。",
+        evidence_fields=("mkt_limit_up_count",),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            mkt_lu_spec,
+            compute_from_ctx=_cycle_field_point(
+                mkt_lu_spec, lambda c: (float(c.limit_up_count), None)
+            ),
+        )
+    )
+
+    mkt_board_spec = FactorSpec(
+        factor_id="mkt_max_board",
+        name="全市场最高连板高度",
+        category="sentiment",
+        scope="market",
+        unit="boards",
+        direction="regime",
+        as_of_rule="trade_date <= as_of (stock_limit_list_ths)",
+        description="当日全市场最高连板数。",
+        evidence_fields=("mkt_max_board",),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            mkt_board_spec,
+            compute_from_ctx=_cycle_field_point(
+                mkt_board_spec, lambda c: (float(c.max_board), None)
+            ),
+        )
+    )
+
+    # ── Theme Mainline ──
+    theme_mainline_spec = FactorSpec(
+        factor_id="theme_is_mainline",
+        name="是否命中市场主线题材",
+        category="theme",
+        unit="bool",
+        direction="higher_better",
+        as_of_rule="trade_date <= as_of (T+0题材标签 vs 当日涨停主线)",
+        description="标的所属题材是否命中当日涨停资金合力主线。",
+        evidence_fields=("theme_is_mainline",),
+        categories=("false", "true"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            theme_mainline_spec,
+            compute_from_ctx=_theme_mainline_point(theme_mainline_spec),
+            value_transform=_bool_transform,
+        )
+    )
+
+    # ── Fundamental / Valuation ──
+    pe_ttm_spec = FactorSpec(
+        factor_id="pe_ttm",
+        name="滚动市盈率 PE(TTM)",
+        category="fundamental",
+        unit="x",
+        direction="lower_better",
+        as_of_rule="trade_date <= as_of",
+        description="当日滚动市盈率 PE(TTM)。",
+        evidence_fields=("current_pe", "pe_ttm"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            pe_ttm_spec,
+            compute_from_ctx=_pro_field_point(pe_ttm_spec, "pe_ttm"),
+            panel_sql=_pro_column_panel(pe_ttm_spec, "pe_ttm"),
+        )
+    )
+
+    pe_q5_spec = FactorSpec(
+        factor_id="pe_quantile_5y",
+        name="PE近5年分位数",
+        category="fundamental",
+        unit="pct",
+        direction="lower_better",
+        as_of_rule="trade_date <= as_of (近5年同口径PE分位)",
+        description="当前 PE 在近 5 年历史区间中的分位（0-100，越低越便宜）。",
+        evidence_fields=("pe_quantile_5y", "fund_pe_quantile_5y"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            pe_q5_spec,
+            compute_from_ctx=_fundamental_point(
+                pe_q5_spec, lambda s: (_parse_float(s.pe_quantile_5y), None)
+            ),
+        )
+    )
+
+    net_margin_spec = FactorSpec(
+        factor_id="net_margin",
+        name="净利率",
+        category="fundamental",
+        frequency="quarterly",
+        unit="pct",
+        direction="higher_better",
+        as_of_rule="ann_date <= as_of (tushare.fina_indicator)",
+        description="最新已公告财报净利率（百分比）。",
+        evidence_fields=("net_margin", "fund_net_margin"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            net_margin_spec,
+            compute_from_ctx=_fundamental_point(
+                net_margin_spec,
+                lambda s: (_parse_float((s.latest or {}).get("netprofit_margin")), None),
+            ),
+        )
+    )
+
+    debt_spec = FactorSpec(
+        factor_id="debt_to_assets",
+        name="资产负债率",
+        category="fundamental",
+        frequency="quarterly",
+        unit="pct",
+        direction="lower_better",
+        as_of_rule="ann_date <= as_of (tushare.fina_indicator)",
+        description="最新已公告财报资产负债率（百分比）。",
+        evidence_fields=("debt_to_assets", "fund_debt_to_assets"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            debt_spec,
+            compute_from_ctx=_fundamental_point(
+                debt_spec,
+                lambda s: (_parse_float((s.latest or {}).get("debt_to_assets")), None),
+            ),
+        )
+    )
+
+    fcf_spec = FactorSpec(
+        factor_id="fcf_value",
+        name="自由现金流",
+        category="fundamental",
+        frequency="quarterly",
+        unit="cny",
+        direction="higher_better",
+        as_of_rule="ann_date <= as_of (operating_cash_flow - capex)",
+        description="最新已公告经营现金流净额减去资本开支（元）。",
+        evidence_fields=("fund_fcf", "fcf_value"),
+    )
+
+    def _fcf_from_snap(snap: fundamentals.FundamentalSnapshot) -> tuple[float | None, str | None]:
+        latest = snap.latest or {}
+        ocf = _parse_float(latest.get("n_cashflow_act"))
+        capex = _parse_float(latest.get("c_pay_acq_const_fiolta"))
+        if ocf is None or capex is None:
+            return None, None
+        return ocf - abs(capex), None
+
+    reg.register(
+        _EvidenceOrComputeFactor(
+            fcf_spec,
+            compute_from_ctx=_fundamental_point(fcf_spec, _fcf_from_snap),
+        )
+    )
+
+    roe_cnt_spec = FactorSpec(
+        factor_id="roe_5y_pass_cnt",
+        name="近5年ROE达标年数",
+        category="fundamental",
+        frequency="quarterly",
+        unit="years",
+        direction="higher_better",
+        as_of_rule="ann_date <= as_of (连续5个已完成年报 ROE > 15%)",
+        description="近 5 个连续已完成年报中 ROE > 15% 的年份数。",
+        evidence_fields=("fund_roe_5y_pass", "roe_5y_pass_cnt"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            roe_cnt_spec,
+            compute_from_ctx=_fundamental_point(
+                roe_cnt_spec,
+                lambda s: (
+                    (float(sum(1 for r in s.annual_roe[:5] if r.get("roe", 0) > 15)), None)
+                    if s.annual_roe
+                    else (None, None)
+                ),
+            ),
+        )
+    )
+
+    div_spec = FactorSpec(
+        factor_id="dividend_consecutive_years",
+        name="连续现金分红年数",
+        category="fundamental",
+        frequency="quarterly",
+        unit="years",
+        direction="higher_better",
+        as_of_rule="ann_date <= as_of (已实施现金分红)",
+        description="最近连续实施现金分红的年度数量。",
+        evidence_fields=("fund_dividend_years", "dividend_consecutive_years"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            div_spec,
+            compute_from_ctx=_fundamental_point(
+                div_spec,
+                lambda s: (
+                    (float(s.dividend_consecutive_years), None)
+                    if s.dividend_consecutive_years is not None
+                    else (None, None)
+                ),
+            ),
+        )
+    )
+
+    return reg
+
+
+DEFAULT_REGISTRY = build_default_registry()
