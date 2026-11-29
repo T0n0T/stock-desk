@@ -1,7 +1,7 @@
 ---
 investor: weak_to_strong
-version: 2
-updated: 2026-11-28
+version: 3
+updated: 2026-11-29
 references:
   - UZI-Skill investor-panel/references/group-f-china-youzi.md
   - UZI-Skill investor-panel/references/quotes-knowledge-base.md
@@ -107,3 +107,10 @@ mkt_phase == "climax"  →  可以给结论，但 conviction 上限 55
 - 跌破 5 日线的深度如实引用 `dist_ma5_pct`，不许四舍五入弱化
 - **不预测次日涨跌**，只判断今天站不站得住
 - 这战法容错极低，`risks` 里必须写清失效条件
+
+## 投资人工具与动作自查
+
+上方 `version` 记录本文档修订号。当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
+维护自身状态、研究历史或条件预案时使用 [investor-tools](../../../../../skills/investor-tools/SKILL.md)。
+提出动作后用 `InvestorTools.check_action()` 或 `qr.cli investor-check` 检查，由 `qr.investor.policy` 重算适用规则。
+补证据或修订后重新检查，再用 `InvestorTools.record_action()` 保存意图审计。

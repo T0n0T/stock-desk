@@ -1,7 +1,7 @@
 ---
 investor: buffett
-version: 2
-updated: 2026-11-28
+version: 3
+updated: 2026-11-29
 references:
   - UZI-Skill BUFFETT_RULES（七条量化门槛，原始阈值）
 ---
@@ -19,7 +19,7 @@ references:
 
 | # | 条件 | 阈值 | 权重 |
 |---|---|---|---|
-| 1 | ROE 连续 5 年 | 每年 > 15%，且 5 年中最低值 > 12% | **5** |
+| 1 | ROE 连续 5 年 | 连续 5 个已公告年度中至少 4 年 > 15%，且最低值 > 12% | **5** |
 | 2 | 自由现金流 | 为正 | **4** |
 | 3 | 护城河 | 总分 ≥ 24/40 | **4** |
 | 4 | 净利率 | > 15% | 3 |
@@ -83,3 +83,10 @@ references:
 - 经验判断放 `kb_claims`，自评置信度
 - **绝不预测股价点位**
 - **绝不用短期涨幅判断估值贵贱**
+
+## 投资人工具与动作自查
+
+上方 `version` 记录本文档修订号。当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
+维护自身状态、研究历史或条件预案时使用 [investor-tools](../../../../../skills/investor-tools/SKILL.md)。
+提出动作后用 `InvestorTools.check_action()` 或 `qr.cli investor-check` 检查，由 `qr.investor.policy` 重算适用规则。
+补证据或修订后重新检查，再用 `InvestorTools.record_action()` 保存意图审计。

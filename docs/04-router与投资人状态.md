@@ -22,8 +22,8 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 `data/reports/<日期>_<run_id摘要>.{json,md}`，保留原 `data/runs/` 和 RunReport schema v1。
 
 `router-report --dry-run` 只读状态库、不创建状态库或产物；可能显示尚未落盘的预览追问。
-`daily --dry-run` 同样不落运行记录/记忆/汇总状态，但取数和 LLM 客户端仍可能更新自己的缓存；
-离线只读回放应使用 `router-report --dry-run`。同一运行重新汇总会覆盖其汇总文件，原始运行不变。
+`daily --dry-run` 跳过运行产物、记忆、状态和 LLM 持久缓存，仍可实时取数与调用 LLM。
+离线只读回放使用 `router-report --dry-run`。同一运行重新汇总会覆盖其汇总文件，原始运行不变。
 
 ## 收益快照
 
@@ -151,14 +151,16 @@ CLI 只导出问题和记录回答，不自动调用 LLM 或改策略。
 
 示例仅说明输入格式；实际条件由投资人明确提供。预案的投资人、版本、日期和 run_id 必须匹配汇总输入。
 没有预案时展示“尚未提供条件预案”，`bullish` 不会自动转换为交易动作。
-Markdown 与 JSON 消费同一个 `RouterReport`；原始数据引用、模型知识、LLM/降级标记及错误保留。
+Markdown 与 JSON 消费同一个 `RouterReport` v2，保留原 `RunReport` v1 及数据引用、模型知识、LLM/降级标记与错误。
+新报告还包含关注、假设变更、动作审计与规则明细。用 `qr.router.models.parse_router_report()` 读取历史 v1 或当前 v2 汇总。
+使用旧版状态库只读预览时显示工具未接入。维护预案、记录动作和回答复盘见 [投资人工具与策略自查](05-投资人工具与策略自查.md)。
 
 ## 当前边界与验证
 
-目前没有模拟撮合/账本、操作记录闭环、出入金处理、快照自动生成、独立研究 worker 编排、策略优化自动应用、
+后续范围包括模拟撮合与账本、出入金处理、快照自动生成、独立研究 worker 编排、strict_rules 执行器、策略优化自动应用、
 定时运行或外部推送。现有组合回测尚未纳入弱转强情绪/题材闸门，旧回测不能直接评估当前策略收益。
 
 运行测试：`.venv/bin/python -m pytest tests/ -q`。新增用例使用临时 SQLite 和人工样本验证行为；
 人工样本不会导入默认账户库。真实历史运行的汇总保留样本不足，不编造投资人收益。
 
-本次验证结果：129 个测试通过，另有 3 个来自 `akquant` 的既有 Pandas 弃用警告。新增 router 契约、状态、汇总、展示、CLI 和测试文件的 Ruff 检查通过；旧 daily/策略 worker 保留 11 个基线 lint 提示，未在本阶段改写策略逻辑。
+最新全量测试、Ruff 与 CLI 冒烟结果见 [实施计划](superpowers/plans/2026-11-29-investor-tools.md#completion-tracking)。

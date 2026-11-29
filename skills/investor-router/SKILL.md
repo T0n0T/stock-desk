@@ -13,9 +13,9 @@ Use the top-level router to assemble one date-bounded view for each independent 
 2. Run `PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run <run.json>` to combine it with paper NAV, investor definitions, and optional conditional plans.
    Use `--dry-run` for read-only historical replay; use `--investors-file` for that date's account, mode, and strategy-version definitions. Old runs do not identify their own strategy version.
    Live `daily` configurations must match every registered worker's identity, mode, and strategy version; account and review policy remain configurable.
-3. Review the generated Markdown or JSON. Keep an investor section even when there are no candidates or account samples.
+3. Review the generated Markdown or JSON. RouterReport v2 adds scoped watchlists, conditions, thesis changes and rule results. Keep each investor section even when candidates or account samples are absent. Read older reports with `qr.router.models.parse_router_report()`.
 4. Label a missing or stale NAV window `insufficient_data`; never substitute decision hit-rate or individual stock return for account NAV.
-5. A decision such as `bullish` is a research view. Present an actionable plan only when that investor supplied explicit observation and invalidation conditions.
+5. Present a conditional plan when the investor supplies observation and invalidation conditions. Apply the [investor-tools skill](../investor-tools/SKILL.md) when routing a plan, intent, strategy check or audit to its investor. Keep all records in the bound account and strategy version.
 
 ## Strategy review
 
@@ -23,7 +23,7 @@ When status is `needs_review`, keep the generated question attached to its inves
 
 Resolve the request's mode using the matching date's investor configuration. For persona investors, load `src/qr/agents/personas/<investor>/{SOUL,SKILL}.md`; for strict rules, supply the exact versioned rules. Pass the question, original run, and cited NAV sources to that investor. If its worker or evidence is unavailable, report the pending request and missing input rather than inventing a response. The CLI exports a prompt; it does not automatically invoke a worker or an LLM.
 
-Save an actual investor response as a JSON `OptimizationProposal` and record it with `PYTHONPATH=src .venv/bin/python -m qr.cli review-answer <file> --state-db <db>`. Use the real request identity and answer date; then regenerate the report to show the response.
+When the host exposes bound tools, have the investor respond through `InvestorTools.respond_review()` or `investor-answer`. For the host import workflow, save an actual investor response as a JSON `OptimizationProposal` and record it with `PYTHONPATH=src .venv/bin/python -m qr.cli review-answer <file> --state-db <db>`. Use the real request identity and answer date; then regenerate the report to show the response.
 
 A proposal is a candidate for human review. Preserve the existing strict rules while the proposal is evaluated. Any accepted strategy change must be versioned and independently tested; the router never edits a worker's strategy on the investor's behalf. Existing open requests are reused rather than repeated.
 

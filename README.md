@@ -21,7 +21,9 @@ PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run data/runs/2026-11-
 PYTHONPATH=src .venv/bin/python -m pytest tests/ -q
 ```
 
-顶层汇总现已包含两位投资人的条件预案、独立账户快照、收益状态与优化追问。
+顶层汇总包含两位投资人的条件预案、独立账户快照、收益状态、优化追问和动作审计。
+使用 `investor-state` 查看自身状态，`investor-check` 重算策略自查，`investor-action` 记录动作审计。操作见 [投资人工具使用说明](docs/05-投资人工具与策略自查.md)。
+模拟盘账本、P0 闸门回测、P1/P2/P3 和 strict_rules 执行器见 [路线图](docs/02-路线图.md)。
 默认最近 20 个估值间隔收益为负时追问对应投资人；没有报告日模拟盘净值则显示样本不足。
 净值导入、投资人配置和提案回填见 [router 使用说明](docs/04-router与投资人状态.md)，
 agent 工作流见 [investor-router skill](skills/investor-router/SKILL.md)。
@@ -51,6 +53,7 @@ qr/
 │   ├── reflect.py          反思：区分"判断错"与"运气差"
 │   └── personas/*.md       soul（我是谁）+ skill（怎么做）
 │
+├── investor/               身份绑定工具、确定性策略检查与追加审计
 ├── llm/                    薄客户端（~200行）+ 内容寻址缓存
 ├── router/
 │   ├── daily.py            编排：取池→装配证据→派发→校验→落盘
