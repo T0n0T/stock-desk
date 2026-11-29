@@ -9,8 +9,11 @@ from __future__ import annotations
 import datetime as dt
 from decimal import Decimal
 
-from pydantic import Field
+from pydantic import Field, model_serializer
 
+from qr.broker.models import BrokerAccountView
+from qr.broker.service import PaperBroker
+from qr.broker.store import BrokerStore
 from qr.contracts import KbClaim, Stance
 from qr.factors.models import FactorCitation
 from qr.investor.models import (
@@ -24,6 +27,7 @@ from qr.investor.models import (
     Text,
     ThesisReview,
 )
+from qr.ledger.service import PaperLedger
 from qr.policy.rules import evaluate_action, get_policy
 from qr.router.health import evaluate_health
 from qr.router.models import (
@@ -50,8 +54,16 @@ class ToolState(Frozen):
     status: InvestorStatus
     latest_snapshot: PerformanceSnapshot | None = None
     account: AccountContext
+    broker: BrokerAccountView | None = None
     pending_requests: tuple[OptimizationRequest, ...] = ()
     watchlist: tuple[str, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        result = handler(self)
+        if self.broker is None:
+            result.pop("broker", None)
+        return result
 
 
 class ToolHistory(Frozen):
@@ -80,6 +92,7 @@ class InvestorTools:
         store,
         *,
         clock=utc_now,
+        broker_store: BrokerStore | None = None,
     ):
         self.definition = InvestorDefinition.model_validate(definition.model_dump(mode="python"))
         self.scope = InvestorScope(
@@ -89,8 +102,10 @@ class InvestorTools:
         )
         self.as_of = dt.date.fromisoformat(str(as_of))
         self._store, self._repo, self._clock = store, InvestorRepository(store), clock
+        self._broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
 
     def state(self) -> ToolState:
+        broker = self._broker.account_view(self.scope, self.as_of) if self._broker else None
         with self._store.transaction(write=False):
             snapshots = self._store.snapshots(self.definition, self.as_of)
             watches = {}
@@ -104,6 +119,7 @@ class InvestorTools:
                 status=evaluate_health(self.definition, snapshots, self.as_of),
                 latest_snapshot=snapshots[-1] if snapshots else None,
                 account=self._repo.account_context(self.definition, self.as_of),
+                broker=broker,
                 pending_requests=tuple(
                     r
                     for r in self._store.requests(self.definition, self.as_of)

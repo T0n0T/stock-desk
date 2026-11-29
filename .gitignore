@@ -13,6 +13,7 @@ wheels/
 data/runs/
 data/reports/
 data/router_state.sqlite3*
+data/broker_state.sqlite3*
 data/*.parquet
 
 # 投资记忆与 LLM 缓存（运行时数据）

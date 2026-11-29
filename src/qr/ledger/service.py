@@ -237,6 +237,14 @@ class PaperLedger:
             if (fill.is_buy and fill.price > limit) or (not fill.is_buy and fill.price < limit):
                 raise ValueError("fill violates audited limit price")
 
+    def recorded_fill(self, scope: InvestorScope, *, key: str) -> PaperFill | None:
+        """Read a settled fill by its scoped idempotency key."""
+        with self.store.transaction(write=False):
+            event = self._event(scope, key)
+            if event and event[0] == "fill":
+                return PaperFill.model_validate_json(event[1])
+            return None
+
     def fill(self, scope: InvestorScope, fill: PaperFill, *, key, dry_run=False) -> PaperFill:
         fill = PaperFill.model_validate(fill.model_dump())
         with self.store.transaction(write=not dry_run), localcontext(prec=40):

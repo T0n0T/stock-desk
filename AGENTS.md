@@ -9,7 +9,7 @@
 - 修改角色、权限、执行或账户边界时读 `docs/03-目标形态.md` 和 `GLOSSARY.md`。
 - 修改汇总、净值状态或低收益追问时读 `docs/04-router与投资人状态.md`。
 - 修改投资人工具或策略自查时读 `docs/05-投资人工具与策略自查.md`（历史设计背景在 `docs/superpowers/specs/`）。
-- 修改模拟盘出入金、成交或收盘估值时读 `docs/06-模拟盘账本与闭环.md`。
+- 修改模拟盘订单、撮合、出入金、成交或收盘估值时读 `docs/06-模拟盘账本与闭环.md`。
 - 修改投资人或研究员时读 `src/qr/roles/<role>/manifest.yaml`、`SOUL.md`、`SKILL.md` 与适用的 `src/qr/policy/` 规则。参考仓库仅作设计资料。
 
 <!-- codebase-memory-mcp:start -->
@@ -29,9 +29,10 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 - `src/qr/investor/models.py`：投资人作用域、研究事件、预案、动作意图与审计契约。
 - `src/qr/store/`：单版本 SQLite schema（v4）、追加式事件/证据存储与时点查询（`schema.py`、`sqlite.py`、`repository.py`）。
 - `src/qr/ledger/`：宿主模拟盘账本（出入金、模拟成交、T+1/资金/持仓校验、收盘盯市估值）。
+- `src/qr/broker/` 提供宿主模拟盘委托、现金及股份预留、限价撮合和交割回执，使用独立追加式 SQLite 存储。
 - `src/qr/router/`：收益健康评估、低收益追问、汇总与 DisplaySkill（`models.py`、`health.py`、`summary.py`、`display.py`、`commands.py`）。
 - `src/qr/backtest/engine.py`：按需回测预留的 `akquant` 薄封装。
-- `src/qr/cli.py`：统一 CLI 入口（`run-harness`、`router-report`、`factors`、`evolution`、`investor-*`、`ledger`、`performance-import`、`review-*`）。
+- `src/qr/cli.py` 提供统一 CLI 入口（`run-harness`、`router-report`、`factors`、`evolution`、`investor-*`、`ledger`、`broker`、`performance-import`、`review-*`）。
 - `skills/`：面向宿主 agent 的操作技能说明（`investor-router/SKILL.md`、`investor-tools/SKILL.md`）。
 
 ## 必须保持的领域边界

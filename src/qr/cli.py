@@ -41,6 +41,7 @@ def cmd_factors(args):
 
 
 def main(argv: list[str] | None = None) -> int:
+    from qr.broker.commands import register_commands as register_broker
     from qr.evolution.commands import register_commands as register_evolution
     from qr.ledger.commands import register_commands as register_ledger
     from qr.tools.investor_commands import register_commands as register_investor
@@ -66,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     register_commands(commands)
     register_investor(commands)
     register_ledger(commands)
+    register_broker(commands)
     register_evolution(commands)
     args = parser.parse_args(argv)
     try:
