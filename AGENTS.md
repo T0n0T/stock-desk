@@ -3,17 +3,34 @@
 ## 项目方向与阅读入口
 
 目标是多策略投资人的每日预案、操作记录、独立模拟账户和按需回测闭环。
-顶层 Router 汇总并向用户报告。研究员提供证据，投资人形成判断、管理自身研究记录并回应复盘。Deep Agents 通过 `src/qr/harness/` 编排角色，确定性规则、存储和账本独立运行。
+顶层 Router 汇总并向用户报告。研究员提供证据，投资人形成判断、管理自身研究记录并回应复盘。Deep Agents 通过 `src/qr/harness/` 编排声明式角色，确定性规则、存储和模拟盘账本独立运行。
 
-- 修改功能前读 `docs/01-现状.md` 和 `docs/02-路线图.md`，区分已实现与规划。
-- 修改角色、执行或账户边界时读 `docs/03-目标形态.md` 和 `GLOSSARY.md`。
-- 修改汇总、收益状态或追问时读 `docs/04-router与投资人状态.md` 及其设计链接。
-- 扩展投资人工具或策略自查时读 `docs/superpowers/specs/2026-11-29-investor-tools-design.md`，先核对其批准与实施状态。
-- 修改投资人时读 `src/qr/roles/<investor>/manifest.yaml`、`SOUL.md`、`SKILL.md` 与适用的 `src/qr/policy/` 规则。参考仓库仅作设计资料。
+- 修改功能前先读 `docs/01-现状.md` 和 `docs/02-路线图.md`，区分已实现与规划。
+- 修改角色、权限、执行或账户边界时读 `docs/03-目标形态.md` 和 `GLOSSARY.md`。
+- 修改汇总、净值状态或低收益追问时读 `docs/04-router与投资人状态.md`。
+- 修改投资人工具或策略自查时读 `docs/05-投资人工具与策略自查.md`（历史设计背景在 `docs/superpowers/specs/`）。
+- 修改模拟盘出入金、成交或收盘估值时读 `docs/06-模拟盘账本与闭环.md`。
+- 修改投资人或研究员时读 `src/qr/roles/<role>/manifest.yaml`、`SOUL.md`、`SKILL.md` 与适用的 `src/qr/policy/` 规则。参考仓库仅作设计资料。
 
 <!-- codebase-memory-mcp:start -->
 For structural codebase exploration, use the installed `codebase-memory` skill.
 <!-- codebase-memory-mcp:end -->
+
+## 代码结构地图
+
+- `src/qr/contracts.py`：核心基础契约（`DbEvidence` / `KbClaim` / `FilterHit` / `AnalysisBrief` / `Decision` / `RunReport`）。
+- `src/qr/roles/`：纯声明式角色包（`router/`、`researcher/`、`buffett/`、`weak_to_strong/` 的 `manifest.yaml` + `SOUL.md` + `SKILL.md`）与 `loader.py`。
+- `src/qr/tools/`：按角色物理隔离的工具面（`research_tools.py`、`investor_tools.py`、`investor_commands.py`、`router_tools.py`）。
+- `src/qr/harness/`：Deep Agents 编排层（`model.py` 模型解析、`factory.py` 角色装配与白名单校验、`runner.py` 阶段推进）。
+- `src/qr/research/`：确定性行情、候选池、情绪周期、题材主线、财报、舆情与宏观数据。
+- `src/qr/policy/`：按 `policy_id` 与策略版本注册的确定性策略规则（`rules.py`）和证据适配（`evidence.py`）。
+- `src/qr/investor/models.py`：投资人作用域、研究事件、预案、动作意图与审计契约。
+- `src/qr/store/`：单版本 SQLite schema（v4）、追加式事件/证据存储与时点查询（`schema.py`、`sqlite.py`、`repository.py`）。
+- `src/qr/ledger/`：宿主模拟盘账本（出入金、模拟成交、T+1/资金/持仓校验、收盘盯市估值）。
+- `src/qr/router/`：收益健康评估、低收益追问、汇总与 DisplaySkill（`models.py`、`health.py`、`summary.py`、`display.py`、`commands.py`）。
+- `src/qr/backtest/engine.py`：按需回测预留的 `akquant` 薄封装。
+- `src/qr/cli.py`：统一 CLI 入口（`run-harness`、`router-report`、`investor-*`、`ledger`、`performance-import`、`review-*`）。
+- `skills/`：面向宿主 agent 的操作技能说明（`investor-router/SKILL.md`、`investor-tools/SKILL.md`）。
 
 ## 必须保持的领域边界
 
@@ -21,7 +38,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 - 身份使用投资人、账户、策略版本；模拟盘与回测分开。策略规则变动显式升级版本，历史记录保留原版本；人格文档修订号不等于策略版本。
 - 数据事实 `DbEvidence`、模型经验 `KbClaim`、筛选结果 `FilterHit` 分开。证据缺失保留未知；LLM 未调用或失败保留降级原因。
 - 历史回放只读取当时已可用的信息，包含财报公布时间、复盘回答和记忆的可用时间。事后复盘以新增记录表达，保留原判断。
-- 收益状态只使用同身份的模拟盘单位净值，缺样本明确显示不足。当前旧回测缺策略闸门，不能证明现行投资人策略的绩效。
+- 收益状态只使用同身份的模拟盘单位净值，缺样本明确显示不足。旧回测缺策略闸门，不能证明现行投资人策略的绩效。
 - 优化提案只记录；激活新策略版本与修改规则由独立审阅流程决定。
 
 ## 角色工具面
@@ -37,7 +54,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 ## 验证与交付
 
 在仓库根目录使用 `.venv/bin/python -m pytest tests/ -q`；CLI 使用 `PYTHONPATH=src .venv/bin/python -m qr.cli`。
-修改的 Python 文件运行 Ruff；遇到旧文件基线问题时说明范围，避免借机改动无关策略。
-账户、权限、时间边界和策略规则的变更应有确定性测试；样本使用临时数据库，真实默认账户库保持真实记录。
+修改的 Python 文件运行 `.venv/bin/ruff check src tests` 与 `.venv/bin/ruff format --check src tests`。
+账户、权限、时间边界和策略规则的变更应有确定性测试；样本使用临时数据库，默认 `data/router_state.sqlite3` 保持不被测试修改。
 交付时同步文档的实现状态、验证结果和仍未接入的边界。
-Harness 冒烟使用注入模型或明确配置的模型，指定临时 `--state-db`。SQLite 使用当前单版本 schema，测试禁止修改默认数据库。
+Harness 冒烟使用注入模型或明确配置的模型，指定临时 `--state-db`。SQLite 使用当前单版本 schema（v4），测试禁止修改默认数据库。
