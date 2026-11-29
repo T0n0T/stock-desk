@@ -99,7 +99,7 @@ Reviewer checkpoint: inspect entire data path and backward compatibility, then q
 
 ### Verification results
 
-- Full suite in the feature worktree: 243 passed, 12 skipped and 3 existing `akquant` Pandas deprecation warnings. The 12 skips require `TUSHARE_TOKEN`, which was unavailable to pytest. The announcement-date regression uses a fixed provider response containing both available and future reports.
+- Full suite: 255 passed in both the feature worktree and the integration checkout, with 3 existing `akquant` Pandas deprecation warnings in each run. The initial worktree run had 243 passes and 12 Tushare skips. Starting pytest with the main checkout's environment made the existing credential available in the worktree too. The announcement-date regression uses a fixed provider response containing both available and future reports.
 - Ruff check and format check passed for all 24 Python files changed since `a1e0149`.
 - Temporary-store CLI smoke checked help, state, host run import, note, watch, plan, check, action preview and record, and router-report JSON/Markdown previews. A buy in ebb returned `blocked`, with the same check saved in the audit. Preview left the state file byte-for-byte unchanged and created no report output. Default account file fingerprints were unchanged.
 - Live judgment persistence runs once in the daily host after the worker returns its Decision. An append failure is reported as a run error and cannot replace the successful LLM judgment with a fallback.
