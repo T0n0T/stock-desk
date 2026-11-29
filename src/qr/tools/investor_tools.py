@@ -473,8 +473,19 @@ def investor_tools(
     save_decision,
     *,
     factor_sheet=None,
+    allowed_codes=None,
     review_only: bool = False,
 ):
+    def _ensure_allowed(ts_code: str) -> None:
+        if allowed_codes is None:
+            return
+        allowed = set(allowed_codes(bound.scope))
+        if ts_code not in allowed:
+            raise ValueError(
+                f"security {ts_code} is outside this investor's allowed scope; allowed: "
+                + (", ".join(sorted(allowed)) or "none")
+            )
+
     def state() -> ToolState:
         """Read your account, investor health, watchlist and pending review requests."""
         return bound.state()
@@ -541,6 +552,7 @@ def investor_tools(
         supersedes_id: str | None = None,
     ) -> ResearchEvent:
         """Append or supersede your own dated research note."""
+        _ensure_allowed(ts_code)
         return bound.append_note(
             ts_code,
             body,
@@ -551,10 +563,12 @@ def investor_tools(
 
     def watch(ts_code: str, watching: bool, reason: str, idempotency_key: str) -> ResearchEvent:
         """Add or remove a symbol from your watchlist with a reason."""
+        _ensure_allowed(ts_code)
         return bound.watch(ts_code, watching, reason=reason, idempotency_key=idempotency_key)
 
     def review_thesis(ts_code: str, review: ThesisReview, idempotency_key: str) -> ResearchEvent:
         """Append a structured update to your investment thesis."""
+        _ensure_allowed(ts_code)
         return bound.review_thesis(ts_code, review, idempotency_key=idempotency_key)
 
     def save_assessment(
@@ -569,6 +583,7 @@ def investor_tools(
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
+        _ensure_allowed(ts_code)
         return bound.save_assessment(
             ts_code,
             assessment,
@@ -589,6 +604,7 @@ def investor_tools(
 
         run_ref must be the exact run_ref returned by assigned_research.
         """
+        _ensure_allowed(ts_code)
         return bound.save_plan(
             ts_code,
             run_ref=run_ref,
@@ -613,6 +629,7 @@ def investor_tools(
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
+        _ensure_allowed(ts_code)
         return bound.check_action(
             ts_code,
             action,
@@ -639,6 +656,7 @@ def investor_tools(
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
+        _ensure_allowed(ts_code)
         return bound.record_action(
             ts_code,
             action,

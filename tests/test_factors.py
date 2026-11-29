@@ -493,3 +493,71 @@ def test_harness_factor_sheet_and_decision_citation_validation(tmp_path):
                     )
                 ],
             )
+
+
+def test_fundamental_factors_consistent_across_snapshot_and_evidence_paths(monkeypatch):
+    from qr.research import fundamentals
+    from qr.tools.research_tools import ResearchData
+
+    day = dt.date(2026, 11, 27)
+    code = "600519.SH"
+    snap = fundamentals.Fundamentals(
+        ts_code=code,
+        as_of=day,
+        annual=[
+            {"end_date": f"{year}1231", "ann_date": f"{year + 1}0420", "roe": roe}
+            for year, roe in (
+                (2025, 31.2),
+                (2024, 29.8),
+                (2023, 28.5),
+                (2022, 27.1),
+                (2021, 14.0),
+            )
+        ],
+        latest={
+            "end_date": "20260930",
+            "ann_date": "20261028",
+            "roe": 25.0,
+            "netprofit_margin": 51.3,
+            "debt_to_assets": 18.4,
+        },
+        fcf=65_000_000_000.0,
+        operating_cash_flow=70_000_000_000.0,
+        capital_expenditure=5_000_000_000.0,
+        dividend_years=5,
+        implemented_years=(2021, 2022, 2023, 2024, 2025),
+        pe_ttm=21.5,
+        pe_quantile_5y=24.6,
+    )
+    monkeypatch.setattr(fundamentals, "fetch", lambda ts, d: snap)
+    monkeypatch.setattr(fundamentals, "pe_history", lambda ts, d, years=5: (24.6, 5))
+    monkeypatch.setattr(fundamentals, "pe_quantile", lambda ts, d, years=5: 24.6)
+
+    evidence = ResearchData(day).financials(code)
+    buffett_bindings = load_roles()["buffett"].factors
+    from_ev = DEFAULT_REGISTRY.compute_bundle(
+        buffett_bindings, FactorContext(evidence=evidence), code, day
+    )
+    from_snap = DEFAULT_REGISTRY.compute_bundle(
+        buffett_bindings,
+        FactorContext(fundamentals_fetcher=lambda ts, d: snap),
+        code,
+        day,
+    )
+
+    for factor_id, expected in (
+        ("roe_5y_pass_cnt", 4.0),
+        ("fcf_value", 65_000_000_000.0),
+        ("pe_quantile_5y", 24.6),
+        ("net_margin", 51.3),
+        ("debt_to_assets", 18.4),
+        ("dividend_consecutive_years", 5.0),
+    ):
+        ev_obs = from_ev.get(factor_id)
+        snap_obs = from_snap.get(factor_id)
+        assert ev_obs is not None and ev_obs.status == "ok", f"evidence path failed for {factor_id}"
+        assert snap_obs is not None and snap_obs.status == "ok", (
+            f"snapshot path failed for {factor_id}"
+        )
+        assert ev_obs.value == pytest.approx(expected), factor_id
+        assert snap_obs.value == pytest.approx(expected), factor_id

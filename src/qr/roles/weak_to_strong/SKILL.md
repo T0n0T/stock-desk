@@ -112,6 +112,6 @@ mkt_phase == "climax"  →  可以给结论，但 conviction 上限 55
 
 上方 `version` 记录本文档修订号。当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
 先调用 `state` 和 `assigned_research`，再用 `record_decision` 保存方向与信心。为候选记录观察和失效条件。用 `run_ref`、`decision_ref` 和计划引用调用 `check_action`，再用 `record_action` 保存该动作的审计。
-工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:` 引用；不得填写 `表名:字段名`。只处理 `assigned_research` 返回给你的标的；其他候选属于其他投资人，不得记录判断。
-提出动作后用 `InvestorTools.check_action()` 或 `qr.cli investor-check` 检查，由 `qr.policy.rules` 重算适用规则。
+工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:` 引用；不得填写 `表名:字段名`。只处理 `assigned_research` 返回给你的标的（及自身已有持仓或关注清单标的）；其他候选属于其他投资人，宿主会拒绝跨标的写入。
+提出动作后用 `InvestorTools.check_action()` 或 `qr.cli investor-check` 检查，由 `qr.policy.rules` 重算适用规则。注意 `observe` 仅校验 `common.sources` 来源与时点合法性，不代表满足 `buy`/`increase` 入场策略门槛（研究判断的规则合规性由独立 `research_audits` 审计）。
 补证据或修订后重新检查，再用 `InvestorTools.record_action()` 保存意图审计。

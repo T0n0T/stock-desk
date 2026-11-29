@@ -91,15 +91,20 @@ class Fundamentals:
     fcf: float | None = None
     operating_cash_flow: float | None = None
     capital_expenditure: float | None = None
-    #: 连续分红年数
+    #: 连续分红年数（年报口径，严格连续已完成年度）
     dividend_years: int = 0
     implemented_years: tuple[int, ...] = ()
     #: 估值（最新交易日）
     pe_ttm: float | None = None
+    pe_quantile_5y: float | None = None
     pb: float | None = None
     dv_ttm: float | None = None
     #: 取数失败的表
     failed: list[str] = field(default_factory=list)
+
+    @property
+    def dividend_consecutive_years(self) -> int:
+        return self.dividend_years
 
     def annual_roe(self, n: int = 5) -> list[float]:
         vals = [float(r["roe"]) for r in self.annual if r.get("roe") is not None]
@@ -114,6 +119,18 @@ class Fundamentals:
         mn = min(roes)
         ok = above >= 4 and mn > 12
         return ok, f"5年ROE={[round(v, 1) for v in roes]}，>15% {above}/5，最低 {mn:.1f}%"
+
+
+def longest_consecutive_years(years: list[int] | tuple[int, ...] | set[int]) -> int:
+    """计算严格连续的年度跨度（用于年报现金分红连续年数）。"""
+    ordered = sorted(set(years))
+    run = longest = 0
+    previous: int | None = None
+    for year in ordered:
+        run = run + 1 if previous == year - 1 else 1
+        longest = max(longest, run)
+        previous = year
+    return longest
 
 
 def _rows(df) -> list[dict]:
@@ -199,7 +216,7 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
         # 早期版本把所有 div_proc='实施' 的记录按 end_date 前 4 位去重，
         # 结果茅台的"连续分红年数"算出 1——因为新数据 end_date 多为 0630/0930，
         # 而年报口径的 1231 记录被 2026 年的中期分红覆盖掉了。
-        years = set()
+        years: set[int] = set()
         for r in rows:
             ed = str(r.get("end_date") or "")
             if not ed.endswith("1231"):
@@ -209,9 +226,14 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
             cash = _num(r.get("cash_div_tax"))
             if cash is None or cash <= 0:
                 continue
-            years.add(ed[:4])
-        f.dividend_years = len(years)
-        f.implemented_years = tuple(sorted(map(int, years)))
+            try:
+                year = int(ed[:4])
+            except ValueError:
+                continue
+            if 1900 <= year < as_of.year:
+                years.add(year)
+        f.implemented_years = tuple(sorted(years))
+        f.dividend_years = longest_consecutive_years(f.implemented_years)
     except Exception:
         f.failed.append("dividend")
 
@@ -226,9 +248,9 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
         rows = _rows(df)
         if rows:
             rows.sort(key=lambda r: str(r.get("trade_date")), reverse=True)
-            f.pe_ttm = rows[0].get("pe_ttm")
-            f.pb = rows[0].get("pb")
-            f.dv_ttm = rows[0].get("dv_ttm")
+            f.pe_ttm = _num(rows[0].get("pe_ttm"))
+            f.pb = _num(rows[0].get("pb"))
+            f.dv_ttm = _num(rows[0].get("dv_ttm"))
     except Exception:
         f.failed.append("daily_basic")
 

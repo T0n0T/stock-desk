@@ -321,3 +321,107 @@ def test_assessment_saved_after_decision_is_still_audited(tmp_path):
         if result.rule_id == "buffett.research_output"
     )
     assert research_output.status == "pass", research_output.reason
+
+
+def test_investor_tools_reject_cross_symbol_writes_in_harness(tmp_path):
+    import pytest
+
+    from qr.contracts import AnalysisBrief
+    from qr.harness.runner import _Run
+    from qr.tools.investor_tools import investor_tools
+
+    roles = load_roles()
+    buffett_def = roles["buffett"].definition()
+    weak_def = roles["weak_to_strong"].definition()
+    with StateStore(tmp_path / "state.sqlite") as store:
+        run = _Run(
+            model=None,
+            roles=roles,
+            definitions=[buffett_def, weak_def],
+            store=store,
+            data=None,
+            as_of=DAY,
+            clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
+            max_calls=10,
+            dry_run=False,
+        )
+        run._save_analysis(
+            AnalysisBrief(
+                agent="researcher",
+                ts_code=CODE,
+                trade_date=DAY,
+                summary="buffett candidate",
+                llm_called=True,
+            ),
+            {
+                "momentum": (
+                    CODE,
+                    (DbEvidence(table="quotes", field="close_qfq", value=10, trade_date=DAY),),
+                    (FilterHit(condition="mom", passed=True),),
+                )
+            },
+            (),
+        )
+        run._save_analysis(
+            AnalysisBrief(
+                agent="researcher",
+                ts_code=OTHER_CODE,
+                trade_date=DAY,
+                summary="weak candidate",
+                llm_called=True,
+            ),
+            {
+                "broken_limit_up": (
+                    OTHER_CODE,
+                    (DbEvidence(table="quotes", field="close_qfq", value=12, trade_date=DAY),),
+                    (FilterHit(condition="broken", passed=True),),
+                )
+            },
+            (),
+        )
+        bound = run.investors["buffett"]
+        tools_by_name = {
+            fn.__name__: fn
+            for fn in investor_tools(
+                bound,
+                run._research_for,
+                run._save_decision,
+                factor_sheet=run._factor_sheet_for,
+                allowed_codes=run._allowed_codes_for,
+            )
+        }
+        note = tools_by_name["append_note"](
+            ts_code=CODE,
+            body="本池标的笔记",
+            idempotency_key="note-ok",
+        )
+        assert note.ts_code == CODE
+        with pytest.raises(ValueError, match="outside this investor's allowed scope"):
+            tools_by_name["append_note"](
+                ts_code=OTHER_CODE,
+                body="越权笔记",
+                idempotency_key="note-bad",
+            )
+        with pytest.raises(ValueError, match="outside this investor's allowed scope"):
+            tools_by_name["watch"](
+                ts_code=OTHER_CODE,
+                watching=True,
+                reason="越权关注",
+                idempotency_key="watch-bad",
+            )
+        with pytest.raises(ValueError, match="outside this investor's allowed scope"):
+            tools_by_name["check_action"](
+                ts_code=OTHER_CODE,
+                action="observe",
+                reason="越权观察",
+                idempotency_key="check-bad",
+                source_refs=[f"run:{run.run_id}"],
+            )
+        with pytest.raises(ValueError, match="outside this investor's allowed scope"):
+            tools_by_name["record_action"](
+                ts_code=OTHER_CODE,
+                action="observe",
+                reason="越权审计",
+                idempotency_key="action-bad",
+                source_refs=[f"run:{run.run_id}"],
+            )

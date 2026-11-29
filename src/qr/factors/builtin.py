@@ -318,7 +318,7 @@ def _theme_for(ctx: FactorContext, ts_code: str, as_of: dt.date) -> themes.Theme
 
 def _fundamentals_for(
     ctx: FactorContext, ts_code: str, as_of: dt.date
-) -> fundamentals.FundamentalSnapshot | None:
+) -> fundamentals.Fundamentals | None:
     fetcher = ctx.fundamentals_fetcher
     if fetcher is None:
         return None
@@ -450,7 +450,7 @@ def _theme_mainline_point(
 
 def _fundamental_point(
     spec: FactorSpec,
-    extractor: Callable[[fundamentals.FundamentalSnapshot], tuple[float | None, str | None]],
+    extractor: Callable[[fundamentals.Fundamentals], tuple[float | None, str | None]],
 ) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
     def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
         factor = _EvidenceOrComputeFactor(spec)
@@ -704,12 +704,33 @@ def build_default_registry() -> FactorRegistry:
         description="当前 PE 在近 5 年历史区间中的分位（0-100，越低越便宜）。",
         evidence_fields=("pe_quantile_5y", "fund_pe_quantile_5y"),
     )
+
+    def _pe_quantile_from_ctx(
+        ctx: FactorContext, ts_code: str, as_of: dt.date
+    ) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(pe_q5_spec)
+        snap = _fundamentals_for(ctx, ts_code, as_of)
+        val = _parse_float(snap.pe_quantile_5y) if snap is not None else None
+        if val is None and ctx.fundamentals_fetcher is not None:
+            try:
+                val = _parse_float(fundamentals.pe_quantile(ts_code, as_of))
+            except (fundamentals.Unavailable, RuntimeError, ValueError):
+                val = None
+        if val is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=val,
+            source_refs=("tushare.daily_basic:pe_quantile_5y",),
+            inputs={"as_of": as_of.isoformat()},
+        )
+
     reg.register(
         _EvidenceOrComputeFactor(
             pe_q5_spec,
-            compute_from_ctx=_fundamental_point(
-                pe_q5_spec, lambda s: (_parse_float(s.pe_quantile_5y), None)
-            ),
+            compute_from_ctx=_pe_quantile_from_ctx,
+            value_transform=lambda raw: (_parse_float(raw), None),
         )
     )
 
@@ -722,7 +743,7 @@ def build_default_registry() -> FactorRegistry:
         direction="higher_better",
         as_of_rule="ann_date <= as_of (tushare.fina_indicator)",
         description="最新已公告财报净利率（百分比）。",
-        evidence_fields=("net_margin", "fund_net_margin"),
+        evidence_fields=("net_margin", "fund_netprofit_margin_pct", "fund_net_margin"),
     )
     reg.register(
         _EvidenceOrComputeFactor(
@@ -743,7 +764,7 @@ def build_default_registry() -> FactorRegistry:
         direction="lower_better",
         as_of_rule="ann_date <= as_of (tushare.fina_indicator)",
         description="最新已公告财报资产负债率（百分比）。",
-        evidence_fields=("debt_to_assets", "fund_debt_to_assets"),
+        evidence_fields=("debt_to_assets", "fund_debt_to_assets_pct", "fund_debt_to_assets"),
     )
     reg.register(
         _EvidenceOrComputeFactor(
@@ -764,16 +785,15 @@ def build_default_registry() -> FactorRegistry:
         direction="higher_better",
         as_of_rule="ann_date <= as_of (operating_cash_flow - capex)",
         description="最新已公告经营现金流净额减去资本开支（元）。",
-        evidence_fields=("fund_fcf", "fcf_value"),
+        evidence_fields=("fcf_value", "fund_fcf"),
     )
 
-    def _fcf_from_snap(snap: fundamentals.FundamentalSnapshot) -> tuple[float | None, str | None]:
-        latest = snap.latest or {}
-        ocf = _parse_float(latest.get("n_cashflow_act"))
-        capex = _parse_float(latest.get("c_pay_acq_const_fiolta"))
-        if ocf is None or capex is None:
-            return None, None
-        return ocf - abs(capex), None
+    def _fcf_from_snap(snap: fundamentals.Fundamentals) -> tuple[float | None, str | None]:
+        if snap.fcf is not None:
+            return _parse_float(snap.fcf), None
+        if snap.operating_cash_flow is not None and snap.capital_expenditure is not None:
+            return _parse_float(snap.operating_cash_flow - snap.capital_expenditure), None
+        return None, None
 
     reg.register(
         _EvidenceOrComputeFactor(
@@ -791,19 +811,20 @@ def build_default_registry() -> FactorRegistry:
         direction="higher_better",
         as_of_rule="ann_date <= as_of (连续5个已完成年报 ROE > 15%)",
         description="近 5 个连续已完成年报中 ROE > 15% 的年份数。",
-        evidence_fields=("fund_roe_5y_pass", "roe_5y_pass_cnt"),
+        evidence_fields=("roe_5y_pass_cnt", "fund_roe_5y_pass"),
     )
+
+    def _roe_cnt_from_snap(snap: fundamentals.Fundamentals) -> tuple[float | None, str | None]:
+        roes = snap.annual_roe(5)
+        if not roes:
+            return None, None
+        return float(sum(1 for value in roes if value > 15)), None
+
     reg.register(
         _EvidenceOrComputeFactor(
             roe_cnt_spec,
-            compute_from_ctx=_fundamental_point(
-                roe_cnt_spec,
-                lambda s: (
-                    (float(sum(1 for r in s.annual_roe[:5] if r.get("roe", 0) > 15)), None)
-                    if s.annual_roe
-                    else (None, None)
-                ),
-            ),
+            compute_from_ctx=_fundamental_point(roe_cnt_spec, _roe_cnt_from_snap),
+            value_transform=lambda raw: (_parse_float(raw), None),
         )
     )
 
@@ -818,17 +839,16 @@ def build_default_registry() -> FactorRegistry:
         description="最近连续实施现金分红的年度数量。",
         evidence_fields=("fund_dividend_years", "dividend_consecutive_years"),
     )
+
+    def _dividend_from_snap(snap: fundamentals.Fundamentals) -> tuple[float | None, str | None]:
+        if "dividend" in snap.failed:
+            return None, None
+        return float(snap.dividend_years), None
+
     reg.register(
         _EvidenceOrComputeFactor(
             div_spec,
-            compute_from_ctx=_fundamental_point(
-                div_spec,
-                lambda s: (
-                    (float(s.dividend_consecutive_years), None)
-                    if s.dividend_consecutive_years is not None
-                    else (None, None)
-                ),
-            ),
+            compute_from_ctx=_fundamental_point(div_spec, _dividend_from_snap),
         )
     )
 

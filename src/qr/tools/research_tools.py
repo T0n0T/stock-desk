@@ -50,20 +50,20 @@ class ResearchData:
             for row in pools.pool_for(pool, con, day, top_n=self.top_n).iter_rows(named=True):
                 code = row["ts_code"]
                 fields = (
-                    ("close", "close_qfq"),
-                    ("gain", "gain_20d"),
-                    ("pe_ttm", "pe_ttm"),
-                    ("pb", "pb"),
-                    ("dv_ttm", "dv_ttm"),
-                    ("total_mv", "total_mv"),
-                    ("turnover_rate", "turnover_rate"),
-                    ("dist_ma5_pct", "dist_ma5_pct"),
-                    ("t1_long_lower_shadow", "t1_long_lower_shadow"),
-                    ("t1_gap_up_recover", "t1_gap_up_recover"),
+                    ("close", "close_qfq", None),
+                    ("gain", "gain_20d", None),
+                    ("pe_ttm", "pe_ttm", None),
+                    ("pb", "pb", None),
+                    ("dv_ttm", "dv_ttm", "股息率（%）"),
+                    ("total_mv", "total_mv", "总市值（万元）"),
+                    ("turnover_rate", "turnover_rate", "换手率（%）"),
+                    ("dist_ma5_pct", "dist_ma5_pct", "距5日线偏离比例（小数）"),
+                    ("t1_long_lower_shadow", "t1_long_lower_shadow", None),
+                    ("t1_gap_up_recover", "t1_gap_up_recover", None),
                 )
                 facts = [
-                    _fact(day, "stock_stk_factor_pro", field, row[key])
-                    for key, field in fields
+                    _fact(day, "stock_stk_factor_pro", field, row[key], note)
+                    for key, field, note in fields
                     if row.get(key) is not None
                 ]
                 flags = [
@@ -129,6 +129,7 @@ class ResearchData:
         values = {
             "operating_cash_flow": ("cashflow", snapshot.operating_cash_flow),
             "capital_expenditure": ("cashflow", snapshot.capital_expenditure),
+            "fcf_value": ("cashflow", snapshot.fcf),
             "net_margin": ("fina_indicator", fundamentals._num(latest.get("netprofit_margin"))),
             "debt_to_assets": ("fina_indicator", fundamentals._num(latest.get("debt_to_assets"))),
             "current_pe": ("daily_basic", fundamentals._num(snapshot.pe_ttm)),
@@ -141,6 +142,10 @@ class ResearchData:
             values["net_margin_basis"] = ("fina_indicator", "财报净利率（%）")
         if annual_roe:
             values["roe_5y"] = ("fina_indicator", json.dumps(annual_roe))
+            values["roe_5y_pass_cnt"] = (
+                "fina_indicator",
+                sum(1 for row in annual_roe[:5] if (row.get("value") or 0) > 15),
+            )
         if "dividend" not in snapshot.failed:
             values["dividend_years"] = ("dividend", json.dumps(snapshot.implemented_years))
             values["dividends_implemented"] = ("dividend", "true")

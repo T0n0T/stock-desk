@@ -644,6 +644,7 @@ def test_buffett_research_audit_validates_raw_output_even_with_complete_financia
     [
         (False, "bullish", 70, "fail"),
         (False, "neutral", 30, "fail"),
+        (False, "bearish", 55, "fail"),
         (False, "pass", 0, "pass"),
         (None, "neutral", 30, "unknown"),
     ],
@@ -730,3 +731,4 @@ def test_action_without_source_refs_cannot_pass_common_sources():
 
     assert sources.status == "unknown"
     assert check.status == "needs_evidence"
+    assert "不代表满足入场策略门槛" in sources.reason

@@ -93,6 +93,42 @@ def test_no_future_reports(monkeypatch):
     assert f.annual == [known]
 
 
+def test_dividend_years_counts_longest_consecutive_completed_years(monkeypatch):
+    """分红年数按严格连续已完成年报计算，不把离散年数之和当连续分红。"""
+    from types import SimpleNamespace
+
+    from pandas import DataFrame
+
+    div_rows = [
+        {"ann_date": "20200601", "end_date": "20191231", "div_proc": "实施", "cash_div_tax": 1.0},
+        {"ann_date": "20220601", "end_date": "20211231", "div_proc": "实施", "cash_div_tax": 1.2},
+        {"ann_date": "20230601", "end_date": "20221231", "div_proc": "实施", "cash_div_tax": 1.5},
+        {"ann_date": "20240601", "end_date": "20231231", "div_proc": "实施", "cash_div_tax": 1.8},
+        {"ann_date": "20250601", "end_date": "20241231", "div_proc": "实施", "cash_div_tax": 2.0},
+        # 2025 未实施、以及 2026 当年记录均不应计入
+        {"ann_date": "20260501", "end_date": "20251231", "div_proc": "预案", "cash_div_tax": 2.2},
+        {"ann_date": "20260901", "end_date": "20261231", "div_proc": "实施", "cash_div_tax": 2.5},
+    ]
+
+    def empty(**kwargs):
+        return DataFrame()
+
+    monkeypatch.setattr(
+        fu,
+        "_pro",
+        lambda: SimpleNamespace(
+            fina_indicator=empty,
+            cashflow=empty,
+            dividend=lambda **kwargs: DataFrame(div_rows),
+            daily_basic=empty,
+        ),
+    )
+    f = fu.fetch("600519.SH", dt.date(2026, 11, 27))
+    assert f.implemented_years == (2019, 2021, 2022, 2023, 2024)
+    assert f.dividend_years == 4
+    assert f.dividend_consecutive_years == 4
+
+
 # ───────────── 题材主线 ─────────────
 
 

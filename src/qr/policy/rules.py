@@ -622,11 +622,16 @@ def _common(intent, context):
         and context.plan_invalidation
         and any(ref.startswith("plan:") for ref in intent.source_refs)
     )
+    sources_reason = (
+        "observe/cancel 仅校验来源事实的业务日期、可用日期与引用合法性，不代表满足入场策略门槛"
+        if intent.action in {"observe", "cancel"}
+        else "来源事实必须有业务日期和可用日期，检查日无未来信息，且动作须引用来源"
+    )
     return [
         _result(
             "common.sources",
             source_status,
-            "来源事实必须有业务日期和可用日期，检查日无未来信息，且动作须引用来源",
+            sources_reason,
             refs=tuple(dict.fromkeys(f.source_ref for f in all_facts)),
         ),
         _boolean_result("common.paused", not account.paused, "显式暂停时禁止新增风险"),

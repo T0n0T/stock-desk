@@ -197,6 +197,19 @@ class _Run:
             "factors": rows,
         }
 
+    def _allowed_codes_for(self, scope: InvestorScope) -> set[str]:
+        allowed = set(self.assigned.get(scope, {}))
+        bound = self.investors.get(scope.investor)
+        if bound is not None and bound.scope == scope:
+            state = bound.state()
+            allowed.update(state.watchlist)
+            if state.account.positions:
+                allowed.update(pos.ts_code for pos in state.account.positions)
+            if state.broker is not None:
+                allowed.update(pos.ts_code for pos in state.broker.positions)
+                allowed.update(order.ts_code for order in state.broker.working_orders)
+        return allowed
+
     def _research_for(self, scope: InvestorScope) -> dict:
         return {
             code: {
@@ -356,8 +369,9 @@ class _Run:
                     self._research_for,
                     self._save_decision,
                     factor_sheet=self._factor_sheet_for,
+                    allowed_codes=self._allowed_codes_for,
                 ),
-                f"业务日期 {self.as_of}。读取自身状态、assigned_research 和 factor_sheet。记录研究判断（尽量附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。",
+                f"业务日期 {self.as_of}。读取自身状态、assigned_research 和 factor_sheet。记录研究判断（尽量附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。只能操作 assigned_research 返回的标的或自身持仓/关注清单标的。",
             )
             for name, bound in self.investors.items()
             if bound.scope in self.assigned
