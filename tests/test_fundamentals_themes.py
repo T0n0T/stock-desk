@@ -56,8 +56,7 @@ def test_loss_making_stock_no_pe_quantile(ts_ok):
 
 
 def test_evidence_marks_loss_pe_as_na(ts_ok):
-    rows = dict((k, v) for k, v, _ in
-                fu.evidence_for_prompt("002771.SZ", dt.date(2026, 11, 27)))
+    rows = {k: v for k, v, _ in fu.evidence_for_prompt("002771.SZ", dt.date(2026, 11, 27))}
     assert rows.get("fund_pe_quantile_5y") == "不适用"
 
 
@@ -67,14 +66,31 @@ def test_dividend_years_reasonable(ts_ok):
     assert f.dividend_years >= 10, f"茅台分红年数异常: {f.dividend_years}"
 
 
-def test_no_future_reports():
-    """2020 年时点不该看到 2026 年的财报。"""
+def test_no_future_reports(monkeypatch):
+    """服务返回超出请求日期的记录时，按公告日过滤。"""
+    from types import SimpleNamespace
+
+    from pandas import DataFrame
+
+    known = {"ann_date": "20200531", "end_date": "20191231"}
+    future = {"ann_date": "20200602", "end_date": "20200331"}
+
+    def empty(**kwargs):
+        return DataFrame()
+
+    monkeypatch.setattr(
+        fu,
+        "_pro",
+        lambda: SimpleNamespace(
+            fina_indicator=lambda **kwargs: DataFrame([future, known]),
+            cashflow=empty,
+            dividend=empty,
+            daily_basic=empty,
+        ),
+    )
     f = fu.fetch("600519.SH", dt.date(2020, 6, 1))
-    if f.latest:
-        ad = str(f.latest.get("ann_date") or "")
-        if len(ad) == 8:
-            d = dt.datetime.strptime(ad, "%Y%m%d").date()
-            assert d <= dt.date(2020, 6, 1), f"拿到未来财报 {ad}"
+    assert f.latest == known
+    assert f.annual == [known]
 
 
 # ───────────── 题材主线 ─────────────
@@ -173,11 +189,10 @@ def test_relative_threshold_limits_mainline_count(con):
     """
     day = dt.date(2026, 11, 27)
     ranked = th.main_themes(con, day)
-    counts = th.theme_counts(con, day)
-    top = max(counts.values())
     assert len(ranked) < 15, f"主线过多（{len(ranked)} 个），相对阈值失效"
     assert ranked[0][0] == "人形机器人", "最强题材应排第一"
     # 门槛必须随最强题材抬升
+    counts = th.theme_counts(con, day)
     assert len(ranked) < len([1 for v in counts.values() if v >= th.MIN_THEME_HITS])
 
 
@@ -185,9 +200,7 @@ def test_quiet_market_uses_absolute_floor(con):
     """清淡行情里绝对下限生效，不能让 1 家也算主线。"""
     day = dt.date(2026, 11, 25)
     ranked = th.main_themes(con, day)
-    assert all(n >= th.MIN_THEME_HITS for _, n in ranked), (
-        "清淡行情里不该出现低于绝对下限的题材"
-    )
+    assert all(n >= th.MIN_THEME_HITS for _, n in ranked), "清淡行情里不该出现低于绝对下限的题材"
 
 
 def test_theme_gate_blocks_non_mainline():
@@ -196,21 +209,34 @@ def test_theme_gate_blocks_non_mainline():
     from qr.contracts import Candidate, DbEvidence, MarketContext, Security
 
     ctx = MarketContext(
-        trade_date=dt.date(2026, 11, 27), universe_size=5000,
+        trade_date=dt.date(2026, 11, 27),
+        universe_size=5000,
         db_evidence=(
-            DbEvidence(table="stock_limit_list_ths", field="theme_is_mainline",
-                       value=False, trade_date=dt.date(2026, 11, 27), note=""),
-            DbEvidence(table="stock_limit_list_ths", field="theme_tags",
-                       value="饲料主业+养殖业", trade_date=dt.date(2026, 11, 27),
-                       note=""),
-            DbEvidence(table="stock_limit_list_ths", field="theme_top5",
-                       value="人形机器人(56家)、算力租赁(55家)",
-                       trade_date=dt.date(2026, 11, 27), note=""),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="theme_is_mainline",
+                value=False,
+                trade_date=dt.date(2026, 11, 27),
+                note="",
+            ),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="theme_tags",
+                value="饲料主业+养殖业",
+                trade_date=dt.date(2026, 11, 27),
+                note="",
+            ),
+            DbEvidence(
+                table="stock_limit_list_ths",
+                field="theme_top5",
+                value="人形机器人(56家)、算力租赁(55家)",
+                trade_date=dt.date(2026, 11, 27),
+                note="",
+            ),
         ),
         filter_hits=(),
     )
-    cand = Candidate(security=Security(ts_code="000702.SZ", name="测试"),
-                     score=1.0, context=ctx)
+    cand = Candidate(security=Security(ts_code="000702.SZ", name="测试"), score=1.0, context=ctx)
     w = get_investor("weak_to_strong", llm=None)
     d = w.judge(cand)
     assert d.stance.value == "pass"
@@ -224,11 +250,12 @@ def test_theme_gate_missing_data_does_not_block():
     from qr.contracts import Candidate, MarketContext, Security
 
     ctx = MarketContext(
-        trade_date=dt.date(2026, 11, 27), universe_size=5000,
-        db_evidence=(), filter_hits=(),
+        trade_date=dt.date(2026, 11, 27),
+        universe_size=5000,
+        db_evidence=(),
+        filter_hits=(),
     )
-    cand = Candidate(security=Security(ts_code="000001.SZ", name="测试"),
-                     score=1.0, context=ctx)
+    cand = Candidate(security=Security(ts_code="000001.SZ", name="测试"), score=1.0, context=ctx)
     w = get_investor("weak_to_strong", llm=None)
     d = w.judge(cand)
     assert "不在主线" not in d.thesis

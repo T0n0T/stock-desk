@@ -36,8 +36,9 @@ class _LlmDecision(Frozen):
 
     stance: Literal["bullish", "neutral", "bearish", "pass"]
     conviction: int = Field(ge=0, le=100)
-    thesis: str = Field(min_length=2, max_length=400,
-                        description="核心逻辑，必须引用我给的证据数字")
+    thesis: str = Field(
+        min_length=2, max_length=400, description="核心逻辑，必须引用我给的证据数字"
+    )
     risks: list[str] = Field(default_factory=list, max_length=4)
     kb_claims: list[_LlmKbClaim] = Field(default_factory=list, max_length=3)
 
@@ -71,10 +72,14 @@ class BuffettInvestor(InvestorWorker):
         ctx = candidate.context
         if not ctx.db_evidence:
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis="本日无可用数据证据，按纪律不给出观点。",
-                llm_called=False, degraded_reason="缺少 db_evidence",
+                llm_called=False,
+                degraded_reason="缺少 db_evidence",
             )
 
         mem = self.research_memory(candidate.security.ts_code, ctx.trade_date)
@@ -90,8 +95,9 @@ class BuffettInvestor(InvestorWorker):
 
         # 财报缺失时才封顶。现在财报走 TSP API，通常有数据；
         # 若取不到（服务不可达 / 该股无财报），信心必须降下来，不许装作有依据。
-        has_fund = bool(fundamentals.evidence_for_prompt(
-            candidate.security.ts_code, ctx.trade_date))
+        has_fund = bool(
+            fundamentals.evidence_for_prompt(candidate.security.ts_code, ctx.trade_date)
+        )
         conviction = out.conviction
         if not has_fund:
             conviction = min(conviction, self.CAP_WITHOUT_FUNDAMENTALS)
@@ -114,7 +120,8 @@ class BuffettInvestor(InvestorWorker):
             # 信心封顶是有意为之的纪律，不是降级，用 risks 表达就够了。
             degraded_reason=None,
         )
-        self.remember_decision(d)
+        if self.tools is None:
+            self.remember_decision(d)
         return d
 
     def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
@@ -144,13 +151,17 @@ class BuffettInvestor(InvestorWorker):
             for name, val, note in fund_rows:
                 lines.append(f"- {name} = {val}（{note}）")
             lines += [
-                ("- 七条门槛请逐条对照上面字段："
-                "①fund_roe_5y_pass ②fund_fcf_yi "
-                "③护城河（用毛利率/净利率稳定性判断）"
-                "④fund_netprofit_margin_pct ⑤fund_debt_to_assets_pct "
-                "⑥fund_pe_quantile_5y ⑦fund_dividend_years"),
-                ("- fund_pe_quantile_5y 为「不适用」时，说明当前亏损，"
-                "**不要据此说便宜或贵**，改用 PB 和现金流判断。"),
+                (
+                    "- 七条门槛请逐条对照上面字段："
+                    "①fund_roe_5y_pass ②fund_fcf_yi "
+                    "③护城河（用毛利率/净利率稳定性判断）"
+                    "④fund_netprofit_margin_pct ⑤fund_debt_to_assets_pct "
+                    "⑥fund_pe_quantile_5y ⑦fund_dividend_years"
+                ),
+                (
+                    "- fund_pe_quantile_5y 为「不适用」时，说明当前亏损，"
+                    "**不要据此说便宜或贵**，改用 PB 和现金流判断。"
+                ),
                 "- 缺的项写「缺」，不要用别的指标替代。",
             ]
         else:
@@ -198,10 +209,12 @@ class BuffettInvestor(InvestorWorker):
         if not rows:
             return ""
         lines = ["# 宏观环境（环境信息，不是个股证据）"]
-        labels = {"macro_M1同比": "M1 同比(%)",
-                  "macro_M2同比": "M2 同比(%)",
-                  "macro_LPR_1Y": "LPR 1年(%)",
-                  "macro_LPR_5Y": "LPR 5年(%)"}
+        labels = {
+            "macro_M1同比": "M1 同比(%)",
+            "macro_M2同比": "M2 同比(%)",
+            "macro_LPR_1Y": "LPR 1年(%)",
+            "macro_LPR_5Y": "LPR 5年(%)",
+        }
         for name, val, note in rows:
             if name in labels:
                 lines.append(f"- {labels[name]}：{val}（{note}）")
@@ -238,10 +251,14 @@ class BuffettInvestor(InvestorWorker):
         ev = ctx.db_evidence
         if not ev:
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis="本日无可用数据证据，按纪律不给出观点。",
-                llm_called=False, degraded_reason=degraded or "缺少 db_evidence",
+                llm_called=False,
+                degraded_reason=degraded or "缺少 db_evidence",
             )
 
         close = next((e.value for e in ev if e.field == "close_qfq"), None)
@@ -283,9 +300,7 @@ class BuffettInvestor(InvestorWorker):
 
         score = max(0, min(100, round(score)))
         stance = (
-            Stance.BULLISH if score >= 70
-            else Stance.NEUTRAL if score >= 40
-            else Stance.BEARISH
+            Stance.BULLISH if score >= 70 else Stance.NEUTRAL if score >= 40 else Stance.BEARISH
         )
 
         return Decision(

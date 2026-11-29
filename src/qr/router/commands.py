@@ -109,7 +109,7 @@ def report_options(parser):
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="不写运行产物、投资记忆或 router 状态；daily 可能更新取数/LLM缓存",
+        help="只读预览，不写运行产物、投资记忆、状态库或 LLM 缓存",
     )
 
 

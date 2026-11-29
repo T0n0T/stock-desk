@@ -78,7 +78,7 @@ def _access_token(prov: dict) -> str:
     cmd = prov.get("key_cmd")
     if not cmd:
         raise LlmError("provider 缺少 key_cmd")
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=30)
+    r = subprocess.run(cmd, check=False, shell=True, capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         raise LlmError(f"key_cmd 失败: {r.stderr[:200]}")
     raw = r.stdout.strip()
@@ -91,10 +91,13 @@ def _access_token(prov: dict) -> str:
 class LlmClient:
     """结构化补全客户端。一个实例内复用 session id（provider 要求会话亲和）。"""
 
-    def __init__(self, budget: Budget | None = None, *, timeout: int = 90) -> None:
+    def __init__(
+        self, budget: Budget | None = None, *, timeout: int = 90, cache_enabled: bool = True
+    ) -> None:
         self.prov = _load_provider()
         self.budget = budget or Budget()
         self.timeout = timeout
+        self.cache_enabled = cache_enabled
         self.session = str(uuid.uuid4())
         self.stats = CallStats()
         self._token: str | None = None
@@ -103,9 +106,7 @@ class LlmClient:
     def _post(self, model: str, messages: list[dict], max_tokens: int) -> tuple[str, int]:
         if self._token is None:
             self._token = _access_token(self.prov)
-        body = json.dumps(
-            {"model": model, "messages": messages, "max_tokens": max_tokens}
-        ).encode()
+        body = json.dumps({"model": model, "messages": messages, "max_tokens": max_tokens}).encode()
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -152,7 +153,7 @@ class LlmClient:
             )
 
         cache_key = None
-        if use_cache:
+        if use_cache and self.cache_enabled:
             from qr.llm import cache as llm_cache
 
             cache_key = llm_cache.make_key(
@@ -203,8 +204,13 @@ class LlmClient:
             if cache_key is not None:
                 from qr.llm import cache as llm_cache
 
-                llm_cache.put(cache_key, model=model, prompt_version=prompt_version,
-                              payload=validated.model_dump(), tokens=tokens)
+                llm_cache.put(
+                    cache_key,
+                    model=model,
+                    prompt_version=prompt_version,
+                    payload=validated.model_dump(),
+                    tokens=tokens,
+                )
             return validated
         raise SchemaError(f"结构化输出校验失败: {str(last_err)[:300]}")
 

@@ -93,8 +93,11 @@ class WeakToStrongInvestor(InvestorWorker):
             n = ev.get("mkt_limit_up_count")
             ma5 = ev.get("mkt_limit_up_ma5")
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis=(
                     f"情绪退潮期，不做。当日涨停 {n} 家、近5日均值 {ma5}，"
                     "亏钱效应扩散，断板后反包的概率被环境压掉。"
@@ -141,25 +144,33 @@ class WeakToStrongInvestor(InvestorWorker):
         if not top5:
             # 当天没有任何题材达到主线门槛 → 市场没给合力
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis=(
                     "当日市场没有形成主线题材（无题材达到涨停家数门槛），"
                     "没有资金合力，断板反包缺乏承接基础。养家的规矩："
                     "没主线就不做。"
                 ),
-                db_evidence=ctx.db_evidence, llm_called=False,
+                db_evidence=ctx.db_evidence,
+                llm_called=False,
             )
 
         return Decision(
-            agent=self.name, ts_code=candidate.security.ts_code,
-            trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+            agent=self.name,
+            ts_code=candidate.security.ts_code,
+            trade_date=ctx.trade_date,
+            stance=Stance.PASS,
+            conviction=0,
             thesis=(
                 f"不在主线，不做。该股题材标签为「{tags or '无有效题材'}」，"
                 f"未命中当日主线（{top5}）。养家体系里不在主线就是没有合力，"
                 "形态再好也接不住——这一条优先于 5 日线判断。"
             ),
-            db_evidence=ctx.db_evidence, llm_called=False,
+            db_evidence=ctx.db_evidence,
+            llm_called=False,
         )
 
     def _time_axis_gate(self, candidate: Candidate) -> Decision | None:
@@ -171,15 +182,22 @@ class WeakToStrongInvestor(InvestorWorker):
 
         if lu_t0 is None or broken_t1 is None:
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis="缺少 T+0 涨停 / T+1 断板证据，按战法纪律不参与（可能不是断板标的）。",
-                llm_called=False, degraded_reason="无断板序列证据",
+                llm_called=False,
+                degraded_reason="无断板序列证据",
             )
         if not broken_t1:
             return Decision(
-                agent=self.name, ts_code=candidate.security.ts_code,
-                trade_date=ctx.trade_date, stance=Stance.PASS, conviction=0,
+                agent=self.name,
+                ts_code=candidate.security.ts_code,
+                trade_date=ctx.trade_date,
+                stance=Stance.PASS,
+                conviction=0,
                 thesis="T+1 仍涨停，未断板，不属于弱转强观察对象。",
                 llm_called=False,
             )
@@ -216,7 +234,8 @@ class WeakToStrongInvestor(InvestorWorker):
             llm_called=True,
             degraded_reason=None,
         )
-        self.remember_decision(d)
+        if self.tools is None:
+            self.remember_decision(d)
         return d
 
     def _build_user_prompt(self, candidate: Candidate, mem: list[MemoryEntry]) -> str:
@@ -290,8 +309,7 @@ class WeakToStrongInvestor(InvestorWorker):
         tags = str(ev_map.get("theme_tags") or "")
         kw = [t for t in tags.split("+") if t and t != "无"]
         try:
-            bundle = macro.collect(ctx.trade_date, keywords=kw,
-                                   policy_days=30, news_days=5)
+            bundle = macro.collect(ctx.trade_date, keywords=kw, policy_days=30, news_days=5)
         except Exception as e:  # noqa: BLE001 - preserve explicit LLM/data-source degradation
             return f"# 政策环境\n- 取数失败：{type(e).__name__}（不等于没有政策）"
 
@@ -299,10 +317,12 @@ class WeakToStrongInvestor(InvestorWorker):
         if not rows:
             return ""
         lines = ["# 政策环境（环境层，不是个股证据）"]
-        labels = {"macro_M1同比": "M1 同比(%)",
-                  "macro_M2同比": "M2 同比(%)",
-                  "macro_LPR_1Y": "LPR 1年(%)",
-                  "macro_LPR_5Y": "LPR 5年(%)"}
+        labels = {
+            "macro_M1同比": "M1 同比(%)",
+            "macro_M2同比": "M2 同比(%)",
+            "macro_LPR_1Y": "LPR 1年(%)",
+            "macro_LPR_5Y": "LPR 5年(%)",
+        }
         for name, val, note in rows:
             if name in labels:
                 lines.append(f"- {labels[name]}：{val}（{note}）")
@@ -351,9 +371,7 @@ class WeakToStrongInvestor(InvestorWorker):
 
         score = max(0, min(100, round(score)))
         stance = (
-            Stance.BULLISH if score >= 70
-            else Stance.NEUTRAL if score >= 45
-            else Stance.BEARISH
+            Stance.BULLISH if score >= 70 else Stance.NEUTRAL if score >= 45 else Stance.BEARISH
         )
 
         return Decision(

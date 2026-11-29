@@ -643,15 +643,16 @@ def test_daily_preview_with_successful_llm_writes_no_memory_reports_or_state(
     from qr.agents.buffett import BuffettInvestor
     from qr.data import fundamentals
     from qr.factors import sentiment_cycle, themes
-    from qr.llm import client
+    from qr.llm import cache, client
     from qr.router import daily
 
-    class FakeLlm:
-        def __init__(self, budget):
-            self.budget = budget
-
-        def complete_json(self, *, schema, **kwargs):
-            return schema.model_validate(
+    monkeypatch.setattr(cache, "CACHE_DB", tmp_path / "llm-cache" / "cache.sqlite")
+    monkeypatch.setattr(client, "_load_provider", dict)
+    monkeypatch.setattr(
+        client.LlmClient,
+        "_post",
+        lambda *args: (
+            json.dumps(
                 {
                     "stance": "neutral",
                     "conviction": 30,
@@ -659,9 +660,10 @@ def test_daily_preview_with_successful_llm_writes_no_memory_reports_or_state(
                     "risks": [],
                     "kb_claims": [],
                 }
-            )
-
-    monkeypatch.setattr(client, "LlmClient", FakeLlm)
+            ),
+            1,
+        ),
+    )
     monkeypatch.setattr(memory, "MEMORY_DIR", tmp_path / "memory")
     monkeypatch.setattr(daily, "REPORT_DIR", tmp_path / "runs")
     monkeypatch.setattr(daily.sc, "connect", lambda: nullcontext(object()))

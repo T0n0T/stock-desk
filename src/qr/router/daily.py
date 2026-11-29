@@ -37,8 +37,9 @@ from qr.factors import pools
 REPORT_DIR = Path("/home/pi/Documents/agents/quant-research/data/runs")
 
 
-def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
-                     pool_name: str = "momentum") -> Candidate:
+def _build_candidate(
+    row: dict, trade_date: dt.date, ctx_base: dict, pool_name: str = "momentum"
+) -> Candidate:
     """把筛选结果的一行装配成 Candidate（含证据包）。
 
     证据字段按池子类型装配——不同池子的列不同，不能硬套同一套证据。
@@ -53,20 +54,34 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
 
     if row.get("close") is not None:
         evidence.append(
-            DbEvidence(table="stock_stk_factor_pro", field="close_qfq",
-                       value=row["close"], trade_date=trade_date, note="前复权收盘")
+            DbEvidence(
+                table="stock_stk_factor_pro",
+                field="close_qfq",
+                value=row["close"],
+                trade_date=trade_date,
+                note="前复权收盘",
+            )
         )
 
     if pool_name == "momentum":
         gain = row.get("gain")
         if gain is not None:
             evidence.append(
-                DbEvidence(table="stock_stk_factor_pro", field="gain_20d",
-                           value=round(float(gain), 6), trade_date=trade_date,
-                           note="20 交易日涨幅，前复权口径")
+                DbEvidence(
+                    table="stock_stk_factor_pro",
+                    field="gain_20d",
+                    value=round(float(gain), 6),
+                    trade_date=trade_date,
+                    note="20 交易日涨幅，前复权口径",
+                )
             )
-            hits.append(FilterHit(condition="close_qfq / close_qfq_20d_ago - 1 > 阈值",
-                                  passed=True, observed=round(float(gain), 6)))
+            hits.append(
+                FilterHit(
+                    condition="close_qfq / close_qfq_20d_ago - 1 > 阈值",
+                    passed=True,
+                    observed=round(float(gain), 6),
+                )
+            )
         # 估值：价值派判断"贵不贵"必须用这些，不能用涨幅
         for fld, note in (
             ("pe_ttm", "市盈率 TTM"),
@@ -78,9 +93,13 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
             v = row.get(fld)
             if v is not None:
                 evidence.append(
-                    DbEvidence(table="stock_stk_factor_pro", field=fld,
-                               value=round(float(v), 4), trade_date=trade_date,
-                               note=note)
+                    DbEvidence(
+                        table="stock_stk_factor_pro",
+                        field=fld,
+                        value=round(float(v), 4),
+                        trade_date=trade_date,
+                        note=note,
+                    )
                 )
         score = float(gain or 0.0)
 
@@ -88,26 +107,39 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
         dist = row.get("dist_ma5_pct")
         if dist is not None:
             evidence.append(
-                DbEvidence(table="stock_stk_factor_pro", field="dist_ma5_pct",
-                           value=round(float(dist), 6), trade_date=trade_date,
-                           note="收盘价相对 5 日均线偏离")
+                DbEvidence(
+                    table="stock_stk_factor_pro",
+                    field="dist_ma5_pct",
+                    value=round(float(dist), 6),
+                    trade_date=trade_date,
+                    note="收盘价相对 5 日均线偏离",
+                )
             )
         for fld in ("t1_long_lower_shadow", "t1_gap_up_recover"):
             if row.get(fld) is not None:
                 evidence.append(
-                    DbEvidence(table="stock_stk_factor_pro", field=fld,
-                               value=bool(row[fld]), trade_date=trade_date,
-                               note="T+1 形态标记")
+                    DbEvidence(
+                        table="stock_stk_factor_pro",
+                        field=fld,
+                        value=bool(row[fld]),
+                        trade_date=trade_date,
+                        note="T+1 形态标记",
+                    )
                 )
         for fld in ("limit_up_t0", "broken_t1"):
             if row.get(fld) is not None:
                 evidence.append(
-                    DbEvidence(table="stock_limit_list_ths", field=fld,
-                               value=bool(row[fld]), trade_date=trade_date,
-                               note="涨停池时间轴标记（T+0 涨停 / T+1 断板）")
+                    DbEvidence(
+                        table="stock_limit_list_ths",
+                        field=fld,
+                        value=bool(row[fld]),
+                        trade_date=trade_date,
+                        note="涨停池时间轴标记（T+0 涨停 / T+1 断板）",
+                    )
                 )
-        hits.append(FilterHit(condition="T+0 涨停 且 T+1 未涨停（断板）",
-                              passed=True, observed=None))
+        hits.append(
+            FilterHit(condition="T+0 涨停 且 T+1 未涨停（断板）", passed=True, observed=None)
+        )
         score = 1.0 - abs(float(dist or 0.0))  # 越贴近 5 日线分越高
 
         # 题材主线：养家体系"只做主线"的落地。
@@ -119,9 +151,11 @@ def _build_candidate(row: dict, trade_date: dt.date, ctx_base: dict,
                 for f, v, note in info.as_evidence():
                     evidence.append(
                         DbEvidence(
-                            table="stock_limit_list_ths", field=f,
+                            table="stock_limit_list_ths",
+                            field=f,
                             value=(v if isinstance(v, (int, float)) else str(v)),
-                            trade_date=trade_date, note=note,
+                            trade_date=trade_date,
+                            note=note,
                         )
                     )
                 if info.is_mainline:
@@ -181,7 +215,7 @@ def run_daily_signal(
     if use_llm:
         from qr.llm.client import LlmClient
 
-        llm = LlmClient(budget=budget)
+        llm = LlmClient(budget=budget, cache_enabled=write)
 
     with sc.connect() as con:
         trade_date = sc.latest_trade_date(con, as_of)
@@ -283,13 +317,16 @@ def run_daily_signal(
     return report
 
 
-def render_markdown(report: RunReport, pools_by_agent: dict[str, list[Candidate]],
-                    stats=None) -> str:
+def render_markdown(
+    report: RunReport, pools_by_agent: dict[str, list[Candidate]], stats=None
+) -> str:
     """落到本地 Markdown。不含任何交易指令，只陈述观察与依据。"""
     llm_line = f"- LLM 调用: {report.budget.used_llm_calls} / 上限 {report.budget.max_llm_calls}"
     if stats is not None:
-        llm_line += (f"（实际请求 {stats.calls} 次，缓存命中 {stats.cache_hits} 次，"
-                     f"{stats.tokens} tokens，{stats.seconds:.1f}s）")
+        llm_line += (
+            f"（实际请求 {stats.calls} 次，缓存命中 {stats.cache_hits} 次，"
+            f"{stats.tokens} tokens，{stats.seconds:.1f}s）"
+        )
     lines = [
         f"# 每日信号 {report.trade_date}",
         "",

@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import sqlite3
 
 import pytest
 
@@ -155,9 +156,18 @@ def test_worker_binding_prompt_and_safe_memory(tmp_path):
             BuffettInvestor(tools=InvestorTools(definition(), DAY, store, clock=lambda: NOW))
 
 
-def test_cli_dry_run_is_single_json_and_creates_nothing(tmp_path, capsys):
+def test_cli_dry_run_is_single_json_and_creates_nothing(tmp_path, capsys, monkeypatch):
     from qr.cli import main
 
+    statements = []
+    connect = sqlite3.connect
+
+    def trace_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", trace_connect)
     missing = tmp_path / "missing" / "state.db"
     assert (
         main(
@@ -181,6 +191,7 @@ def test_cli_dry_run_is_single_json_and_creates_nothing(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["kind"] == "note"
     assert not missing.parent.exists()
+    assert not any(sql.lstrip().upper().startswith("CREATE") for sql in statements)
 
 
 def test_daily_binds_tools_after_date_resolution_and_validates_before_fetch(tmp_path, monkeypatch):

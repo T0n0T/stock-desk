@@ -51,7 +51,8 @@ class StateStore:
             or not path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
         ):
             raise ValueError("replay requires an explicit temporary store")
-        if read_only and path.exists():
+        self._missing = read_only and not path.exists()
+        if read_only and not self._missing:
             self.con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         else:
             if not read_only:
@@ -69,9 +70,9 @@ class StateStore:
                 )
                 if versions not in ([(1,)], [(2,)]):
                     raise ValueError("unsupported router state schema version")
-            elif not read_only or not path.exists():
+            elif not read_only:
                 self.con.executescript(SCHEMA)
-            else:
+            elif not self._missing:
                 raise ValueError("unsupported router state schema version")
             self.con.execute("PRAGMA foreign_keys=ON")
             if not read_only:
@@ -131,6 +132,8 @@ class StateStore:
         return added
 
     def snapshots(self, definition: InvestorDefinition, as_of: date) -> list[PerformanceSnapshot]:
+        if self._missing:
+            return []
         rows = self.con.execute(
             "SELECT payload FROM snapshots WHERE investor=? AND account=? AND version=? "
             "AND source='paper' AND day<=? ORDER BY day",
@@ -139,6 +142,8 @@ class StateStore:
         return [PerformanceSnapshot.model_validate_json(r[0]) for r in rows]
 
     def requests(self, definition: InvestorDefinition, as_of: date) -> list[OptimizationRequest]:
+        if self._missing:
+            return []
         rows = self.con.execute(
             "SELECT r.payload, p.day, p.payload FROM requests r "
             "LEFT JOIN proposals p ON r.id=p.request_id "
@@ -158,6 +163,8 @@ class StateStore:
         return result
 
     def request(self, request_id: str) -> OptimizationRequest:
+        if self._missing:
+            raise ValueError(f"unknown optimization request: {request_id}")
         row = self.con.execute("SELECT payload FROM requests WHERE id=?", (request_id,)).fetchone()
         if not row:
             raise ValueError(f"unknown optimization request: {request_id}")
