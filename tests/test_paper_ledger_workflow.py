@@ -18,7 +18,7 @@ CODE = "000001.SZ"
 FIRST = dt.date(2026, 11, 24)
 SECOND = dt.date(2026, 11, 25)
 THIRD = dt.date(2026, 11, 26)
-INVESTOR = "weak_to_strong"
+INVESTOR = "yangjia"
 
 
 def _now(day):
@@ -30,11 +30,8 @@ def _run(day):
         {
             "mkt_phase": "launch",
             "theme_is_mainline": "true",
-            "limit_up_t0": "true",
-            "broken_t1": "true",
-            "t0_date": "2026-11-20",
-            "t1_date": "2026-11-23",
-            "t2_date": str(FIRST),
+            "board_height": 2,
+            "recent_lu_count": 2,
             "dist_ma5_pct": 0.01,
         }
         if day == FIRST

@@ -335,7 +335,7 @@ def test_cli_offline_report_import_prompt_and_answer(tmp_path, capsys):
     files = list(output_dir.glob("*.json"))
     assert len(files) == 1
     content = json.loads(files[0].read_text())
-    assert len(content["investors"]) == 2
+    assert len(content["investors"]) == 3
     req = content["investors"][0]["requests"][0]
     assert main(["review-prompt", req["request_id"], "--state-db", str(state_path)]) == 0
     assert req["request_id"] in capsys.readouterr().out

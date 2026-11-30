@@ -25,6 +25,8 @@ import os
 import warnings
 from dataclasses import dataclass, field
 
+from qr.contracts import SourceObservation, SourceStatus
+
 warnings.filterwarnings("ignore")
 
 MAX_ROWS_PER_SOURCE = 30
@@ -91,12 +93,50 @@ class SentimentBundle:
     items: list[NewsItem] = field(default_factory=list)
     #: 取数失败的源，必须如实报告，不许当成"没消息"
     failed_sources: list[str] = field(default_factory=list)
+    #: 逐源诊断记录（区分无数据 / 时点过滤空 / 权限或网络失败）
+    observations: list[SourceObservation] = field(default_factory=list)
 
     def by_kind(self) -> dict[str, list[NewsItem]]:
         out: dict[str, list[NewsItem]] = {}
         for it in self.items:
             out.setdefault(it.kind, []).append(it)
         return out
+
+
+def _classify_err(exc: Exception) -> SourceStatus:
+    text = str(exc).lower()
+    if "权限" in text or "积分" in text or "permission" in text or "token" in text:
+        return "permission_denied"
+    if "timeout" in text or "timed out" in text:
+        return "timeout"
+    return "network_failed"
+
+
+def _record_obs(
+    bundle: SentimentBundle,
+    source: str,
+    *,
+    as_of: dt.date,
+    raw_count: int,
+    item_count: int,
+    detail: str | None = None,
+) -> None:
+    if item_count > 0:
+        status: SourceStatus = "success_nonempty"
+    elif raw_count > 0:
+        status = "date_filtered_empty"
+    else:
+        status = "success_empty"
+    bundle.observations.append(
+        SourceObservation(
+            source=source,
+            status=status,
+            item_count=item_count,
+            raw_count=raw_count,
+            as_of=as_of,
+            detail=detail,
+        )
+    )
 
 
 def collect(
@@ -114,7 +154,9 @@ def collect(
     # 1. 公告（一手）
     try:
         df = pro.anns_d(ts_code=ts_code, start_date=_d(start), end_date=_d(as_of))
-        for r in df.head(MAX_ROWS_PER_SOURCE).to_dict("records"):
+        rows = df.head(MAX_ROWS_PER_SOURCE).to_dict("records")
+        kept = 0
+        for r in rows:
             ad = str(r.get("ann_date") or "")
             try:
                 day = dt.datetime.strptime(ad, "%Y%m%d").date()
@@ -132,8 +174,25 @@ def collect(
                     weight=1,
                 )
             )
-    except Exception:
+            kept += 1
+        _record_obs(
+            bundle,
+            "tushare.anns_d",
+            as_of=as_of,
+            raw_count=len(rows),
+            item_count=kept,
+            detail="仅返回标题与PDF链接；如需正文请调用 parse_announcement_pdf" if kept else None,
+        )
+    except Exception as exc:
         bundle.failed_sources.append("anns_d")
+        bundle.observations.append(
+            SourceObservation(
+                source="tushare.anns_d",
+                status=_classify_err(exc),
+                as_of=as_of,
+                detail=str(exc)[:180],
+            )
+        )
 
     # 2. 互动易（一手，公司亲口回答）
     for suffix, api in (("SH", "irm_qa_sh"), ("SZ", "irm_qa_sz")):
@@ -141,7 +200,9 @@ def collect(
             continue
         try:
             df = getattr(pro, api)(ts_code=ts_code, start_date=_d(start), end_date=_d(as_of))
-            for r in df.head(MAX_ROWS_PER_SOURCE).to_dict("records"):
+            rows = df.head(MAX_ROWS_PER_SOURCE).to_dict("records")
+            kept = 0
+            for r in rows:
                 td = str(r.get("trade_date") or "")
                 try:
                     day = dt.datetime.strptime(td, "%Y%m%d").date()
@@ -161,13 +222,31 @@ def collect(
                         weight=1,
                     )
                 )
-        except Exception:
+                kept += 1
+            _record_obs(
+                bundle,
+                f"tushare.{api}",
+                as_of=as_of,
+                raw_count=len(rows),
+                item_count=kept,
+            )
+        except Exception as exc:
             bundle.failed_sources.append(api)
+            bundle.observations.append(
+                SourceObservation(
+                    source=f"tushare.{api}",
+                    status=_classify_err(exc),
+                    as_of=as_of,
+                    detail=str(exc)[:180],
+                )
+            )
 
     # 3. 研报（二手，卖方观点）
     try:
         df = pro.research_report(ts_code=ts_code, start_date=_d(start), end_date=_d(as_of))
-        for r in df.head(MAX_ROWS_PER_SOURCE).to_dict("records"):
+        rows = df.head(MAX_ROWS_PER_SOURCE).to_dict("records")
+        kept = 0
+        for r in rows:
             td = str(r.get("trade_date") or "")
             try:
                 day = dt.datetime.strptime(td, "%Y%m%d").date()
@@ -188,8 +267,25 @@ def collect(
                     weight=2,
                 )
             )
-    except Exception:
+            kept += 1
+        _record_obs(
+            bundle,
+            "tushare.research_report",
+            as_of=as_of,
+            raw_count=len(rows),
+            item_count=kept,
+            detail="卖方二手观点；如需正文可调用 parse_announcement_pdf" if kept else None,
+        )
+    except Exception as exc:
         bundle.failed_sources.append("research_report")
+        bundle.observations.append(
+            SourceObservation(
+                source="tushare.research_report",
+                status=_classify_err(exc),
+                as_of=as_of,
+                detail=str(exc)[:180],
+            )
+        )
 
     bundle.items.sort(key=lambda x: (x.weight, -x.day.toordinal()))
     return bundle

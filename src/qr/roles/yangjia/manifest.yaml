@@ -1,0 +1,45 @@
+name: yangjia
+kind: investor
+display_name: 炒股养家
+description: 情绪周期定仓位，涨停题材主线定标的，分歧买入龙头，一致卖出龙头。
+policy_id: yangjia
+strategy_version: '1'
+pool: yangjia_emotion_pool
+mode: persona
+factors:
+  - factor_id: mkt_phase
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 情绪周期决定环境与仓位：ebb(退潮)空仓不做，launch(启动)敢买龙头，diffuse(发酵)做主线前排，climax(高潮一致)禁止追高开仓/加仓，只做兑现或观察。
+  - factor_id: theme_is_mainline
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 属于近5日涨停资金合力主线题材或高辨识度连板龙头，不在主线/无辨识度的杂毛不做。
+  - factor_id: board_height
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 连板高度/空间龙辨识度，体现市场人气与赚钱效应核心。
+  - factor_id: recent_lu_count
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 近5日涨停次数，反映人气聚集与分歧转一致节奏。
+  - factor_id: dist_ma5_pct
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 距5日线偏离度（小数）；分歧承接须守住5日线附近，跌破过深扣分并作为退出底线。
+  - factor_id: pct_chg
+    factor_version: '1'
+    role: reference
+    interpretation: 当日涨跌幅（%），结合 leader_role 判断分歧承接还是加速一致。
+  - factor_id: mkt_limit_up_count
+    factor_version: '1'
+    role: reference
+    interpretation: 全市场涨停家数，辅助判断情绪冰点、启动与高潮广度。
+  - factor_id: mkt_max_board
+    factor_version: '1'
+    role: reference
+    interpretation: 全市场最高连板高度，辅助判断空间压制或打开。
+  - factor_id: turnover_rate
+    factor_version: '1'
+    role: reference
+    interpretation: 当日换手率，识别充分换手分歧龙头与无换手纯一字板。

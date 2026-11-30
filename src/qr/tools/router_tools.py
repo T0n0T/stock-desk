@@ -46,6 +46,15 @@ def _brief(brief):
         "key_points": [_clip(point, 160) for point in brief.key_points[:4]],
         "evidence": len(brief.db_evidence),
         "kb_claims": len(brief.kb_claims),
+        "source_observations": [
+            {
+                "source": obs.source,
+                "status": obs.status,
+                "item_count": obs.item_count,
+                "raw_count": obs.raw_count,
+            }
+            for obs in brief.source_observations
+        ],
         "degraded_reason": brief.degraded_reason,
     }
 

@@ -212,12 +212,22 @@ class InvestorTools:
             dry_run=dry_run,
         )
 
-    def watch(self, ts_code, watching, *, reason, idempotency_key, dry_run=False):
+    def watch(
+        self,
+        ts_code,
+        watching,
+        *,
+        reason,
+        idempotency_key,
+        source_refs=(),
+        dry_run=False,
+    ):
         payload = _Watch(watching=watching, reason=reason)
         return self._event(
             ts_code,
             "watch",
             payload.model_dump_json(),
+            source_refs=source_refs,
             idempotency_key=idempotency_key,
             dry_run=dry_run,
         )
@@ -561,10 +571,22 @@ def investor_tools(
             supersedes_id=supersedes_id,
         )
 
-    def watch(ts_code: str, watching: bool, reason: str, idempotency_key: str) -> ResearchEvent:
-        """Add or remove a symbol from your watchlist with a reason."""
+    def watch(
+        ts_code: str,
+        watching: bool,
+        reason: str,
+        idempotency_key: str,
+        source_refs: list[str] | None = None,
+    ) -> ResearchEvent:
+        """Add or remove a symbol from your watchlist with a reason and optional source refs."""
         _ensure_allowed(ts_code)
-        return bound.watch(ts_code, watching, reason=reason, idempotency_key=idempotency_key)
+        return bound.watch(
+            ts_code,
+            watching,
+            reason=reason,
+            source_refs=source_refs or (),
+            idempotency_key=idempotency_key,
+        )
 
     def review_thesis(ts_code: str, review: ThesisReview, idempotency_key: str) -> ResearchEvent:
         """Append a structured update to your investment thesis."""

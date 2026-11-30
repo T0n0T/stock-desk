@@ -52,7 +52,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 ## 投资人配置
 
 内置定义使用注册投资人、`strategy_version = "1"`、`mode = "persona"`，账户为
-`buffett-paper` 和 `weak_to_strong-paper`。策略规则修改后应显式升级版本，收益从新版本重新积累。
+`buffett-paper`、`yangjia-paper` 和 `zuoshou-paper`。策略规则修改后应显式升级版本，收益从新版本重新积累。
 旧 RunReport 没有策略版本元数据；离线汇总使用传入定义的版本，无法从历史 JSON 自动推断版本。
 重放旧版本时必须提供当时的投资人定义，不能把当前定义当成历史版本证明。
 
@@ -78,11 +78,18 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
     "paused": false
   },
   {
-    "investor": "weak_to_strong",
-    "display_name": "炒股养家（弱转强）",
+    "investor": "yangjia",
+    "display_name": "炒股养家",
     "mode": "persona",
     "strategy_version": "1",
-    "account_id": "weak_to_strong-paper"
+    "account_id": "yangjia-paper"
+  },
+  {
+    "investor": "zuoshou",
+    "display_name": "作手新一",
+    "mode": "persona",
+    "strategy_version": "1",
+    "account_id": "zuoshou-paper"
   }
 ]
 ```

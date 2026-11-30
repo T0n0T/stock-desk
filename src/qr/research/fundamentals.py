@@ -35,8 +35,8 @@ from dataclasses import dataclass, field
 
 warnings.filterwarnings("ignore")
 
-#: 回看年数（覆盖 5 年 ROE 判定）
-LOOKBACK_YEARS = 6
+#: 回看年数（覆盖 10 年 ROE / 5 年累计 FCF 等去劣指标）
+LOOKBACK_YEARS = 11
 
 
 class FundamentalsError(RuntimeError):
@@ -83,14 +83,32 @@ class Fundamentals:
 
     ts_code: str
     as_of: dt.date
-    #: 按报告期倒序的年度记录（用于 5 年 ROE）
+    #: 按报告期倒序的年度记录（用于 5/10 年 ROE、毛利率、净利率、利息覆盖）
     annual: list[dict] = field(default_factory=list)
+    #: 按报告期倒序的年度现金流记录（用于 5 年累计 FCF 与 OCF/NI）
+    annual_cashflow: list[dict] = field(default_factory=list)
+    #: 按报告期倒序的年度利润表记录（用于 OCF/NI、EBIT/利息费用）
+    annual_income: list[dict] = field(default_factory=list)
     #: 最新一期（年报或季报）
     latest: dict | None = None
     #: 自由现金流（最新年度，元）
     fcf: float | None = None
+    #: 显式标注最新年报 FCF（与 fcf 同值，用于区分 TTM）
+    fcf_annual_latest: float | None = None
+    #: 滚动 TTM 自由现金流（仅当近 4 个季度均在 as_of 前公告且字段齐全时产出，元）
+    fcf_ttm: float | None = None
+    #: 滚动 TTM 自由现金流收益率 = fcf_ttm / 总市值（百分比）
+    fcf_ttm_yield_pct: float | None = None
     operating_cash_flow: float | None = None
     capital_expenditure: float | None = None
+    #: 5 年累计自由现金流（元）
+    fcf_5y_sum: float | None = None
+    #: 5 年经营现金流/净利润均值
+    ocf_to_ni_5y: float | None = None
+    #: 3-5 年归母净利润复合增速（百分比，如 12.5 表示 12.5%）
+    ni_cagr_pct: float | None = None
+    #: 利息覆盖倍数（EBIT / 利息费用）
+    interest_coverage: float | None = None
     #: 连续分红年数（年报口径，严格连续已完成年度）
     dividend_years: int = 0
     implemented_years: tuple[int, ...] = ()
@@ -98,7 +116,13 @@ class Fundamentals:
     pe_ttm: float | None = None
     pe_quantile_5y: float | None = None
     pb: float | None = None
+    pb_quantile_5y: float | None = None
     dv_ttm: float | None = None
+    total_mv_wan: float | None = None
+    #: 自由现金流收益率 = FCF / 总市值（百分比，如 5.2 表示 5.2%）
+    fcf_yield_pct: float | None = None
+    #: PEG = PE_TTM / ni_cagr_pct（仅当 PE > 0 且 ni_cagr_pct > 0）
+    peg: float | None = None
     #: 取数失败的表
     failed: list[str] = field(default_factory=list)
 
@@ -158,13 +182,50 @@ def _announced(rows: list[dict], as_of: dt.date) -> list[dict]:
     return out
 
 
+def _compute_fcf_ttm(rows: list[dict]) -> float | None:
+    """从已公告的累计现金流报表推导滚动 TTM 自由现金流（元）。
+
+    A 股现金流量表按年初至今累计披露（0331/0630/0930/1231）：
+    - 若最新一期为年报（YYYY1231），直接等于该期 FCF；
+    - 否则（如 YYYY0930），需同时具备本期累计、上年年报（(YYYY-1)1231）与上年同期累计（(YYYY-1)MMDD），
+      使用 ``TTM = 本期累计 + 上年年报 - 上年同期累计``；任一缺失则保守返回 None。
+    """
+    by_period: dict[str, tuple[float, float]] = {}
+    ordered = sorted(
+        rows, key=lambda r: (str(r.get("end_date") or ""), str(r.get("ann_date") or ""))
+    )
+    for r in ordered:
+        ed = str(r.get("end_date") or "")
+        if len(ed) != 8 or not ed.isdigit():
+            continue
+        ocf = _num(r.get("n_cashflow_act"))
+        capex = _num(r.get("c_pay_acq_const_fiolta"))
+        if ocf is not None and capex is not None:
+            by_period[ed] = (ocf, capex)
+    if not by_period:
+        return None
+    latest_ed = max(by_period)
+    ocf_cur, capex_cur = by_period[latest_ed]
+    fcf_cur = ocf_cur - capex_cur
+    if latest_ed.endswith("1231"):
+        return fcf_cur
+    prev_year = int(latest_ed[:4]) - 1
+    prev_annual_key = f"{prev_year}1231"
+    prev_same_key = f"{prev_year}{latest_ed[4:]}"
+    if prev_annual_key not in by_period or prev_same_key not in by_period:
+        return None
+    fcf_prev_annual = by_period[prev_annual_key][0] - by_period[prev_annual_key][1]
+    fcf_prev_same = by_period[prev_same_key][0] - by_period[prev_same_key][1]
+    return fcf_cur + fcf_prev_annual - fcf_prev_same
+
+
 def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
     """取该股 as_of 时点已公告的基本面。"""
     pro = _pro()
     start = dt.date(as_of.year - LOOKBACK_YEARS, 1, 1)
     f = Fundamentals(ts_code=ts_code, as_of=as_of)
 
-    # 1. 财务指标（ROE / 净利率 / 资产负债率）
+    # 1. 财务指标（ROE / 净利率 / 毛利率 / 资产负债率 / 利息覆盖）
     try:
         df = pro.fina_indicator(
             ts_code=ts_code,
@@ -172,7 +233,8 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
             end_date=_d(as_of),
             fields=(
                 "ts_code,ann_date,end_date,roe,roe_waa,netprofit_margin,"
-                "debt_to_assets,grossprofit_margin,eps"
+                "debt_to_assets,grossprofit_margin,eps,ebit_of_gr,op_of_gr,"
+                "ebit,ebitda,ocf_to_opincome"
             ),
         )
         rows = _announced(_rows(df), as_of)
@@ -185,7 +247,7 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
     except Exception:
         f.failed.append("fina_indicator")
 
-    # 2. 自由现金流 = 经营现金流 - 购建固定资产等支出
+    # 2. 自由现金流 = 经营现金流 - 购建固定资产等支出（保留近 5 年年报用于累计 FCF）
     try:
         df = pro.cashflow(
             ts_code=ts_code,
@@ -195,15 +257,81 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
         )
         rows = _announced(_rows(df), as_of)
         annual = [r for r in rows if str(r.get("end_date", "")).endswith("1231")]
-        annual.sort(key=lambda r: str(r.get("end_date")), reverse=True)
-        if annual:
-            r = annual[0]
+        annual.sort(key=lambda r: (str(r.get("end_date")), str(r.get("ann_date"))))
+        f.annual_cashflow = list(reversed(list({r["end_date"]: r for r in annual}.values())))
+        if f.annual_cashflow:
+            r = f.annual_cashflow[0]
             f.operating_cash_flow = _num(r.get("n_cashflow_act"))
             f.capital_expenditure = _num(r.get("c_pay_acq_const_fiolta"))
             if f.operating_cash_flow is not None and f.capital_expenditure is not None:
                 f.fcf = f.operating_cash_flow - f.capital_expenditure
+                f.fcf_annual_latest = f.fcf
+            fcf_vals: list[float] = []
+            for item in f.annual_cashflow[:5]:
+                ocf = _num(item.get("n_cashflow_act"))
+                capex = _num(item.get("c_pay_acq_const_fiolta"))
+                if ocf is not None and capex is not None:
+                    fcf_vals.append(ocf - capex)
+            if fcf_vals:
+                f.fcf_5y_sum = sum(fcf_vals)
+        f.fcf_ttm = _compute_fcf_ttm(rows)
     except Exception:
         f.failed.append("cashflow")
+
+    # 2b. 利润表（用于 5 年 OCF/NI 均值与利息覆盖倍数）
+    try:
+        df = pro.income(
+            ts_code=ts_code,
+            start_date=_d(start),
+            end_date=_d(as_of),
+            fields="ts_code,ann_date,end_date,n_income_attr_p,ebit,int_exp,fin_exp",
+        )
+        rows = _announced(_rows(df), as_of)
+        annual = [r for r in rows if str(r.get("end_date", "")).endswith("1231")]
+        annual.sort(key=lambda r: (str(r.get("end_date")), str(r.get("ann_date"))))
+        f.annual_income = list(reversed(list({r["end_date"]: r for r in annual}.values())))
+        if f.annual_income:
+            ni_by_period = {
+                str(item["end_date"]): _num(item.get("n_income_attr_p"))
+                for item in f.annual_income[:5]
+            }
+            ratios: list[float] = []
+            for cf_item in f.annual_cashflow[:5]:
+                period = str(cf_item.get("end_date") or "")
+                ocf = _num(cf_item.get("n_cashflow_act"))
+                ni = ni_by_period.get(period)
+                if ocf is not None and ni is not None and ni > 0:
+                    ratios.append(ocf / ni)
+            if ratios:
+                f.ocf_to_ni_5y = sum(ratios) / len(ratios)
+            # 3-5 年归母净利润复合增速（用于 PEG，需首尾净利润均为正）
+            ni_series = [
+                (int(str(item["end_date"])[:4]), val)
+                for item in f.annual_income[:6]
+                if str(item.get("end_date") or "")[:4].isdigit()
+                and (val := _num(item.get("n_income_attr_p"))) is not None
+                and val > 0
+            ]
+            if len(ni_series) >= 4:
+                latest_yr, latest_ni = ni_series[0]
+                # 优先取 5 年窗口，不足则取可用最远年度（至少 3 年跨度）
+                base_yr, base_ni = ni_series[min(5, len(ni_series) - 1)]
+                span = latest_yr - base_yr
+                if span >= 3 and base_ni > 0 and latest_ni > 0:
+                    f.ni_cagr_pct = round(((latest_ni / base_ni) ** (1.0 / span) - 1.0) * 100.0, 2)
+            latest_inc = f.annual_income[0]
+            ebit = _num(latest_inc.get("ebit"))
+            if ebit is None and f.annual:
+                ebit = _num(f.annual[0].get("ebit"))
+            int_exp = _num(latest_inc.get("int_exp"))
+            if int_exp is None:
+                fin_exp = _num(latest_inc.get("fin_exp"))
+                if fin_exp is not None and fin_exp > 0:
+                    int_exp = fin_exp
+            if ebit is not None and int_exp is not None and int_exp > 0:
+                f.interest_coverage = ebit / int_exp
+    except Exception:
+        f.failed.append("income")
 
     # 3. 连续分红年数
     try:
@@ -237,13 +365,13 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
     except Exception:
         f.failed.append("dividend")
 
-    # 4. 估值（PE 5 年分位需要历史序列）
+    # 4. 估值（PE / PB / 股息率 / 总市值与 5 年 PB 分位）
     try:
         df = pro.daily_basic(
             ts_code=ts_code,
             start_date=_d(start),
             end_date=_d(as_of),
-            fields="ts_code,trade_date,pe_ttm,pb,dv_ttm",
+            fields="ts_code,trade_date,pe_ttm,pb,dv_ttm,total_mv",
         )
         rows = _rows(df)
         if rows:
@@ -251,8 +379,28 @@ def fetch(ts_code: str, as_of: dt.date) -> Fundamentals:
             f.pe_ttm = _num(rows[0].get("pe_ttm"))
             f.pb = _num(rows[0].get("pb"))
             f.dv_ttm = _num(rows[0].get("dv_ttm"))
+            f.total_mv_wan = _num(rows[0].get("total_mv"))
+            five_y_cut = _d(dt.date(as_of.year - 5, as_of.month, min(as_of.day, 28)))
+            pb_vals = [
+                v
+                for r in rows
+                if str(r.get("trade_date") or "") >= five_y_cut
+                and (v := _num(r.get("pb"))) is not None
+                and v > 0
+            ]
+            if f.pb is not None and f.pb > 0 and len(pb_vals) >= 60:
+                below_pb = sum(1 for v in pb_vals if v <= f.pb)
+                f.pb_quantile_5y = round(below_pb / len(pb_vals) * 100.0, 1)
     except Exception:
         f.failed.append("daily_basic")
+
+    if f.fcf is not None and f.total_mv_wan is not None and f.total_mv_wan > 0:
+        # f.fcf 单位为元，total_mv_wan 单位为万元（× 1e4 得元）
+        f.fcf_yield_pct = round(f.fcf / (f.total_mv_wan * 1e4) * 100.0, 2)
+    if f.fcf_ttm is not None and f.total_mv_wan is not None and f.total_mv_wan > 0:
+        f.fcf_ttm_yield_pct = round(f.fcf_ttm / (f.total_mv_wan * 1e4) * 100.0, 2)
+    if f.pe_ttm is not None and f.pe_ttm > 0 and f.ni_cagr_pct is not None and f.ni_cagr_pct > 0:
+        f.peg = round(f.pe_ttm / f.ni_cagr_pct, 2)
 
     return f
 
@@ -349,22 +497,47 @@ def evidence_for_prompt(
     out.append(("fund_roe_5y_pass", ok, f"ROE 五年门槛：{note}"))
 
     if f.fcf is not None:
-        out.append(("fund_fcf_yi", round(f.fcf / 1e8, 2), "自由现金流（亿元，最新年报）"))
+        out.append(("fund_fcf_yi", round(f.fcf / 1e8, 2), "自由现金流（亿元，最新年报口径）"))
+    if f.fcf_5y_sum is not None:
+        out.append(
+            (
+                "fund_fcf_5y_sum_yi",
+                round(f.fcf_5y_sum / 1e8, 2),
+                "5年累计自由现金流（亿元，年报口径）",
+            )
+        )
+    if f.fcf_ttm is not None:
+        out.append(
+            ("fund_fcf_ttm_yi", round(f.fcf_ttm / 1e8, 2), "自由现金流（亿元，滚动TTM口径）")
+        )
     out.append(("fund_dividend_years", f.dividend_years, "连续分红年数（年报口径）"))
 
-    if f.pe_ttm is not None:
-        pe = _num(f.pe_ttm)
-        if pe is not None:
-            if pe > 0:
-                out.append(("fund_pe_ttm", round(pe, 2), "市盈率 TTM"))
-            else:
-                out.append(
-                    ("fund_pe_ttm", "亏损（PE≤0）", "市盈率 TTM：为负说明当前亏损，PE 无估值意义")
-                )
+    latest_loss = False
+    if f.latest:
+        latest_eps = _num(f.latest.get("eps"))
+        latest_margin = _num(f.latest.get("netprofit_margin"))
+        latest_loss = (latest_eps is not None and latest_eps <= 0) or (
+            latest_margin is not None and latest_margin <= 0
+        )
+
+    current_pe = _num(f.pe_ttm)
+    pe_unavailable_for_loss = (current_pe is not None and current_pe <= 0) or (
+        current_pe is None and latest_loss
+    )
+    if current_pe is not None and current_pe > 0:
+        out.append(("fund_pe_ttm", round(current_pe, 2), "市盈率 TTM"))
+    elif pe_unavailable_for_loss:
+        out.append(
+            (
+                "fund_pe_ttm",
+                "亏损（PE 不适用）",
+                "最新已公告财务指标显示 EPS 或净利率非正，PE TTM 无估值意义",
+            )
+        )
     q = pe_quantile(ts_code, as_of)
     if q is not None:
         out.append(("fund_pe_quantile_5y", q, "PE 5 年分位（0=最便宜）"))
-    elif f.pe_ttm is not None and (_num(f.pe_ttm) or 0) <= 0:
+    elif pe_unavailable_for_loss:
         out.append(
             ("fund_pe_quantile_5y", "不适用", "当前亏损，PE 分位无意义，不要据此判断便宜或贵")
         )
@@ -372,10 +545,34 @@ def evidence_for_prompt(
         pb = _num(f.pb)
         if pb is not None:
             out.append(("fund_pb", round(pb, 2), "市净率"))
+    if f.pb_quantile_5y is not None:
+        out.append(("fund_pb_quantile_5y", round(f.pb_quantile_5y, 1), "PB 5 年分位（0=最便宜）"))
     if f.dv_ttm is not None:
         dv = _num(f.dv_ttm)
         if dv is not None:
             out.append(("fund_dv_ttm_pct", round(dv, 2), "股息率（%）"))
+    if f.total_mv_wan is not None:
+        out.append(("fund_total_mv_wan", round(f.total_mv_wan, 2), "总市值（万元）"))
+    if f.fcf_yield_pct is not None:
+        out.append(
+            (
+                "fund_fcf_yield_pct",
+                round(f.fcf_yield_pct, 2),
+                "自由现金流收益率 最新年报FCF/总市值（%）",
+            )
+        )
+    if f.fcf_ttm_yield_pct is not None:
+        out.append(
+            (
+                "fund_fcf_ttm_yield_pct",
+                round(f.fcf_ttm_yield_pct, 2),
+                "自由现金流收益率 滚动TTM_FCF/总市值（%）",
+            )
+        )
+    if f.ni_cagr_pct is not None:
+        out.append(("fund_ni_cagr_pct", round(f.ni_cagr_pct, 2), "3-5年归母净利润复合增速（%）"))
+    if f.peg is not None:
+        out.append(("fund_peg", round(f.peg, 2), "PEG（PE_TTM / 归母净利润复合增速）"))
 
     if f.failed:
         out.append(

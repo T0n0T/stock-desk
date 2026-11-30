@@ -84,7 +84,11 @@ class _CountingData:
 
     def sentiment(self, code):
         self.calls.append(("sentiment", code))
-        return {}, ()
+        return {}, (), ()
+
+    def microstructure(self, code, *, lookback_days=5):
+        self.calls.append(("microstructure", code, lookback_days))
+        return {}, (), ()
 
     def macro(self):
         self.calls.append("macro")
@@ -95,27 +99,32 @@ def test_read_only_tools_return_cached_results_without_refetching():
     from qr.tools.research_tools import research_tools
 
     data = _CountingData()
-    tools = research_tools(data, {"momentum"}, lambda *args, **kwargs: None, {})
-    environment, pool, quote, financials, sentiment, macro, _ = tools
+    tools = {
+        fn.__name__: fn
+        for fn in research_tools(data, {"quality_screen"}, lambda *args, **kwargs: None, {})
+    }
 
-    environment()
-    environment()
-    pool("momentum")
-    pool("momentum")
-    quote(CODE)
-    quote(CODE)
-    financials(CODE)
-    financials(CODE)
-    sentiment(CODE)
-    sentiment(CODE)
-    macro()
-    macro()
+    tools["market_environment"]()
+    tools["market_environment"]()
+    tools["candidate_pool"]("quality_screen")
+    tools["candidate_pool"]("quality_screen")
+    tools["stock_quote"](CODE)
+    tools["stock_quote"](CODE)
+    tools["stock_fundamentals"](CODE)
+    tools["stock_fundamentals"](CODE)
+    tools["stock_sentiment"](CODE)
+    tools["stock_sentiment"](CODE)
+    tools["stock_microstructure"](CODE)
+    tools["stock_microstructure"](CODE)
+    tools["macro_news"]()
+    tools["macro_news"]()
 
     assert data.calls == [
         "environment",
-        ("pool", "momentum"),
+        ("pool", "quality_screen"),
         ("quote", CODE),
         ("financials", CODE),
         ("sentiment", CODE),
+        ("microstructure", CODE, 5),
         "macro",
     ]

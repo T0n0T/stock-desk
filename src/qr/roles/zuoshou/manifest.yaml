@@ -1,0 +1,49 @@
+name: zuoshou
+kind: investor
+display_name: 作手新一
+description: 围绕涨停题材主线与高人气连板龙头，等待分歧断板后的多日弱转强反包确认。
+policy_id: zuoshou
+strategy_version: '1'
+pool: zuoshou_rebound_pool
+mode: persona
+factors:
+  - factor_id: mkt_phase
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 情绪周期决定环境是否允许弱转强接力；退潮期(ebb)禁止开仓，高潮期(climax)禁止加仓。
+  - factor_id: rebound_confirmed
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 多日弱转强反包确认：当日收盘价反包前期分歧断板阴线开盘价(break_open)且收阳走强。
+  - factor_id: recent_lu_count
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 近窗口涨停次数，>=2 次代表高辨识度人气基因（与主线命中二选一满足即可）。
+  - factor_id: theme_is_mainline
+    factor_version: '1'
+    role: hard_gate
+    interpretation: 命中近5日涨停资金合力主线题材（与高人气连板基因共同锚定核心标的）。
+  - factor_id: rebound_over_break_pct
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 收盘价越过前期分歧断板阴线开盘价的幅度（%），反映套牢盘解放与资金承接强度。
+  - factor_id: dist_ma5_pct
+    factor_version: '1'
+    role: weighted_score
+    interpretation: 距5日线偏离度（小数）；弱转强反包须站上5日线，跌破5日线或跌回break_open下方触发止损。
+  - factor_id: board_height
+    factor_version: '1'
+    role: reference
+    interpretation: 窗口内最高连板高度，辅助衡量市场记忆与股性。
+  - factor_id: pct_chg
+    factor_version: '1'
+    role: reference
+    interpretation: 当日涨跌幅（%），区分中阳反包与涨停反包力度。
+  - factor_id: turnover_rate
+    factor_version: '1'
+    role: reference
+    interpretation: 当日换手率，评估筹码充分换手与高位接力风险。
+  - factor_id: mkt_limit_up_count
+    factor_version: '1'
+    role: reference
+    interpretation: 全市场涨停家数，辅助判断情绪支撑。

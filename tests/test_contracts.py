@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 
 import pytest
 from pydantic import ValidationError
 
 from qr.contracts import (
+    DEFAULT_MAX_MODEL_CALLS,
     Budget,
     Candidate,
     DbEvidence,
@@ -16,6 +18,7 @@ from qr.contracts import (
     Security,
     Stance,
 )
+from qr.router.commands import register_commands
 
 
 def _cand(extra: dict | None = None) -> Candidate:
@@ -48,3 +51,19 @@ def test_empty_thesis_rejected():
 
 def test_budget_exhausted_forces_degraded():
     assert Budget(max_llm_calls=0).exhausted
+
+
+def test_default_model_call_budget_is_shared():
+    assert Budget().max_llm_calls == DEFAULT_MAX_MODEL_CALLS == 200
+
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    register_commands(commands)
+
+    args = parser.parse_args(["run-harness", "--date", "2026-11-27"])
+    assert args.max_model_calls is None
+
+    overridden = parser.parse_args(
+        ["run-harness", "--date", "2026-11-27", "--max-model-calls", "320"]
+    )
+    assert overridden.max_model_calls == 320

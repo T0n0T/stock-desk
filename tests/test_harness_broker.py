@@ -28,8 +28,8 @@ from qr.tools.investor_tools import InvestorTools
 
 NEXT = DAY + dt.timedelta(days=3)
 CODE = OTHER_CODE
-INVESTOR = "weak_to_strong"
-SCOPE = InvestorScope(investor=INVESTOR, account_id="weak_to_strong-paper", strategy_version="1")
+INVESTOR = "yangjia"
+SCOPE = InvestorScope(investor=INVESTOR, account_id="yangjia-paper", strategy_version="1")
 BAR = MarketBar(open="9", low="8", high="11", close="10", volume=1000)
 
 
@@ -38,21 +38,17 @@ class BrokerResearch:
         self.as_of = day
 
     def candidates(self, pool):
-        assert pool == "broken_limit_up"
-        sessions = [str(self.as_of - dt.timedelta(days=offset)) for offset in (2, 1, 0)]
+        assert pool == "yangjia_emotion_pool"
         fields = {
             "mkt_phase": "launch",
             "theme_is_mainline": True,
-            "limit_up_t0": True,
-            "broken_t1": True,
+            "board_height": 3,
+            "recent_lu_count": 2,
+            "pct_chg": 5.8,
             "dist_ma5_pct": 0.01,
-            "t0_date": sessions[0],
-            "t1_date": sessions[1],
-            "t2_date": sessions[2],
-            "trading_sessions": json.dumps(sessions),
         }
         evidence = tuple(
-            DbEvidence(table="stock_limit_list_ths", field=key, value=value, trade_date=self.as_of)
+            DbEvidence(table="stock_stk_factor_pro", field=key, value=value, trade_date=self.as_of)
             for key, value in fields.items()
         )
         return {CODE: (CODE, evidence, (FilterHit(condition="sample", passed=True),))}
@@ -76,9 +72,9 @@ class BrokerScriptedModel(ScriptedModel):
                 calls = [call("task", subagent_type=INVESTOR, description="完成当日研究")]
         elif "candidate_pool" in qr_tools:
             if not last:
-                calls = [call("candidate_pool", pool="broken_limit_up")]
+                calls = [call("candidate_pool", pool="yangjia_emotion_pool")]
             elif last.name == "candidate_pool":
-                calls = [call("save_analysis", ts_code=CODE, summary="弱转强研究")]
+                calls = [call("save_analysis", ts_code=CODE, summary="养家主线研究")]
         elif "assigned_research" in qr_tools:
             if not last:
                 calls = [call("state")]

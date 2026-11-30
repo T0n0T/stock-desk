@@ -48,17 +48,65 @@ class EvidenceKind(str, Enum):
     FILTER = "filter"  # 筛选条件命中
 
 
+class EvidenceTier(str, Enum):
+    """信息可信度层级：一手 > 二手 > 三手。"""
+
+    PRIMARY = "primary"  # 公司公告 / 互动易 / 交易所 / 财报 / 行情微观结构
+    SECONDARY = "secondary"  # 卖方研报 / 机构分析
+    TERTIARY = "tertiary"  # 媒体新闻 / 网络搜索
+
+
+SourceStatus = Literal[
+    "success_nonempty",
+    "success_empty",
+    "date_filtered_empty",
+    "not_requested",
+    "permission_denied",
+    "network_failed",
+    "parse_failed",
+    "timeout",
+    "unavailable",
+]
+
+
+class SourceObservation(Frozen):
+    """逐数据源的可观测诊断记录，区分“无数据”“时点过滤空”“失败/超时/无权限”。"""
+
+    source: str = Field(
+        min_length=1, description="数据源标识，如 tushare.anns_d / pdf_parser / deepseek_search"
+    )
+    status: SourceStatus = Field(description="抓取/解析状态")
+    item_count: int = Field(default=0, ge=0, description="通过时点过滤的有效条数")
+    raw_count: int = Field(default=0, ge=0, description="过滤前原始返回条数")
+    as_of: Date | None = Field(default=None, description="业务截止日期")
+    detail: str | None = Field(default=None, description="补充说明或错误摘要")
+
+
+class EvidenceSource(Frozen):
+    """外部/文档证据的溯源元信息。"""
+
+    source_id: str = Field(min_length=1, description="来源唯一标识，如 url 哈希或文档 ID")
+    url: str | None = Field(default=None, description="原始链接")
+    title: str | None = Field(default=None, description="文档/网页标题")
+    published_at: Date | None = Field(default=None, description="核验后的发布日期")
+    tier: EvidenceTier = Field(default=EvidenceTier.TERTIARY, description="可信度层级")
+    content_hash: str | None = Field(default=None, description="内容摘要哈希")
+
+
 # ─────────────────────────── 信息边界 ───────────────────────────
 
 
 class DbEvidence(Frozen):
-    """一条来自数据库的可验证事实。必须带表名与查询口径。"""
+    """一条来自数据库或宿主已校验数据源的可验证事实。必须带表名与查询口径。"""
 
     table: str = Field(description="来源表，如 stock_stk_factor_pro")
     field: str = Field(description="字段名，如 close_qfq")
     value: float | str | None = Field(description="取到的值")
     trade_date: Date = Field(description="数据所属交易日")
     note: str | None = Field(default=None, description="口径说明，如复权方式")
+    source_refs: tuple[str, ...] = Field(default=(), description="关联外部/文档来源引用")
+    published_at: Date | None = Field(default=None, description="外部证据核验发布日期")
+    source_tier: EvidenceTier | None = Field(default=None, description="可信度层级")
 
 
 class KbClaim(Frozen):
@@ -112,7 +160,7 @@ class Decision(Frozen):
     """决策层单个投资人对单个标的的结论。"""
 
     schema_version: int = SCHEMA_VERSION
-    agent: str = Field(description="投资人标识，如 buffett / weak_to_strong")
+    agent: str = Field(description="投资人标识，如 buffett / yangjia / zuoshou")
     ts_code: str
     trade_date: Date
     stance: Stance
@@ -146,6 +194,12 @@ class AnalysisBrief(Frozen):
     key_points: tuple[str, ...] = Field(default=())
     db_evidence: tuple[DbEvidence, ...] = Field(default=())
     kb_claims: tuple[KbClaim, ...] = Field(default=())
+    source_observations: tuple[SourceObservation, ...] = Field(
+        default=(), description="逐数据源抓取与解析诊断"
+    )
+    evidence_sources: tuple[EvidenceSource, ...] = Field(
+        default=(), description="本次研究引用的文档/搜索来源元数据"
+    )
     llm_called: bool
     degraded_reason: str | None = None
 
@@ -167,10 +221,13 @@ class JobStatus(str, Enum):
     DEGRADED = "degraded"  # 完成但降级（如 LLM 未调用）
 
 
+DEFAULT_MAX_MODEL_CALLS = 200
+
+
 class Budget(Frozen):
     """LLM 成本闸门。超限必须降级并标记，不得静默假装分析过。"""
 
-    max_llm_calls: int = Field(default=200, ge=0)
+    max_llm_calls: int = Field(default=DEFAULT_MAX_MODEL_CALLS, ge=0)
     max_cost_usd: float = Field(default=2.0, ge=0)
     used_llm_calls: int = Field(default=0, ge=0)
     used_cost_usd: float = Field(default=0.0, ge=0)

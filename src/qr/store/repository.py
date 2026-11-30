@@ -10,9 +10,9 @@ import datetime as dt
 from collections.abc import Callable
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, model_serializer, model_validator
 
-from qr.contracts import RunReport
+from qr.contracts import RunReport, SourceObservation
 from qr.investor.models import (
     AccountContext,
     ActionAudit,
@@ -53,11 +53,19 @@ class EvidencePackage(Frozen):
     ts_code: Text
     context: PolicyContext
     source_refs: tuple[Text, ...] = Field(min_length=1)
+    source_observations: tuple[SourceObservation, ...] = ()
     business_date: dt.date
     available_on: dt.date
     recorded_at: dt.datetime
     content_hash: Identifier
     purpose: Literal["source", "action_input"] = "source"
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        payload = handler(self)
+        if not self.source_observations:
+            payload.pop("source_observations", None)
+        return payload
 
     @model_validator(mode="after")
     def consistent(self):
@@ -328,6 +336,7 @@ class InvestorRepository:
         *,
         source_refs,
         idempotency_key: str,
+        source_observations: tuple[SourceObservation, ...] = (),
         available_on=None,
         clock: Callable[[], dt.datetime] = utc_now,
         dry_run=False,
@@ -350,12 +359,15 @@ class InvestorRepository:
             raise ValueError("package availability precedes contained evidence")
         if context.account.as_of and context.account.as_of > availability:
             raise ValueError("account view is from the future")
+        observations = tuple(source_observations)
         request = {
             "context": context,
             "ts_code": ts_code,
             "source_refs": tuple(source_refs),
             "available_on": availability,
         }
+        if observations:
+            request["source_observations"] = observations
         with self.store.transaction(write=not dry_run):
             old = self.existing("evidence_packages", context.scope, idempotency_key, request)
             if old:
@@ -366,6 +378,7 @@ class InvestorRepository:
                 ts_code=ts_code,
                 context=context,
                 source_refs=tuple(source_refs),
+                source_observations=observations,
                 business_date=context.as_of,
                 available_on=availability,
                 recorded_at=clock(),

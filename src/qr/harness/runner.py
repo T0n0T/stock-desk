@@ -18,7 +18,7 @@ from openai import OpenAIError
 from qr.broker.models import MarketBar, TimeInForce
 from qr.broker.service import PaperBroker
 from qr.broker.store import BrokerStore
-from qr.contracts import Budget, Decision, JobKind, JobStatus, RunReport
+from qr.contracts import DEFAULT_MAX_MODEL_CALLS, Budget, Decision, JobKind, JobStatus, RunReport
 from qr.factors.builtin import DEFAULT_REGISTRY
 from qr.factors.models import FactorBundle, FactorCitation, FactorContext
 from qr.harness.factory import CallBudget, compile_role
@@ -129,6 +129,7 @@ class _Run:
                     brief.ts_code,
                     source_refs=(run_ref,),
                     idempotency_key=f"brief:{self.run_id}:{brief.ts_code}",
+                    source_observations=brief.source_observations,
                     clock=self.clock,
                     available_on=self.clock().date(),
                 )
@@ -218,6 +219,10 @@ class _Run:
                 "run_ref": f"run:{self.run_id}",
                 "package": f"evidence:{package_id}",
                 "factor_sheet": self._factor_sheet_for(scope, code),
+                "source_observations": [
+                    obs.model_dump(mode="json") for obs in brief.source_observations
+                ],
+                "evidence_sources": [src.model_dump(mode="json") for src in brief.evidence_sources],
             }
             for code, (brief, hits, package_id) in self.assigned.get(scope, {}).items()
         }
@@ -437,7 +442,7 @@ def run_harness(
     research_data=None,
     temporary_replay: bool = False,
     clock=market_now,
-    max_model_calls: int = 80,
+    max_model_calls: int | None = None,
     top_n: int = 10,
     settle_paper: Callable[[PaperLedger, RouterReport], None] | None = None,
     broker_db: Path | None = None,
@@ -449,7 +454,11 @@ def run_harness(
     expire_broker_orders: bool = False,
 ):
     """Run the daily workflow with opt-in broker matching and host order submission."""
-    if mode not in ("daily", "review") or max_model_calls < 1 or top_n < 1:
+    if (
+        mode not in ("daily", "review")
+        or (max_model_calls is not None and max_model_calls < 1)
+        or top_n < 1
+    ):
         raise ValueError("invalid harness mode, budget or pool limit")
     today = clock().date()
     if as_of > today or (as_of < today and not (dry_run or temporary_replay)):
@@ -467,6 +476,9 @@ def run_harness(
     selected = list(dict.fromkeys(investors)) if investors else list(definitions)
     if unknown := set(selected) - definitions.keys():
         raise ValueError(f"unknown investor: {', '.join(sorted(unknown))}")
+    if max_model_calls is None:
+        estimated_calls = 30 + 8 * top_n * len(selected) if mode == "daily" else 0
+        max_model_calls = max(DEFAULT_MAX_MODEL_CALLS, estimated_calls)
     data = research_data if research_data is not None else ResearchData(as_of, top_n)
     if data.as_of != as_of:
         raise ValueError("research data date does not match harness date")
@@ -506,7 +518,8 @@ def run_harness(
                     settle_paper(PaperLedger(store), report)
         run.review()
         summary = run.phase(
-            "summary", "读取 report_summary 并概括已记录的判断、审计、净值和复盘状态。"
+            "summary",
+            "读取 report_summary 并概括已记录的判断、审计、净值和复盘状态。",
         )
         return run.report(persist=True).model_copy(
             update={"preview": dry_run, "router_summary": summary}

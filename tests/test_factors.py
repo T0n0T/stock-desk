@@ -33,7 +33,7 @@ def test_default_registry_and_role_factor_bindings_are_valid():
     roles = load_roles()
     specs = DEFAULT_REGISTRY.list_specs()
     assert len(specs) >= 18
-    for name in ("buffett", "weak_to_strong"):
+    for name in ("buffett", "yangjia", "zuoshou"):
         role = roles[name]
         assert role.factors, f"{name} should declare strategy factor bindings"
         for binding in role.factors:
@@ -45,15 +45,16 @@ def test_factor_bundle_validates_citations_and_rejects_fabrication():
     evidence = (
         DbEvidence(table="stock_limit_list_ths", field="mkt_phase", value="launch", trade_date=day),
         DbEvidence(
-            table="stock_limit_list_ths", field="theme_is_mainline", value=True, trade_date=day
+            table="stock_stk_factor_pro", field="theme_is_mainline", value=True, trade_date=day
         ),
-        DbEvidence(table="stock_limit_list_ths", field="limit_up_t0", value=True, trade_date=day),
-        DbEvidence(table="stock_limit_list_ths", field="broken_t1", value=True, trade_date=day),
+        DbEvidence(table="stock_stk_factor_pro", field="pct_chg", value=6.2, trade_date=day),
+        DbEvidence(table="stock_stk_factor_pro", field="board_height", value=3, trade_date=day),
+        DbEvidence(table="stock_stk_factor_pro", field="recent_lu_count", value=2, trade_date=day),
         DbEvidence(
             table="stock_stk_factor_pro", field="dist_ma5_pct", value=-0.025, trade_date=day
         ),
     )
-    role = load_roles()["weak_to_strong"]
+    role = load_roles()["yangjia"]
     bundle = DEFAULT_REGISTRY.compute_bundle(
         role.factors, FactorContext(evidence=evidence), "000001.SZ", day
     )
@@ -74,25 +75,19 @@ def test_factor_bundle_validates_citations_and_rejects_fabrication():
             factor_id="mkt_phase",
             observed_value="launch",
             stance_impact="support",
-            explanation="情绪周期处于启动阶段，允许观察弱转强龙头。",
+            explanation="情绪周期处于启动阶段，允许观察主线龙头。",
         ),
         FactorCitation(
             factor_id="theme_is_mainline",
             observed_value=True,
             stance_impact="support",
-            explanation="命中当日资金合力主线题材。",
+            explanation="所属行业横截面排名前 5 且宽度 >= 55%，命中热门主线。",
         ),
         FactorCitation(
-            factor_id="limit_up_t0",
-            observed_value=True,
+            factor_id="pct_chg",
+            observed_value=6.2,
             stance_impact="support",
-            explanation="T+0 涨停满足前置时间轴。",
-        ),
-        FactorCitation(
-            factor_id="broken_t1",
-            observed_value=True,
-            stance_impact="support",
-            explanation="T+1 断板，T+2 进入观察日。",
+            explanation="当日涨幅 6.2% 命中强势模式且未触及 9.5% 高潮否决线。",
         ),
         FactorCitation(
             factor_id="dist_ma5_pct",
@@ -138,7 +133,7 @@ def test_factor_bundle_validates_citations_and_rejects_fabrication():
 
     # Uncovered hard_gate factors are reported
     uncovered_partial = bundle.validate_citations((good_citations[0],))
-    assert set(uncovered_partial) == {"theme_is_mainline", "limit_up_t0", "broken_t1"}
+    assert set(uncovered_partial) == {"theme_is_mainline"}
 
 
 def test_factor_evaluator_computes_rank_ic_and_quantiles():

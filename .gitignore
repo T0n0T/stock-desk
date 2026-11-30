@@ -10,11 +10,16 @@ wheels/
 .venv
 
 # 运行时产物
+data/archive/
 data/runs/
 data/reports/
 data/router_state.sqlite3*
 data/broker_state.sqlite3*
 data/*.parquet
+
+# 本地密钥与环境变量
+.env
+.env.local
 
 # 投资记忆与 LLM 缓存（运行时数据）
 data/memory/
@@ -22,6 +27,7 @@ data/llm_cache.sqlite
 
 # 财报缓存（运行时）
 data/fin_cache/
+data/doc_cache/
 
 # 回测产物
 data/backtests/

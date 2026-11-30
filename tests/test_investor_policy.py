@@ -98,16 +98,12 @@ def buffett_context(**changes):
     return context(*(fact(k, v) for k, v in values.items()))
 
 
-def weak_context(*, has_position=False, paused=False, **values):
+def yangjia_context(*, has_position=False, paused=False, **values):
     defaults = {
         "mkt_phase": "launch",
         "theme_is_mainline": True,
-        "limit_up_t0": True,
-        "broken_t1": True,
-        "t0_date": DAY - dt.timedelta(days=2),
-        "t1_date": DAY - dt.timedelta(days=1),
-        "t2_date": DAY,
-        "trading_sessions": [DAY - dt.timedelta(days=2), DAY - dt.timedelta(days=1), DAY],
+        "board_height": 3,
+        "recent_lu_count": 2,
         "dist_ma5_pct": 0.01,
         "conviction": 50,
         "stance": "neutral",
@@ -115,7 +111,29 @@ def weak_context(*, has_position=False, paused=False, **values):
     defaults.update(values)
     return context(
         *(fact(k, v) for k, v in defaults.items()),
-        investor="weak_to_strong",
+        investor="yangjia",
+        has_position=has_position,
+        paused=paused,
+    )
+
+
+def zuoshou_context(*, has_position=False, paused=False, **values):
+    defaults = {
+        "mkt_phase": "diffuse",
+        "theme_is_mainline": True,
+        "recent_lu_count": 2,
+        "rebound_confirmed": True,
+        "break_date": (DAY - dt.timedelta(days=2)).isoformat(),
+        "break_open": 17.58,
+        "close_qfq": 17.92,
+        "dist_ma5_pct": 0.02,
+        "conviction": 50,
+        "stance": "neutral",
+    }
+    defaults.update(values)
+    return context(
+        *(fact(k, v) for k, v in defaults.items()),
+        investor="zuoshou",
         has_position=has_position,
         paused=paused,
     )
@@ -209,7 +227,54 @@ def test_pe_requires_positive_current_value_and_five_year_basis(pe, quantile, ye
     check = evaluate(
         buffett_context(current_pe=pe, pe_quantile_5y=quantile, pe_history_years=years)
     )
-    assert rule(check, "buffett.pe_quantile").status == expected
+    assert rule(check, "buffett.valuation_anchor").status == expected
+
+
+def test_buffett_multi_valuation_anchors_and_financial_exemption():
+    # 银行金融行业：豁免 FCF / 资产负债率，ROE 门槛调整为 >10%/最低>8%，破净+高股息通过估值锚
+    bank_roe = [
+        {"year": y, "value": v} for y, v in zip(range(2021, 2026), [11.2, 11.5, 10.8, 10.6, 9.8])
+    ]
+    bank_ctx = buffett_context(
+        sector_archetype="financial",
+        roe_5y=bank_roe,
+        operating_cash_flow=None,
+        capital_expenditure=None,
+        debt_to_assets=92.0,
+        pe_quantile_5y=88.0,
+        pb=0.78,
+        pb_quantile_5y=82.0,
+        dv_ttm=4.2,
+    )
+    bank_check = evaluate(bank_ctx)
+    assert rule(bank_check, "buffett.roe_5y").status == "pass"
+    assert rule(bank_check, "buffett.fcf_positive").status == "pass"
+    assert rule(bank_check, "buffett.debt_assets").status == "pass"
+    assert rule(bank_check, "buffett.valuation_anchor").status == "pass"
+    assert rule(bank_check, "buffett.score").status == "pass"
+
+    # 强周期股：仅凭 PE 分位低但 PB 分位 >= 60% 触发周期顶部低 PE 陷阱防线
+    cyc_ctx = buffett_context(
+        sector_archetype="cyclical",
+        pe_quantile_5y=15.0,
+        pb=3.5,
+        pb_quantile_5y=75.0,
+        dv_ttm=2.0,
+    )
+    cyc_check = evaluate(cyc_ctx)
+    assert rule(cyc_check, "buffett.valuation_anchor").status == "fail"
+
+    # 水电/公用事业：PE <= 22 且股息率 >= 3.0% 通过估值锚
+    util_ctx = buffett_context(
+        sector_archetype="utility_dividend",
+        current_pe=19.2,
+        pe_quantile_5y=62.0,
+        pb=3.2,
+        pb_quantile_5y=70.0,
+        dv_ttm=3.5,
+    )
+    util_check = evaluate(util_ctx)
+    assert rule(util_check, "buffett.valuation_anchor").status == "pass"
 
 
 @pytest.mark.parametrize(
@@ -253,63 +318,39 @@ def test_missing_critical_evidence_never_passes():
 @pytest.mark.parametrize(
     "changes,rule_id",
     [
-        ({"mkt_phase": "ebb"}, "weak_to_strong.phase"),
-        ({"theme_is_mainline": False}, "weak_to_strong.mainline"),
-        ({"limit_up_t0": False}, "weak_to_strong.timeline"),
-        ({"broken_t1": False}, "weak_to_strong.timeline"),
+        ({"mkt_phase": "ebb"}, "yangjia.phase"),
+        ({"theme_is_mainline": False, "board_height": 1}, "yangjia.mainline_or_leader"),
+        ({"mkt_phase": "climax"}, "yangjia.climax_veto"),
     ],
 )
-def test_weak_hard_entry_gates_do_not_block_exit(changes, rule_id):
-    assert (
-        rule(evaluate(weak_context(**changes), investor="weak_to_strong"), rule_id).status == "fail"
-    )
-    result = evaluate(weak_context(has_position=True, **changes), "exit", "weak_to_strong")
+def test_yangjia_hard_entry_gates_do_not_block_exit(changes, rule_id):
+    assert rule(evaluate(yangjia_context(**changes), investor="yangjia"), rule_id).status == "fail"
+    result = evaluate(yangjia_context(has_position=True, **changes), "exit", "yangjia")
     assert result.status != "blocked"
     assert rule_id in result.not_applicable
 
 
-def test_weak_timeline_requires_known_adjacent_trading_sessions_and_allows_weekends():
-    unknown = evaluate(weak_context(trading_sessions=None), investor="weak_to_strong")
-    assert rule(unknown, "weak_to_strong.timeline").status == "unknown"
-    friday, monday, tuesday = (dt.date(2026, 11, d) for d in (20, 23, 24))
-    ctx = weak_context(
-        t0_date=friday, t1_date=monday, t2_date=tuesday, trading_sessions=[friday, monday, tuesday]
-    )
-    ctx = ctx.model_copy(
-        update={
-            "as_of": tuesday,
-            "facts": tuple(
-                f.model_copy(update={"trade_date": tuesday, "available_on": tuesday})
-                for f in ctx.facts
-            ),
-        }
-    )
-    action = intent(investor="weak_to_strong").model_copy(update={"as_of": tuesday})
-    check = evaluate_action(action, ctx, get_policy(scope("weak_to_strong")))
-    assert rule(check, "weak_to_strong.timeline").status == "pass"
-    skipped = weak_context(
-        trading_sessions=[
-            DAY - dt.timedelta(days=3),
-            DAY - dt.timedelta(days=2),
-            DAY - dt.timedelta(days=1),
-            DAY,
-        ],
-        t0_date=DAY - dt.timedelta(days=3),
-    )
-    assert (
-        rule(evaluate(skipped, investor="weak_to_strong"), "weak_to_strong.timeline").status
-        == "fail"
-    )
+@pytest.mark.parametrize(
+    "changes,rule_id",
+    [
+        ({"mkt_phase": "ebb"}, "zuoshou.phase"),
+        ({"theme_is_mainline": False, "recent_lu_count": 1}, "zuoshou.popularity_or_mainline"),
+        ({"rebound_confirmed": False}, "zuoshou.rebound_confirmed"),
+    ],
+)
+def test_zuoshou_hard_entry_gates_do_not_block_exit(changes, rule_id):
+    assert rule(evaluate(zuoshou_context(**changes), investor="zuoshou"), rule_id).status == "fail"
+    result = evaluate(zuoshou_context(has_position=True, **changes), "exit", "zuoshou")
+    assert result.status != "blocked"
+    assert rule_id in result.not_applicable
 
 
 def test_climax_increase_and_conviction_caps():
-    check = evaluate(
-        weak_context(mkt_phase="climax", has_position=True), "increase", "weak_to_strong"
-    )
+    check = evaluate(zuoshou_context(mkt_phase="climax", has_position=True), "increase", "zuoshou")
     assert check.status == "blocked"
-    assert rule(check, "weak_to_strong.climax_increase").status == "fail"
-    check = evaluate(weak_context(mkt_phase="climax", conviction=56), investor="weak_to_strong")
-    assert rule(check, "weak_to_strong.conviction_cap").status == "fail"
+    assert rule(check, "zuoshou.climax_increase").status == "fail"
+    check = evaluate(yangjia_context(mkt_phase="climax", conviction=56), investor="yangjia")
+    assert rule(check, "yangjia.conviction_cap").status == "fail"
 
 
 @pytest.mark.parametrize(
@@ -326,10 +367,10 @@ def test_climax_increase_and_conviction_caps():
 )
 def test_ma5_fraction_and_research_caps(distance, conviction, stance, expected):
     check = evaluate(
-        weak_context(dist_ma5_pct=distance, conviction=conviction, stance=stance),
-        investor="weak_to_strong",
+        yangjia_context(dist_ma5_pct=distance, conviction=conviction, stance=stance),
+        investor="yangjia",
     )
-    assert rule(check, "weak_to_strong.conviction_cap").status == expected
+    assert rule(check, "yangjia.conviction_cap").status == expected
 
 
 def test_paused_position_scope_time_and_observe_boundaries():
@@ -351,7 +392,7 @@ def test_paused_position_scope_time_and_observe_boundaries():
         == "blocked"
     )
     with pytest.raises(ValueError, match="scope|identity"):
-        evaluate_action(intent(), context(investor="weak_to_strong"), get_policy(scope()))
+        evaluate_action(intent(), context(investor="yangjia"), get_policy(scope()))
     future = fact("mkt_phase", "launch", available_on=DAY + dt.timedelta(days=1))
     check = evaluate(context(future), "observe")
     assert check.status == "blocked"
@@ -381,7 +422,7 @@ def test_contracts_reject_invalid_or_model_provided_check_fields(updates):
 
 def decision(*evidence, conviction=70):
     return Decision(
-        agent="weak_to_strong",
+        agent="yangjia",
         ts_code="600519.SH",
         trade_date=DAY,
         stance=Stance.BULLISH,
@@ -401,25 +442,25 @@ def test_legacy_adapter_retains_dates_hashes_and_strict_decoding():
     original = decision(
         old_fact("theme_is_mainline", "False"),
         old_fact("dist_ma5_pct", "-0.11"),
-        old_fact("limit_up_t0", "not false"),
+        old_fact("rebound_confirmed", "not false"),
     )
-    ctx = context_from_decision(original, scope("weak_to_strong"))
+    ctx = context_from_decision(original, scope("yangjia"))
     values = {f.field: f for f in ctx.facts}
     assert values["theme_is_mainline"].value is False
     assert values["dist_ma5_pct"].value == -0.11
-    assert values["limit_up_t0"].value is None
+    assert values["rebound_confirmed"].value is None
     assert values["dist_ma5_pct"].trade_date == DAY
     assert values["dist_ma5_pct"].source_hash
     assert values["dist_ma5_pct"].available_on == DAY
-    assert all(f.field not in {"trading_sessions", "roe_5y", "moat_dimensions"} for f in ctx.facts)
+    assert all(f.field not in {"roe_5y", "moat_dimensions"} for f in ctx.facts)
     assert original.conviction == 70
 
 
 def test_adapter_audit_flags_worker_inconsistency_without_mutating_decision():
     original = decision(old_fact("mkt_phase", "climax"), old_fact("dist_ma5_pct", -0.11))
     before = original.model_dump_json()
-    check = audit_decision(original, scope("weak_to_strong"))
-    assert rule(check, "weak_to_strong.conviction_cap").status == "fail"
+    check = audit_decision(original, scope("yangjia"))
+    assert rule(check, "yangjia.conviction_cap").status == "fail"
     assert original.model_dump_json() == before
     report = RunReport(
         run_id="run-1",
@@ -428,7 +469,7 @@ def test_adapter_audit_flags_worker_inconsistency_without_mutating_decision():
         started_at="2026-11-27T12:00:00+08:00",
         decisions=(original,),
     )
-    assert context_from_run(report, scope("weak_to_strong"), "600519.SH").facts
+    assert context_from_run(report, scope("yangjia"), "600519.SH").facts
 
 
 def test_adapter_does_not_promote_legacy_summary_flags_into_raw_facts():
@@ -437,7 +478,7 @@ def test_adapter_does_not_promote_legacy_summary_flags_into_raw_facts():
         old_fact("fund_dividend_years", 5),
         old_fact("fund_fcf_yi", 100),
     )
-    ctx = context_from_decision(original, scope("weak_to_strong"))
+    ctx = context_from_decision(original, scope("yangjia"))
     assert not {"roe_5y", "dividend_years", "capital_expenditure"}.intersection(
         f.field for f in ctx.facts
     )
@@ -495,14 +536,13 @@ def test_duplicate_or_conflicting_data_and_assessments_are_rejected():
     [
         ("mkt_phase", []),
         ("theme_is_mainline", "false"),
-        ("t0_date", {}),
-        ("trading_sessions", ["not-a-date"]),
+        ("board_height", "high"),
         ("conviction", True),
         ("dist_ma5_pct", ""),
     ],
 )
-def test_invalid_raw_weak_values_are_unknown_without_throwing(field, value):
-    check = evaluate(weak_context(**{field: value}), investor="weak_to_strong")
+def test_invalid_raw_yangjia_values_are_unknown_without_throwing(field, value):
+    check = evaluate(yangjia_context(**{field: value}), investor="yangjia")
     assert check.status in {"needs_evidence", "review_required"}
 
 
@@ -518,7 +558,7 @@ def test_optional_buffett_failures_contribute_to_score_without_becoming_hard_gat
 
 
 def test_unknown_sources_and_stale_phase_do_not_pass_entry_checks():
-    ctx = weak_context(mkt_phase="launch")
+    ctx = yangjia_context(mkt_phase="launch")
     ctx = ctx.model_copy(
         update={
             "facts": tuple(
@@ -527,10 +567,10 @@ def test_unknown_sources_and_stale_phase_do_not_pass_entry_checks():
             )
         }
     )
-    check = evaluate(ctx, investor="weak_to_strong")
+    check = evaluate(ctx, investor="yangjia")
     assert check.status == "needs_evidence"
-    assert rule(check, "weak_to_strong.phase").status == "unknown"
-    ctx = weak_context()
+    assert rule(check, "yangjia.phase").status == "unknown"
+    ctx = yangjia_context()
     ctx = ctx.model_copy(
         update={
             "facts": tuple(
@@ -541,18 +581,16 @@ def test_unknown_sources_and_stale_phase_do_not_pass_entry_checks():
             )
         }
     )
-    assert (
-        rule(evaluate(ctx, investor="weak_to_strong"), "weak_to_strong.phase").status == "unknown"
-    )
+    assert rule(evaluate(ctx, investor="yangjia"), "yangjia.phase").status == "unknown"
 
 
 def test_research_audit_does_not_treat_bearish_view_as_entry_violation():
     original = decision(
         old_fact("mkt_phase", "ebb"), old_fact("dist_ma5_pct", 0.01), conviction=30
     ).model_copy(update={"stance": Stance.BEARISH})
-    result = audit_decision(original, scope("weak_to_strong"))
+    result = audit_decision(original, scope("yangjia"))
     assert result.status != "blocked"
-    assert rule(result, "weak_to_strong.research_output").status == "pass"
+    assert rule(result, "yangjia.research_output").status == "pass"
 
 
 def test_run_adapter_preserves_later_source_availability_in_historical_audit():
@@ -564,7 +602,7 @@ def test_run_adapter_preserves_later_source_availability_in_historical_audit():
         started_at="2026-11-29T01:00:00+00:00",
         decisions=(original,),
     )
-    ctx = context_from_run(report, scope("weak_to_strong"), "600519.SH")
+    ctx = context_from_run(report, scope("yangjia"), "600519.SH")
     assert all(f.available_on == dt.date(2026, 11, 29) for f in ctx.facts)
 
 
@@ -592,14 +630,14 @@ def test_typed_source_records_support_annual_values_and_moat_assessments():
 
 @pytest.mark.parametrize("malformed", [{}, [], ["bullish"], {"stance": "bullish"}])
 def test_malformed_stance_and_moat_dimension_names_are_unknown(malformed):
-    check = evaluate(weak_context(stance=malformed), investor="weak_to_strong")
-    assert rule(check, "weak_to_strong.conviction_cap").status == "unknown"
+    check = evaluate(yangjia_context(stance=malformed), investor="yangjia")
+    assert rule(check, "yangjia.conviction_cap").status == "unknown"
     from qr.policy.rules import evaluate_research
 
     audit = evaluate_research(
-        intent("observe", "weak_to_strong"),
-        weak_context(stance=malformed),
-        get_policy(scope("weak_to_strong")),
+        intent("observe", "yangjia"),
+        yangjia_context(stance=malformed),
+        get_policy(scope("yangjia")),
     )
     assert audit.status != "pass"
     ctx = buffett_context()
@@ -615,10 +653,10 @@ def test_malformed_stance_and_moat_dimension_names_are_unknown(malformed):
 def test_unrepresentable_numeric_evidence_is_unknown(field, huge):
     if field == "current_pe":
         check = evaluate(buffett_context(current_pe=huge))
-        assert rule(check, "buffett.pe_quantile").status == "unknown"
+        assert rule(check, "buffett.valuation_anchor").status == "unknown"
     else:
-        check = evaluate(weak_context(conviction=huge), investor="weak_to_strong")
-        assert rule(check, "weak_to_strong.conviction_cap").status == "unknown"
+        check = evaluate(yangjia_context(conviction=huge), investor="yangjia")
+        assert rule(check, "yangjia.conviction_cap").status == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -679,7 +717,7 @@ def test_run_adapter_rejects_inconsistent_or_unusable_source_chronology(started,
         decisions=(original,),
     )
     with pytest.raises(ValueError, match="availability|chronology|timestamp"):
-        context_from_run(report, scope("weak_to_strong"), "600519.SH")
+        context_from_run(report, scope("yangjia"), "600519.SH")
 
 
 @pytest.mark.parametrize(

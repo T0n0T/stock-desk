@@ -55,14 +55,23 @@ def _decode(field: str, value: Any) -> Any:
     bool_fields = {
         "ability_circle_understood",
         "theme_is_mainline",
-        "limit_up_t0",
-        "broken_t1",
-        "t1_long_lower_shadow",
-        "t1_gap_up_recover",
+        "rebound_confirmed",
         "pe_basis_consistent",
         "dividends_implemented",
     }
     number_fields = {
+        "open",
+        "high",
+        "low",
+        "close",
+        "close_qfq",
+        "open_qfq",
+        "high_qfq",
+        "low_qfq",
+        "pre_close",
+        "vol",
+        "total_mv_wan",
+        "circ_mv_wan",
         "dist_ma5_pct",
         "mkt_limit_up_count",
         "mkt_limit_up_ma5",
@@ -72,14 +81,61 @@ def _decode(field: str, value: Any) -> Any:
         "current_pe",
         "pe_quantile_5y",
         "pe_history_years",
+        "pb",
+        "pb_quantile_5y",
+        "dv_ttm",
+        "fcf_annual_latest",
+        "fcf_5y_sum",
+        "fcf_ttm",
+        "fcf_yield_pct",
+        "fcf_ttm_yield_pct",
+        "peg",
+        "ni_cagr_pct",
         "operating_cash_flow",
         "capital_expenditure",
+        "pct_chg",
+        "amount",
+        "turnover_rate",
+        "board_height",
+        "recent_lu_count",
+        "max_board",
+        "break_open",
+        "rebound_over_break_pct",
+        "emotion_score",
+        "rebound_score",
+        "valuation_score",
+        "fd_amount",
+        "open_times",
+        "limit_times",
+        "lhb_net_amount",
+        "lhb_buy",
+        "lhb_sell",
+        "lhb_net_rate",
+        "hm_net_amount",
+        "inst_seat_count",
+        "inst_net_buy",
     }
     if field in bool_fields:
         return _bool(value)
     if field in number_fields:
         return _number(value)
-    if field in {"mkt_phase", "stance", "t0_date", "t1_date", "t2_date", "trading_sessions"}:
+    if field in {
+        "mkt_phase",
+        "stance",
+        "sector_archetype",
+        "valuation_channel",
+        "leader_role",
+        "break_date",
+        "break_day_kind",
+        "limit_tag",
+        "theme_matched",
+        "limit_type",
+        "first_time",
+        "last_time",
+        "up_stat",
+        "lhb_reason",
+        "hm_names",
+    }:
         return value
     # Raw financial arrays, score summaries and model-supplied claims are not
     # promoted as proof of the structured conditions.
@@ -105,30 +161,28 @@ _STRUCTURED_SOURCES = {
 def facts_from_evidence(
     evidence_items: tuple[DbEvidence, ...], *, trusted_feed: bool = False
 ) -> tuple[EvidenceFact, ...]:
-    facts: list[EvidenceFact] = []
+    by_field: dict[str, EvidenceFact] = {}
     for evidence in evidence_items:
         value = _decode(evidence.field, evidence.value)
         if trusted_feed and (evidence.table, evidence.field) in _STRUCTURED_SOURCES:
             value = json.loads(evidence.value) if isinstance(evidence.value, str) else None
         available = evidence.trade_date
-        facts.append(
-            EvidenceFact(
-                field=evidence.field,
-                value=value,
-                source_ref=f"{evidence.table}:{evidence.field}",
-                trade_date=evidence.trade_date,
-                available_on=available,
-                source_hash=_hash(
-                    {
-                        "table": evidence.table,
-                        "field": evidence.field,
-                        "value": evidence.value,
-                        "trade_date": evidence.trade_date,
-                    }
-                ),
-            )
+        by_field[evidence.field] = EvidenceFact(
+            field=evidence.field,
+            value=value,
+            source_ref=f"{evidence.table}:{evidence.field}",
+            trade_date=evidence.trade_date,
+            available_on=available,
+            source_hash=_hash(
+                {
+                    "table": evidence.table,
+                    "field": evidence.field,
+                    "value": evidence.value,
+                    "trade_date": evidence.trade_date,
+                }
+            ),
         )
-    return tuple(facts)
+    return tuple(by_field.values())
 
 
 def context_from_decision(decision: Decision, scope: InvestorScope) -> PolicyContext:

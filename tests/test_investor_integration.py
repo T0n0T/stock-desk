@@ -16,13 +16,13 @@ NOW = dt.datetime(2026, 11, 27, 16, tzinfo=dt.UTC)
 CODE = "000001.SZ"
 
 
-def definition(name="weak_to_strong"):
+def definition(name="yangjia"):
     return InvestorDefinition(
         investor=name, display_name=name, strategy_version="1", account_id="paper"
     )
 
 
-def run(name="weak_to_strong"):
+def run(name="yangjia"):
     return RunReport(
         run_id="integration-run",
         trade_date=DAY,
@@ -239,7 +239,7 @@ def test_cli_real_run_plan_check_action_roundtrip_and_all_previews_are_readonly(
     path = tmp_path / "state.db"
     base = [
         "--investor",
-        "weak_to_strong",
+        "yangjia",
         "--account-id",
         "paper",
         "--state-db",

@@ -18,13 +18,20 @@ from qr.store.sqlite import StateStore
 DAY = dt.date(2026, 11, 27)
 CODE = "000001.SZ"
 OTHER_CODE = "000002.SZ"
+THIRD_CODE = "000003.SZ"
 
 
 class OfflineResearch:
     as_of = DAY
 
     def candidates(self, pool):
-        code = CODE if pool == "momentum" else OTHER_CODE
+        code = (
+            CODE
+            if pool == "quality_screen"
+            else OTHER_CODE
+            if pool == "yangjia_emotion_pool"
+            else THIRD_CODE
+        )
         return {
             code: (
                 code,
@@ -64,7 +71,9 @@ class ScriptedModel(BaseChatModel):
             if not last:
                 calls = [call("task", subagent_type="buffett", description="完成判断及预案")]
             elif len(previous) == 1:
-                calls = [call("task", subagent_type="weak_to_strong", description="完成判断及预案")]
+                calls = [call("task", subagent_type="yangjia", description="完成判断及预案")]
+            elif len(previous) == 2:
+                calls = [call("task", subagent_type="zuoshou", description="完成判断及预案")]
             else:
                 calls = []
         elif "阶段 review。" in system:
@@ -75,12 +84,14 @@ class ScriptedModel(BaseChatModel):
             calls = [] if last else [call("report_summary")]
         elif "candidate_pool" in qr_tools:
             stages = [
-                call("candidate_pool", pool="momentum"),
-                call("candidate_pool", pool="broken_limit_up"),
+                call("candidate_pool", pool="quality_screen"),
+                call("candidate_pool", pool="yangjia_emotion_pool"),
+                call("candidate_pool", pool="zuoshou_rebound_pool"),
                 call("save_analysis", ts_code=CODE, summary="价值研究"),
             ]
             if not self.skip_broken_brief:
-                stages.append(call("save_analysis", ts_code=OTHER_CODE, summary="弱转强研究"))
+                stages.append(call("save_analysis", ts_code=OTHER_CODE, summary="养家主线研究"))
+                stages.append(call("save_analysis", ts_code=THIRD_CODE, summary="作手反包研究"))
             calls = stages[len(previous) : len(previous) + 1]
         elif "assigned_research" in qr_tools:
             if not last:
@@ -204,7 +215,8 @@ class ScriptedModel(BaseChatModel):
 def test_roles_have_explicit_policy_and_prompts():
     roles = load_roles()
     assert roles["buffett"].policy_id == "buffett"
-    assert roles["weak_to_strong"].policy_id == "weak_to_strong"
+    assert roles["yangjia"].policy_id == "yangjia"
+    assert roles["zuoshou"].policy_id == "zuoshou"
     assert roles["researcher"].policy_id is None
     assert all(role.prompt for role in roles.values())
 
@@ -230,12 +242,10 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
     model = ScriptedModel()
 
     def settle(ledger, report):
-        assert len(report.source_run.decisions) == 2
-        weak = InvestorScope(
-            investor="weak_to_strong", account_id="weak_to_strong-paper", strategy_version="1"
-        )
-        ledger.cash(weak, CashFlow(trade_date=DAY, amount=1000), key="seed")
-        ledger.mark_to_market(weak, DAY, {})
+        assert len(report.source_run.decisions) == 3
+        yj = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
+        ledger.cash(yj, CashFlow(trade_date=DAY, amount=1000), key="seed")
+        ledger.mark_to_market(yj, DAY, {})
 
     report = run_harness(
         DAY,
@@ -246,15 +256,20 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
         clock=lambda: dt.datetime.combine(DAY, dt.time(18), tzinfo=dt.UTC),
     )
     assert report.source_run.status == JobStatus.DONE, report.source_run.errors
-    assert {brief.ts_code for brief in report.source_run.briefs} == {CODE, OTHER_CODE}
+    assert report.source_run.budget.max_llm_calls == 30 + 8 * 10 * 3
+    assert report.source_run.budget.used_llm_calls == len(model._seen)
+    assert {brief.ts_code for brief in report.source_run.briefs} == {CODE, OTHER_CODE, THIRD_CODE}
     assert report.router_summary == "工作已汇总"
     assert model._summaries[0]["preview"] is False
     assert all(
         len(item.plans) == len(item.decisions) == len(item.actions) == 1
         for item in report.investors
     )
-    buffett, weak = report.investors
-    assert buffett.decisions[0].ts_code == CODE and weak.decisions[0].ts_code == OTHER_CODE
+    by_inv = {item.definition.investor: item for item in report.investors}
+    buffett, yangjia, zuoshou = by_inv["buffett"], by_inv["yangjia"], by_inv["zuoshou"]
+    assert buffett.decisions[0].ts_code == CODE
+    assert yangjia.decisions[0].ts_code == OTHER_CODE
+    assert zuoshou.decisions[0].ts_code == THIRD_CODE
     research_output = next(
         result
         for result in buffett.research_audits[0].results
@@ -262,7 +277,7 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
     )
     assert research_output.status == "pass", research_output.reason
     assert buffett.status.state == "needs_review"
-    assert weak.latest_snapshot.unit_nav == 1
+    assert yangjia.latest_snapshot.unit_nav == 1
     assert buffett.requests[0].proposal.changes == ("比较分行业候选池",)
     assert any("assigned_research" in tools for _, tools in model._seen)
     for _, tools in model._seen:
@@ -277,7 +292,7 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
         if "assigned_research" in tools:
             assert not set(tools) & {"task", "candidate_pool", "save_analysis", "router_status"}
     with StateStore(db, read_only=True) as store:
-        assert store.con.execute("SELECT count(*) FROM analysis_briefs").fetchone() == (2,)
+        assert store.con.execute("SELECT count(*) FROM analysis_briefs").fetchone() == (3,)
         assert store.con.execute("SELECT count(*) FROM paper_events").fetchone() == (1,)
     before = db.read_bytes()
     preview = run_harness(
@@ -332,12 +347,12 @@ def test_investor_tools_reject_cross_symbol_writes_in_harness(tmp_path):
 
     roles = load_roles()
     buffett_def = roles["buffett"].definition()
-    weak_def = roles["weak_to_strong"].definition()
+    yangjia_def = roles["yangjia"].definition()
     with StateStore(tmp_path / "state.sqlite") as store:
         run = _Run(
             model=None,
             roles=roles,
-            definitions=[buffett_def, weak_def],
+            definitions=[buffett_def, yangjia_def],
             store=store,
             data=None,
             as_of=DAY,
@@ -354,10 +369,10 @@ def test_investor_tools_reject_cross_symbol_writes_in_harness(tmp_path):
                 llm_called=True,
             ),
             {
-                "momentum": (
+                "quality_screen": (
                     CODE,
                     (DbEvidence(table="quotes", field="close_qfq", value=10, trade_date=DAY),),
-                    (FilterHit(condition="mom", passed=True),),
+                    (FilterHit(condition="quality", passed=True),),
                 )
             },
             (),
@@ -367,14 +382,14 @@ def test_investor_tools_reject_cross_symbol_writes_in_harness(tmp_path):
                 agent="researcher",
                 ts_code=OTHER_CODE,
                 trade_date=DAY,
-                summary="weak candidate",
+                summary="yangjia candidate",
                 llm_called=True,
             ),
             {
-                "broken_limit_up": (
+                "yangjia_emotion_pool": (
                     OTHER_CODE,
                     (DbEvidence(table="quotes", field="close_qfq", value=12, trade_date=DAY),),
-                    (FilterHit(condition="broken", passed=True),),
+                    (FilterHit(condition="yangjia", passed=True),),
                 )
             },
             (),

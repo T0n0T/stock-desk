@@ -76,18 +76,21 @@ COMMON_RULES = (
         hard=False,
     ),
 )
+
+# ─────────────────────────── 1. 巴菲特（多估值锚 + 产业穿透） ───────────────────────────
+
 BUFFETT_RULES = (
     _rule("buffett.ability_circle", ENTRY, "True understanding assessment and explanation"),
     _rule(
         "buffett.roe_5y",
         ENTRY,
-        "5 consecutive distinct announced years; >=4 ROE>15; min>12",
+        "5 consecutive distinct announced years; >=4 ROE>15 and min>12 (financial: >=4 ROE>10 and min>8)",
         weight=5,
     ),
     _rule(
         "buffett.fcf_positive",
         ENTRY,
-        "Known operating cash flow minus known nonnegative capex>0",
+        "Known operating cash flow minus known nonnegative capex>0 (financial archetype exempt)",
         weight=4,
     ),
     _rule(
@@ -103,11 +106,17 @@ BUFFETT_RULES = (
         hard=False,
         weight=3,
     ),
-    _rule("buffett.debt_assets", ENTRY, "Debt/assets<50 percent", hard=False, weight=3),
     _rule(
-        "buffett.pe_quantile",
+        "buffett.debt_assets",
         ENTRY,
-        "Current PE>0, >=5 years consistent PE basis, percentile [0,50)",
+        "Debt/assets<50 percent (financial archetype exempt)",
+        hard=False,
+        weight=3,
+    ),
+    _rule(
+        "buffett.valuation_anchor",
+        ENTRY,
+        "Multi-valuation margin of safety: PE 5Y quantile<50% (non-cyclical or PB_q<60%), OR PB<1.2/PB_q<40% with dv_ttm>=3.5%, OR FCF yield>=5% / PEG<=1.2",
         weight=3,
     ),
     _rule(
@@ -130,29 +139,57 @@ BUFFETT_RULES = (
         "Missing critical evidence forbids bullish; conviction<=35; missing understanding implies pass/0",
     ),
 )
-WEAK_RULES = (
-    _rule("weak_to_strong.phase", ENTRY, "Known phase launch/diffuse/climax; ebb forbids new risk"),
-    _rule("weak_to_strong.mainline", ENTRY, "True mainline membership on as_of"),
+
+# ─────────────────────────── 2. 炒股养家（情绪周期 + 主线人气龙头） ───────────────────────────
+
+YANGJIA_RULES = (
+    _rule("yangjia.phase", ENTRY, "Known phase launch/diffuse/climax; ebb forbids new risk"),
     _rule(
-        "weak_to_strong.timeline",
+        "yangjia.mainline_or_leader",
         ENTRY,
-        "T0 limit-up; T1 broken; T0/T1/T2 adjacent known trading sessions; T2=as_of",
+        "Belongs to rolling limit-up mainline theme or recognized consecutive-board leader",
     ),
-    _rule("weak_to_strong.climax_increase", ("increase",), "No increase in climax"),
-    _rule("weak_to_strong.ma5", ENTRY, "MA5 distance decimal fraction is known", hard=False),
     _rule(
-        "weak_to_strong.conviction_cap",
+        "yangjia.climax_veto",
+        ENTRY,
+        "Climax phase forbids chasing/increasing risk (only exit/reduce/observe allowed)",
+    ),
+    _rule("yangjia.ma5", ENTRY, "MA5 distance decimal fraction is known", hard=False),
+    _rule(
+        "yangjia.conviction_cap",
         (*ENTRY, "research"),
         "conviction<=55 in climax; <=50 if missing MA5; <=20 below -0.10; bearish/<=35 below -0.03",
     ),
     _rule(
-        "weak_to_strong.shape",
-        (*ENTRY, "research"),
-        "Long lower shadow -12 and gap-recover -8 are qualitative penalties to review",
-        hard=False,
+        "yangjia.research_output",
+        ("research",),
+        "Entry gates constrain bullish/neutral research; bearish/pass are valid risk views",
+    ),
+)
+
+# ─────────────────────────── 3. 作手新一（主线人气龙头多日弱转强反包） ───────────────────────────
+
+ZUOSHOU_RULES = (
+    _rule("zuoshou.phase", ENTRY, "Known phase launch/diffuse/climax; ebb forbids new risk"),
+    _rule(
+        "zuoshou.popularity_or_mainline",
+        ENTRY,
+        "High-popularity stock (>=2 limit-ups in recent window) or mainline theme member",
     ),
     _rule(
-        "weak_to_strong.research_output",
+        "zuoshou.rebound_confirmed",
+        ENTRY,
+        "Multi-day weak-to-strong rebound confirmed: today close engulfs prior break_open with strong move",
+    ),
+    _rule("zuoshou.climax_increase", ("increase",), "No increase in climax"),
+    _rule("zuoshou.ma5", ENTRY, "MA5 distance decimal fraction is known and >=0", hard=False),
+    _rule(
+        "zuoshou.conviction_cap",
+        (*ENTRY, "research"),
+        "conviction<=55 in climax; <=50 if missing MA5; <=20 below -0.10; bearish/<=35 below -0.03",
+    ),
+    _rule(
+        "zuoshou.research_output",
         ("research",),
         "Entry gates constrain bullish/neutral research; bearish/pass are valid risk views",
     ),
@@ -160,8 +197,15 @@ WEAK_RULES = (
 
 
 POLICIES = {
-    (policy_id, "1"): StrategyPolicy(investor=policy_id, rules=(*COMMON_RULES, *rules))
-    for policy_id, rules in (("buffett", BUFFETT_RULES), ("weak_to_strong", WEAK_RULES))
+    ("buffett", "1"): StrategyPolicy(
+        investor="buffett", strategy_version="1", rules=(*COMMON_RULES, *BUFFETT_RULES)
+    ),
+    ("yangjia", "1"): StrategyPolicy(
+        investor="yangjia", strategy_version="1", rules=(*COMMON_RULES, *YANGJIA_RULES)
+    ),
+    ("zuoshou", "1"): StrategyPolicy(
+        investor="zuoshou", strategy_version="1", rules=(*COMMON_RULES, *ZUOSHOU_RULES)
+    ),
 }
 
 
@@ -271,7 +315,7 @@ def _boolean_result(rule_id, condition, reason, *, hard=True, refs=()):
     )
 
 
-def _roe(f: _Facts):
+def _roe(f: _Facts, *, archetype: str = "general_franchise"):
     rows = f.value("roe_5y")
     if not isinstance(rows, (tuple, list)) or len(rows) != 5:
         return None
@@ -292,6 +336,8 @@ def _roe(f: _Facts):
         values.append(value)
     if len(set(years)) != 5 or sorted(years) != list(range(min(years), min(years) + 5)):
         return None
+    if archetype == "financial":
+        return sum(value > 10 for value in values) >= 4 and min(values) > 8
     return sum(value > 15 for value in values) >= 4 and min(values) > 12
 
 
@@ -329,7 +375,66 @@ def _moat(f: _Facts):
     return sum(scores) >= 24
 
 
+def _buffett_valuation(f: _Facts, archetype: str) -> bool | None:
+    """多估值锚安全边际判定（解决银行/水电/周期股单一 PE 分位失灵问题）。"""
+    pe = f.number("current_pe")
+    pe_q = f.number("pe_quantile_5y")
+    pe_years = f.number("pe_history_years")
+    pe_consistent = f.boolean("pe_basis_consistent")
+    pb = f.number("pb")
+    pb_q = f.number("pb_quantile_5y")
+    dv = f.number("dv_ttm")
+    fcf_yield = f.number("fcf_yield_pct")
+    peg = f.number("peg")
+
+    checks: list[bool] = []
+
+    # 通道 1：传统 PE 5 年分位 < 50%（周期股需 PB 分位不同时处于高位 >= 60%）
+    if (
+        pe is not None
+        and pe > 0
+        and pe_q is not None
+        and 0 <= pe_q <= 100
+        and pe_years is not None
+        and pe_years >= 5
+        and pe_consistent is True
+    ):
+        if archetype == "cyclical" and pb_q is not None and pb_q >= 60:
+            checks.append(False)
+        else:
+            checks.append(pe_q < 50)
+
+    # 通道 2：PB-红利通道（破净 PB<1.2 或 PB 5年分位<40%，且股息率 >= 3.5%）
+    if dv is not None and (pb is not None or pb_q is not None):
+        pb_cheap = (pb is not None and 0 < pb < 1.2) or (pb_q is not None and 0 <= pb_q < 40)
+        checks.append(pb_cheap and dv >= 3.5)
+
+    # 通道 3：大盘公用/红利合理估值（PE<=22 且股息率>=3.0%，适用于水电/公用事业等）
+    if archetype == "utility_dividend" and pe is not None and pe > 0 and dv is not None:
+        checks.append(pe <= 22 and dv >= 3.0)
+
+    # 通道 4：FCF Yield >= 5% 或 PEG <= 1.2（成长/现金奶牛替代锚）
+    if fcf_yield is not None:
+        checks.append(fcf_yield >= 5.0)
+    if peg is not None and peg > 0:
+        checks.append(peg <= 1.2)
+
+    if not checks:
+        return None
+    return any(checks)
+
+
 def _buffett(f: _Facts) -> list[RuleResult]:
+    raw_arch = f.value("sector_archetype")
+    archetype = (
+        str(raw_arch).strip()
+        if isinstance(raw_arch, str)
+        and str(raw_arch).strip()
+        in {"financial", "utility_dividend", "cyclical", "general_franchise"}
+        else "general_franchise"
+    )
+    is_financial = archetype == "financial"
+
     ability = f.value("ability_circle_understood", qualitative=True)
     explanation = f.value("ability_circle_explanation", qualitative=True)
     understood = ability if type(ability) is bool else None
@@ -346,19 +451,22 @@ def _buffett(f: _Facts) -> list[RuleResult]:
     results.append(
         _boolean_result(
             "buffett.roe_5y",
-            _roe(f),
-            "五个连续已公告年度，至少四年ROE>15%，最低>12%",
-            refs=f.refs("roe_5y"),
+            _roe(f, archetype=archetype),
+            "五个连续已公告年度，至少四年ROE>15%且最低>12%（金融行业：>=4年>10%且最低>8%）",
+            refs=f.refs("roe_5y", "sector_archetype"),
         )
     )
-    cfo, capex = f.number("operating_cash_flow"), f.number("capital_expenditure")
-    fcf = None if cfo is None or capex is None or capex < 0 else cfo - capex > 0
+    if is_financial:
+        fcf: bool | None = True
+    else:
+        cfo, capex = f.number("operating_cash_flow"), f.number("capital_expenditure")
+        fcf = None if cfo is None or capex is None or capex < 0 else cfo - capex > 0
     results.append(
         _boolean_result(
             "buffett.fcf_positive",
             fcf,
-            "经营现金流减已知资本开支须为正；缺资本开支不按零处理",
-            refs=f.refs("operating_cash_flow", "capital_expenditure"),
+            "经营现金流减已知资本开支须为正（金融行业豁免）；缺资本开支不按零处理",
+            refs=f.refs("operating_cash_flow", "capital_expenditure", "sector_archetype"),
         )
     )
     results.append(
@@ -390,38 +498,37 @@ def _buffett(f: _Facts) -> list[RuleResult]:
             refs=f.refs("net_margin", "net_margin_period", "net_margin_basis"),
         )
     )
-    debt = f.number("debt_to_assets")
+    if is_financial:
+        debt_pass: bool | None = True
+    else:
+        debt = f.number("debt_to_assets")
+        debt_pass = None if debt is None or debt < 0 else debt < 50
     results.append(
         _boolean_result(
             "buffett.debt_assets",
-            None if debt is None or debt < 0 else debt < 50,
-            "资产负债率<50%",
+            debt_pass,
+            "资产负债率<50%（金融行业豁免）",
             hard=False,
-            refs=f.refs("debt_to_assets"),
+            refs=f.refs("debt_to_assets", "sector_archetype"),
         )
     )
-    pe, quantile, years = (
-        f.number("current_pe"),
-        f.number("pe_quantile_5y"),
-        f.number("pe_history_years"),
-    )
-    pe_pass = None
-    if (
-        pe is not None
-        and pe > 0
-        and quantile is not None
-        and 0 <= quantile <= 100
-        and years is not None
-        and years >= 5
-        and f.boolean("pe_basis_consistent") is True
-    ):
-        pe_pass = quantile < 50
     results.append(
         _boolean_result(
-            "buffett.pe_quantile",
-            pe_pass,
-            "当前PE为正，同口径五年样本充分，分位<50%",
-            refs=f.refs("current_pe", "pe_quantile_5y", "pe_history_years", "pe_basis_consistent"),
+            "buffett.valuation_anchor",
+            _buffett_valuation(f, archetype),
+            "多估值锚安全边际：PE5年分位<50%（周期股须PB分位<60%），或破净/低PB+高股息>=3.5%，或FCF收益率>=5%/PEG<=1.2",
+            refs=f.refs(
+                "current_pe",
+                "pe_quantile_5y",
+                "pe_history_years",
+                "pe_basis_consistent",
+                "pb",
+                "pb_quantile_5y",
+                "dv_ttm",
+                "fcf_yield_pct",
+                "peg",
+                "sector_archetype",
+            ),
         )
     )
     dividend = f.value("dividend_years")
@@ -484,31 +591,10 @@ def _phase(f):
     )
 
 
-def _timeline(f):
-    limit_up, broken = f.boolean("limit_up_t0"), f.boolean("broken_t1")
-    if limit_up is False or broken is False:
-        return False
-    if limit_up is None or broken is None:
-        return None
-    t0, t1, t2 = (_date(f.value(name)) for name in ("t0_date", "t1_date", "t2_date"))
-    sessions = f.value("trading_sessions")
-    if None in (t0, t1, t2) or not isinstance(sessions, (tuple, list)):
-        return None
-    dates = [_date(day) for day in sessions]
-    if any(day is None for day in dates) or len(set(dates)) != len(dates) or dates != sorted(dates):
-        return None
-    if not all(day in dates for day in (t0, t1, t2)):
-        return None
-    return (
-        t2 == f.context.as_of
-        and dates.index(t1) == dates.index(t0) + 1
-        and dates.index(t2) == dates.index(t1) + 1
-    )
-
-
-def _cap(f):
+def _cap(f, prefix: str):
     conviction = f.number("conviction")
     stance = f.value("stance")
+    rule_id = f"{prefix}.conviction_cap"
     if (
         conviction is None
         or not 0 <= conviction <= 100
@@ -517,7 +603,7 @@ def _cap(f):
         or stance not in {"bullish", "neutral", "bearish", "pass"}
     ):
         return _result(
-            "weak_to_strong.conviction_cap",
+            rule_id,
             "unknown",
             "缺少有效原始研究方向与信心",
             refs=f.refs("conviction", "stance"),
@@ -536,62 +622,105 @@ def _cap(f):
     direction_ok = distance is None or distance >= -0.03 or stance == "bearish"
     status = "pass" if conviction <= cap and direction_ok else "fail"
     return _result(
-        "weak_to_strong.conviction_cap",
+        rule_id,
         status,
         f"研究信心上限{cap}；明显跌破MA5应为bearish，距离使用小数口径",
         refs=f.refs("mkt_phase", "dist_ma5_pct", "conviction", "stance"),
     )
 
 
-def _weak(f):
+def _yangjia(f):
     phase = _phase(f)
     mainline = f.boolean("theme_is_mainline") if f.today("theme_is_mainline") else None
+    board_height = f.number("board_height") if f.today("board_height") else None
+    if mainline is True or (board_height is not None and board_height >= 2):
+        mainline_or_leader: bool | None = True
+    elif mainline is False and (board_height is None or board_height < 2):
+        mainline_or_leader = False
+    else:
+        mainline_or_leader = None
     distance = f.number("dist_ma5_pct") if f.today("dist_ma5_pct") else None
-    shape = [
-        (name, penalty)
-        for name, penalty in (("t1_long_lower_shadow", 12), ("t1_gap_up_recover", 8))
-        if f.boolean(name) is True
-    ]
     return [
         _boolean_result(
-            "weak_to_strong.phase",
+            "yangjia.phase",
             None if phase is None else phase != "ebb",
-            "已知当日情绪，退潮禁止新增风险",
+            "已知当日情绪，退潮期(ebb)空仓禁止新增风险",
             refs=f.refs("mkt_phase"),
         ),
         _boolean_result(
-            "weak_to_strong.mainline", mainline, "属于当日主线", refs=f.refs("theme_is_mainline")
+            "yangjia.mainline_or_leader",
+            mainline_or_leader,
+            "须属于近5日涨停资金合力主线题材或高辨识度连板龙头(board_height>=2)",
+            refs=f.refs("theme_is_mainline", "board_height"),
         ),
         _boolean_result(
-            "weak_to_strong.timeline",
-            _timeline(f),
-            "T0涨停→T1断板→T2观察；必须是相邻已知交易日",
-            refs=f.refs(
-                "limit_up_t0", "broken_t1", "t0_date", "t1_date", "t2_date", "trading_sessions"
-            ),
-        ),
-        _boolean_result(
-            "weak_to_strong.climax_increase",
+            "yangjia.climax_veto",
             None if phase is None else phase != "climax",
-            "高潮禁止加仓",
+            "情绪一致高潮期(climax)禁止追高开仓或加仓，只做兑现/观察",
             refs=f.refs("mkt_phase"),
         ),
         _boolean_result(
-            "weak_to_strong.ma5",
+            "yangjia.ma5",
             None if distance is None else True,
             "缺MA5不代表站稳；信心须封顶50",
             hard=False,
             refs=f.refs("dist_ma5_pct"),
         ),
-        _cap(f),
-        _result(
-            "weak_to_strong.shape",
-            "unknown" if shape else "pass",
-            "; ".join(f"{name}经验减{penalty}分待核实" for name, penalty in shape)
-            or "没有来源已确认的形态减分",
-            hard=False,
-            refs=f.refs("t1_long_lower_shadow", "t1_gap_up_recover"),
+        _cap(f, "yangjia"),
+    ]
+
+
+def _zuoshou(f):
+    phase = _phase(f)
+    mainline = f.boolean("theme_is_mainline") if f.today("theme_is_mainline") else None
+    recent_lu = f.number("recent_lu_count") if f.today("recent_lu_count") else None
+    if mainline is True or (recent_lu is not None and recent_lu >= 2):
+        pop_ok: bool | None = True
+    elif mainline is False and (recent_lu is not None and recent_lu < 2):
+        pop_ok = False
+    else:
+        pop_ok = None
+
+    rebound = f.boolean("rebound_confirmed") if f.today("rebound_confirmed") else None
+    break_open = f.number("break_open") if f.today("break_open") else None
+    close_val = f.number("close_qfq") if f.today("close_qfq") else None
+    if rebound is None and break_open is not None and close_val is not None and break_open > 0:
+        rebound = close_val >= break_open
+
+    distance = f.number("dist_ma5_pct") if f.today("dist_ma5_pct") else None
+    return [
+        _boolean_result(
+            "zuoshou.phase",
+            None if phase is None else phase != "ebb",
+            "已知当日情绪，退潮期(ebb)禁止新增风险",
+            refs=f.refs("mkt_phase"),
         ),
+        _boolean_result(
+            "zuoshou.popularity_or_mainline",
+            pop_ok,
+            "须具备高人气基因（近窗口涨停>=2次）或命中涨停题材主线",
+            refs=f.refs("theme_is_mainline", "recent_lu_count"),
+        ),
+        _boolean_result(
+            "zuoshou.rebound_confirmed",
+            rebound,
+            "须确认多日弱转强反包：当日收盘反包前期断板阴线开盘价(break_open)",
+            refs=f.refs("rebound_confirmed", "break_date", "break_open", "close_qfq"),
+        ),
+        _boolean_result(
+            "zuoshou.climax_increase",
+            None if phase is None else phase != "climax",
+            "高潮期禁止加仓",
+            refs=f.refs("mkt_phase"),
+        ),
+        _boolean_result(
+            "zuoshou.ma5",
+            None if distance is None else distance >= 0,
+            "弱转强反包应站稳5日线（dist_ma5_pct>=0）；缺MA5信心封顶50",
+            hard=False,
+            refs=f.refs("dist_ma5_pct"),
+        ),
+        _cap(f, "zuoshou"),
     ]
 
 
@@ -663,44 +792,67 @@ def _common(intent, context):
     ]
 
 
-def _research(f, investor):
-    if investor == "weak_to_strong":
-        results = [_cap(f)]
-        weak = _weak(f)
-        results.append(next(r for r in weak if r.rule_id == "weak_to_strong.shape"))
-        stance, conviction = f.value("stance"), f.number("conviction")
-        valid_stance = isinstance(stance, str) and stance in {
-            "bullish",
-            "neutral",
-            "bearish",
-            "pass",
-        }
-        valid_conviction = (
-            conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+def _short_term_research(
+    f, prefix: str, rules_list, gate_ids: set[str], gate_refs: tuple[str, ...]
+):
+    results = [_cap(f, prefix)]
+    stance, conviction = f.value("stance"), f.number("conviction")
+    valid_stance = isinstance(stance, str) and stance in {"bullish", "neutral", "bearish", "pass"}
+    valid_conviction = conviction is not None and conviction.is_integer() and 0 <= conviction <= 100
+    if not valid_stance or not valid_conviction:
+        gate: bool | None = False
+    elif stance in {"bearish", "pass"}:
+        gate = True
+    else:
+        gates = [r.status for r in rules_list if r.rule_id in gate_ids]
+        gate = False if "fail" in gates else None if "unknown" in gates else True
+    if _phase(f) == "ebb" and stance == "pass" and conviction != 0:
+        gate = False
+    results.append(
+        _boolean_result(
+            f"{prefix}.research_output",
+            gate,
+            "入场环境禁令约束bullish/neutral判断；bearish/pass可表达风险观点",
+            refs=gate_refs,
         )
-        if not valid_stance or not valid_conviction:
-            gate = False
-        elif stance in {"bearish", "pass"}:
-            gate = True
-        else:
-            gates = [
-                r.status
-                for r in weak
-                if r.rule_id
-                in {"weak_to_strong.phase", "weak_to_strong.mainline", "weak_to_strong.timeline"}
-            ]
-            gate = False if "fail" in gates else None if "unknown" in gates else True
-        if _phase(f) == "ebb" and stance == "pass" and conviction != 0:
-            gate = False
-        results.append(
-            _boolean_result(
-                "weak_to_strong.research_output",
-                gate,
-                "入场环境禁令约束bullish/neutral判断；bearish/pass可表达风险观点",
-                refs=f.refs("stance", "conviction", "mkt_phase", "theme_is_mainline"),
-            )
+    )
+    return results
+
+
+def _research(f, investor, strategy_version="1"):
+    if investor == "yangjia":
+        rules_list = _yangjia(f)
+        # climax 期允许 neutral（谨慎观察/兑现提示），仅禁止 bullish；ebb 期禁止 bullish/neutral
+        phase = _phase(f)
+        stance = f.value("stance")
+        gate_ids = {"yangjia.phase", "yangjia.mainline_or_leader"}
+        if phase == "climax" and stance == "bullish":
+            gate_ids.add("yangjia.climax_veto")
+        return _short_term_research(
+            f,
+            "yangjia",
+            rules_list,
+            gate_ids,
+            f.refs("stance", "conviction", "mkt_phase", "theme_is_mainline", "board_height"),
         )
-        return results
+    if investor == "zuoshou":
+        rules_list = _zuoshou(f)
+        return _short_term_research(
+            f,
+            "zuoshou",
+            rules_list,
+            {"zuoshou.phase", "zuoshou.popularity_or_mainline", "zuoshou.rebound_confirmed"},
+            f.refs(
+                "stance",
+                "conviction",
+                "mkt_phase",
+                "theme_is_mainline",
+                "recent_lu_count",
+                "rebound_confirmed",
+                "break_open",
+                "close_qfq",
+            ),
+        )
     buffett_results = _buffett(f)
     critical = [
         r
@@ -766,10 +918,15 @@ def _evaluate(intent, context, policy, *, research=False):
     action_kind = "research" if research else intent.action
     if research:
         results = [r for r in results if r.rule_id == "common.sources"] + _research(
-            f, policy.investor
+            f, policy.investor, policy.strategy_version
         )
     elif action_kind in ENTRY:
-        results += _buffett(f) if policy.investor == "buffett" else _weak(f)
+        if policy.investor == "buffett":
+            results += _buffett(f)
+        elif policy.investor == "yangjia":
+            results += _yangjia(f)
+        elif policy.investor == "zuoshou":
+            results += _zuoshou(f)
     definitions = {r.rule_id: r for r in policy.rules}
     applicable = {
         r.rule_id

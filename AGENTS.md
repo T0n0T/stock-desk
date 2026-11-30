@@ -19,7 +19,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 ## 代码结构地图
 
 - `src/qr/contracts.py`：核心基础契约（`DbEvidence` / `KbClaim` / `FilterHit` / `AnalysisBrief` / `Decision` / `RunReport`）。
-- `src/qr/roles/`：纯声明式角色包（`router/`、`researcher/`、`buffett/`、`weak_to_strong/` 的 `manifest.yaml` + `SOUL.md` + `SKILL.md`）与 `loader.py`。
+- `src/qr/roles/`：纯声明式角色包（`router/`、`researcher/`、`buffett/`、`yangjia/`、`zuoshou/` 的 `manifest.yaml` + `SOUL.md` + `SKILL.md`）与 `loader.py`。
 - `src/qr/tools/`：按角色物理隔离的工具面（`research_tools.py`、`investor_tools.py`、`investor_commands.py`、`router_tools.py`）。
 - `src/qr/harness/`：Deep Agents 编排层（`model.py` 模型解析、`factory.py` 角色装配与白名单校验、`runner.py` 阶段推进）。
 - `src/qr/research/`：确定性行情、候选池、情绪周期、题材主线、财报、舆情与宏观数据。

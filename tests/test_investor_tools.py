@@ -115,7 +115,7 @@ def test_events_are_append_only_idempotent_and_scope_date_filtered(tmp_path):
         for changes in (
             {"account_id": "other"},
             {"strategy_version": "2"},
-            {"investor": "weak_to_strong"},
+            {"investor": "yangjia"},
         ):
             other = tools.scope.model_copy(update=changes)
             assert InvestorRepository(store).events(other, DAY) == []

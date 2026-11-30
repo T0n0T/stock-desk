@@ -167,7 +167,12 @@ def register_commands(sub):
     harness.add_argument(
         "--temporary-replay", action="store_true", help="允许指定临时库用于历史回放"
     )
-    harness.add_argument("--max-model-calls", type=int, default=80)
+    harness.add_argument(
+        "--max-model-calls",
+        type=int,
+        default=None,
+        help="模型调用硬上限；未指定时按 top-n 与投资人数自动计算，最低 200 次",
+    )
     harness.add_argument("--top-n", type=int, default=10)
     harness.set_defaults(func=cmd_harness)
     report = sub.add_parser("router-report", help="离线汇总研究结果、投资人状态与优化追问")

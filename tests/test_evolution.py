@@ -30,9 +30,9 @@ def _sample_request(*, with_proposal: bool = True) -> OptimizationRequest:
     proposal = (
         OptimizationProposal(
             request_id="req_demo_1",
-            investor="weak_to_strong",
+            investor="yangjia",
             strategy_version="1",
-            account_id="weak_to_strong-paper",
+            account_id="yangjia-paper",
             submitted_on=dt.date(2026, 11, 1),
             analysis="退潮期前后距5日线过远的标的回撤较大。",
             changes=("收紧 dist_ma5_pct 偏离容忍度", "增加量比过滤验证"),
@@ -43,9 +43,9 @@ def _sample_request(*, with_proposal: bool = True) -> OptimizationRequest:
     )
     return OptimizationRequest(
         request_id="req_demo_1",
-        investor="weak_to_strong",
+        investor="yangjia",
         strategy_version="1",
-        account_id="weak_to_strong-paper",
+        account_id="yangjia-paper",
         created_on=dt.date(2026, 10, 31),
         source_run_id="run:demo",
         window=window,

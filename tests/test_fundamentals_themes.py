@@ -57,7 +57,46 @@ def test_loss_making_stock_no_pe_quantile(ts_ok):
 
 def test_evidence_marks_loss_pe_as_na(ts_ok):
     rows = {k: v for k, v, _ in fu.evidence_for_prompt("002771.SZ", dt.date(2026, 11, 27))}
+    assert rows.get("fund_pe_ttm") == "亏损（PE 不适用）"
     assert rows.get("fund_pe_quantile_5y") == "不适用"
+
+
+def test_evidence_marks_nan_pe_as_na_when_latest_financials_show_a_loss(monkeypatch):
+    snapshot = fu.Fundamentals(
+        ts_code="002771.SZ",
+        as_of=dt.date(2026, 11, 27),
+        latest={"end_date": "20260930", "ann_date": "20261028", "eps": -0.17},
+    )
+    monkeypatch.setattr(fu, "pe_quantile", lambda *args, **kwargs: None)
+
+    rows = {
+        key: value
+        for key, value, _ in fu.evidence_for_prompt(
+            "002771.SZ", dt.date(2026, 11, 27), snapshot=snapshot
+        )
+    }
+
+    assert rows.get("fund_pe_ttm") == "亏损（PE 不适用）"
+    assert rows.get("fund_pe_quantile_5y") == "不适用"
+
+
+def test_evidence_keeps_missing_pe_unknown_without_loss_evidence(monkeypatch):
+    snapshot = fu.Fundamentals(
+        ts_code="600519.SH",
+        as_of=dt.date(2026, 11, 27),
+        latest={"end_date": "20260930", "ann_date": "20261028", "eps": None},
+    )
+    monkeypatch.setattr(fu, "pe_quantile", lambda *args, **kwargs: None)
+
+    rows = {
+        key: value
+        for key, value, _ in fu.evidence_for_prompt(
+            "600519.SH", dt.date(2026, 11, 27), snapshot=snapshot
+        )
+    }
+
+    assert "fund_pe_ttm" not in rows
+    assert "fund_pe_quantile_5y" not in rows
 
 
 def test_dividend_years_reasonable(ts_ok):

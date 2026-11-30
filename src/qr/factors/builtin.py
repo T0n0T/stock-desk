@@ -552,45 +552,6 @@ def build_default_registry() -> FactorRegistry:
         )
     )
 
-    for fid, name, desc, ev_field in (
-        (
-            "limit_up_t0",
-            "T+0涨停标志",
-            "观察日前2个交易日（T+0）是否进入涨停池。",
-            "limit_up_t0",
-        ),
-        (
-            "broken_t1",
-            "T+1断板标志",
-            "观察日前1个交易日（T+1）是否断板（未涨停）。",
-            "broken_t1",
-        ),
-        (
-            "t1_long_lower_shadow",
-            "T+1长下影标志",
-            "T+1 断板日是否出现长下影线形态（弱转强扣分项）。",
-            "t1_long_lower_shadow",
-        ),
-        (
-            "t1_gap_up_recover",
-            "T+1低开高走标志",
-            "T+1 断板日是否低开高走提前释放反包动能（弱转强扣分项）。",
-            "t1_gap_up_recover",
-        ),
-    ):
-        spec = FactorSpec(
-            factor_id=fid,
-            name=name,
-            category="price_volume",
-            unit="bool",
-            direction="regime",
-            as_of_rule="trade_date <= as_of (T+0/T+1 连续交易日口径)",
-            description=desc,
-            evidence_fields=(ev_field,),
-            categories=("false", "true"),
-        )
-        reg.register(_EvidenceOrComputeFactor(spec, value_transform=_bool_transform))
-
     # ── Market Sentiment Cycle ──
     mkt_phase_spec = FactorSpec(
         factor_id="mkt_phase",
@@ -674,6 +635,124 @@ def build_default_registry() -> FactorRegistry:
             value_transform=_bool_transform,
         )
     )
+
+    # ── Short-term Leader & Multi-day Rebound Factors (Yangjia / Zuoshou) ──
+    rebound_spec = FactorSpec(
+        factor_id="rebound_confirmed",
+        name="多日弱转强反包确认",
+        category="price_volume",
+        unit="bool",
+        direction="higher_better",
+        as_of_rule="trade_date <= as_of (close_qfq >= prior break_open)",
+        description="当日收盘价是否反包前期分歧断板阴线开盘价并收阳走强（作手新一核心信号）。",
+        evidence_fields=("rebound_confirmed",),
+        categories=("false", "true"),
+    )
+    reg.register(_EvidenceOrComputeFactor(rebound_spec, value_transform=_bool_transform))
+
+    for fid, name, cat, unit, direction, desc, ev_fields in (
+        (
+            "board_height",
+            "连板高度",
+            "sentiment",
+            "boards",
+            "higher_better",
+            "标的高辨识度连板高度（来自同花顺涨停池 tag）。",
+            ("board_height", "max_board"),
+        ),
+        (
+            "recent_lu_count",
+            "近期涨停次数",
+            "sentiment",
+            "count",
+            "higher_better",
+            "近窗口内涨停次数，用于识别高人气龙头基因。",
+            ("recent_lu_count",),
+        ),
+        (
+            "rebound_over_break_pct",
+            "反包断板开盘价幅度",
+            "price_volume",
+            "pct",
+            "higher_better",
+            "当日收盘价高于前期分歧断板阴线开盘价的百分比。",
+            ("rebound_over_break_pct",),
+        ),
+        (
+            "pct_chg",
+            "当日涨跌幅",
+            "price_volume",
+            "pct",
+            "regime",
+            "标的当日涨跌幅（百分比）。",
+            ("pct_chg",),
+        ),
+        (
+            "pb",
+            "市净率 PB",
+            "fundamental",
+            "x",
+            "lower_better",
+            "当日市净率 PB，用于金融/周期/破净估值锚。",
+            ("pb", "fund_pb"),
+        ),
+        (
+            "pb_quantile_5y",
+            "PB近5年分位数",
+            "fundamental",
+            "pct",
+            "lower_better",
+            "当前 PB 在近 5 年历史区间中的分位（0-100，越低越便宜）。",
+            ("pb_quantile_5y", "fund_pb_quantile_5y"),
+        ),
+        (
+            "dv_ttm",
+            "滚动股息率",
+            "fundamental",
+            "pct",
+            "higher_better",
+            "当日滚动股息率（百分比）。",
+            ("dv_ttm", "fund_dv_ttm_pct"),
+        ),
+        (
+            "fcf_yield_pct",
+            "自由现金流收益率",
+            "fundamental",
+            "pct",
+            "higher_better",
+            "自由现金流占总市值比例（百分比，FCF / 总市值）。",
+            ("fcf_yield_pct", "fund_fcf_yield_pct"),
+        ),
+        (
+            "peg",
+            "市盈率相对盈利增长比率 PEG",
+            "fundamental",
+            "ratio",
+            "lower_better",
+            "PE_TTM / 3-5 年归母净利润复合增速。",
+            ("peg", "fund_peg"),
+        ),
+    ):
+        spec = FactorSpec(
+            factor_id=fid,
+            name=name,
+            category=cat,
+            unit=unit,
+            direction=direction,
+            as_of_rule="trade_date <= as_of",
+            description=desc,
+            evidence_fields=ev_fields,
+        )
+        if fid in ("pb", "dv_ttm"):
+            reg.register(
+                _EvidenceOrComputeFactor(
+                    spec,
+                    compute_from_ctx=_pro_field_point(spec, fid),
+                    panel_sql=_pro_column_panel(spec, fid),
+                )
+            )
+        else:
+            reg.register(_EvidenceOrComputeFactor(spec))
 
     # ── Fundamental / Valuation ──
     pe_ttm_spec = FactorSpec(
