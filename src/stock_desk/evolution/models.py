@@ -292,6 +292,8 @@ class CounterfactualDiff(EvolutionModel):
     )
     reason: Text
     horizon_days: int = Field(default=5, ge=1)
+    settled_on: dt.date | None = None
+    realized_return_delta: Number | None = None
 
     @field_validator("factor_values", mode="after")
     @classmethod
@@ -304,6 +306,12 @@ class CounterfactualDiff(EvolutionModel):
     ) -> dict[str, float | None]:
         return dict(value)
 
+    @model_validator(mode="after")
+    def _validate_settlement_fields(self) -> CounterfactualDiff:
+        if (self.settled_on is None) != (self.realized_return_delta is None):
+            raise ValueError("settled_on and realized_return_delta must be set together")
+        return self
+
 
 class ProbationObservation(EvolutionModel):
     """Deterministic daily market and counterfactual snapshot during probation."""
@@ -314,6 +322,7 @@ class ProbationObservation(EvolutionModel):
     evaluated_codes: tuple[Text, ...] = ()
     counterfactual_diffs: tuple[CounterfactualDiff, ...] = ()
     baseline_nav: Number | None = None
+    settled_return_delta: Number | None = None
     degradation_flag: bool = False
     notes: tuple[Text, ...] = ()
 

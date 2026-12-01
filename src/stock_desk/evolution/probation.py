@@ -61,8 +61,46 @@ class ProbationTracker:
                 [as_of],
             ).fetchone()
         except duckdb.Error:
-            return True
+            return False
         return row is not None
+
+    @staticmethod
+    def _trading_dates_after(
+        start_exclusive: dt.date,
+        end_inclusive: dt.date,
+        *,
+        observations: Sequence[ProbationObservation],
+        duckdb_con: duckdb.DuckDBPyConnection | None,
+    ) -> list[dt.date]:
+        if duckdb_con is not None:
+            try:
+                rows = duckdb_con.execute(
+                    "SELECT DISTINCT trade_date FROM stock_stk_factor_pro "
+                    "WHERE trade_date > ? AND trade_date <= ? ORDER BY trade_date",
+                    [start_exclusive, end_inclusive],
+                ).fetchall()
+            except duckdb.Error:
+                return []
+            dates: list[dt.date] = []
+            for (value,) in rows:
+                day = (
+                    value.date()
+                    if isinstance(value, dt.datetime)
+                    else value
+                    if isinstance(value, dt.date)
+                    else dt.date.fromisoformat(str(value)[:10])
+                )
+                if day.weekday() < 5:
+                    dates.append(day)
+            return dates
+        return sorted(
+            {
+                item.trade_date
+                for item in observations
+                if start_exclusive < item.trade_date <= end_inclusive
+                and item.trade_date.weekday() < 5
+            }
+        )
 
     def advance_day(
         self,
@@ -126,9 +164,7 @@ class ProbationTracker:
         actions = self._passing_actions(actions_by_scope.get(probation.scope, ()), as_of)
         action_by_code = self._actions_by_code(actions)
         evidence = evidence_by_scope.get(probation.scope, {})
-        symbols = set(evidence)
-        symbols.update(action_by_code)
-        sorted_symbols = sorted(symbols)
+        sorted_symbols = sorted(evidence)
         diffs: list[CounterfactualDiff] = []
         evaluated_codes: list[str] = []
         evaluated: dict[
@@ -211,16 +247,23 @@ class ProbationTracker:
                 notes=tuple(notes),
             )
 
+        all_observations = prior + (() if existing is not None else (observation,))
         self._settle_due(
             probation,
             as_of,
-            observations=prior + (() if existing is not None else (observation,)),
+            observations=all_observations,
             price_lookup=price_lookup,
             notes=notes,
+            duckdb_con=duckdb_con,
         )
         settlements = self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
+        settled_trading_days = {
+            item.settled_on
+            for item in settlements
+            if self._is_trading_day(item.settled_on, duckdb_con)
+        }
         is_degraded = (
-            len(settlements) >= self.min_degradation_settlements
+            len(settled_trading_days) >= self.min_degradation_settlements
             and sum(item.realized_return_delta for item in settlements)
             <= self.degradation_threshold
         )
@@ -231,7 +274,14 @@ class ProbationTracker:
             self.store.save_probation_observation(observation)
         else:
             observation = existing
-        self._transition(probation, as_of, len(prior) + (0 if existing else 1), is_degraded)
+        trading_observation_count = len(
+            {
+                item.trade_date
+                for item in all_observations
+                if self._is_trading_day(item.trade_date, duckdb_con)
+            }
+        )
+        self._transition(probation, as_of, trading_observation_count, is_degraded)
         return observation
 
     @staticmethod
@@ -494,8 +544,6 @@ class ProbationTracker:
         if oriented is None:
             return False
         if action is not None:
-            if oriented < 0.0:
-                return True
             unbought_scores = [
                 score
                 for val in unbought_values
@@ -521,22 +569,21 @@ class ProbationTracker:
         observations: Sequence[ProbationObservation],
         price_lookup: Callable[[str, dt.date], float | None],
         notes: list[str],
+        duckdb_con: duckdb.DuckDBPyConnection | None = None,
     ) -> None:
         settled_keys = {
             (item.source_trade_date, item.ts_code, item.horizon_days)
             for item in self.store.list_probation_settlements(probation.probation_id)
         }
-        dates = sorted(
-            {
-                item.trade_date
-                for item in observations
-                if item.trade_date <= as_of and item.trade_date.weekday() < 5
-            }
-        )
         for observation in observations:
             if observation.trade_date >= as_of:
                 continue
-            later_dates = [day for day in dates if observation.trade_date < day <= as_of]
+            later_dates = self._trading_dates_after(
+                observation.trade_date,
+                as_of,
+                observations=observations,
+                duckdb_con=duckdb_con,
+            )
             for diff in observation.counterfactual_diffs:
                 if diff.candidate_effect not in {"would_block", "would_highlight"}:
                     continue

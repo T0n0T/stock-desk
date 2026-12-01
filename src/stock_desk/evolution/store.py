@@ -617,7 +617,50 @@ class EvolutionStore:
             + " ORDER BY trade_date, rowid",
             params,
         ).fetchall()
-        return tuple(ProbationObservation.model_validate_json(row[0]) for row in rows)
+        observations = [ProbationObservation.model_validate_json(row[0]) for row in rows]
+        if not observations:
+            return ()
+        settlements = {
+            (item.source_trade_date, item.ts_code, item.horizon_days): item
+            for item in self.list_probation_settlements(probation_id, as_of=as_of)
+        }
+        if not settlements:
+            return tuple(observations)
+        projected: list[ProbationObservation] = []
+        for obs in observations:
+            if not obs.counterfactual_diffs:
+                projected.append(obs)
+                continue
+            updated_diffs = []
+            deltas: list[float] = []
+            changed = False
+            for diff in obs.counterfactual_diffs:
+                stl = settlements.get((obs.trade_date, diff.ts_code, diff.horizon_days))
+                if stl is not None:
+                    updated_diffs.append(
+                        diff.model_copy(
+                            update={
+                                "settled_on": stl.settled_on,
+                                "realized_return_delta": stl.realized_return_delta,
+                            }
+                        )
+                    )
+                    deltas.append(float(stl.realized_return_delta))
+                    changed = True
+                else:
+                    updated_diffs.append(diff)
+            if changed:
+                projected.append(
+                    obs.model_copy(
+                        update={
+                            "counterfactual_diffs": tuple(updated_diffs),
+                            "settled_return_delta": sum(deltas),
+                        }
+                    )
+                )
+            else:
+                projected.append(obs)
+        return tuple(projected)
 
     def save_probation_settlement(self, settlement: ProbationSettlement) -> ProbationSettlement:
         self._writable()
