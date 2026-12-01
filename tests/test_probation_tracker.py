@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import subprocess
+import sys
 
 import duckdb
 import pytest
@@ -351,8 +353,8 @@ def test_idempotency_skips_closed_ready_and_future_probations(tmp_path):
             probation_id="prob_future",
             started_on=dt.date(2026, 12, 1),
         )
-        assert tracker.advance_day(dt.date(2026, 11, 28), **kwargs) == []
-        assert future.started_on > dt.date(2026, 11, 28)
+        assert tracker.advance_day(dt.date(2026, 11, 30), **kwargs) == []
+        assert future.started_on > dt.date(2026, 11, 30)
 
 
 def test_missing_prices_skip_settlement(tmp_path):
@@ -381,3 +383,291 @@ def test_missing_prices_skip_settlement(tmp_path):
         assert store.list_probation_settlements(probation.probation_id) == ()
         assert observation.counterfactual_diffs[0].candidate_effect == "aligned"
         assert any("price unavailable" in note for note in observation.notes)
+
+
+def test_evolution_tools_fresh_import_has_no_circular_import():
+    proc = subprocess.run(
+        [sys.executable, "-c", "import stock_desk.tools.evolution_tools"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_cross_sectional_expression_evaluates_across_universe(tmp_path):
+    expression = ExpressionFactorDraft(
+        factor_id="cs_close_rank",
+        expression="cs_rank(close)",
+        financial_hypothesis="cross-sectional relative price strength",
+        role="reference",
+    )
+    code_a = "000001.SZ"
+    code_b = "000002.SZ"
+    day = dt.date(2026, 11, 26)
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=2, expressions=(expression,))
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute(
+                "CREATE TABLE stock_stk_factor_pro (ts_code VARCHAR, trade_date DATE, close DOUBLE)"
+            )
+            con.executemany(
+                "INSERT INTO stock_stk_factor_pro VALUES (?, ?, ?)",
+                [(code_a, day, 20.0), (code_b, day, 10.0)],
+            )
+            tracker = ProbationTracker(store)
+            observation = tracker.advance_day(
+                day,
+                evidence_by_scope={probation.scope: {code_a: (), code_b: ()}},
+                actions_by_scope={probation.scope: ()},
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda _code, _day: None,
+                duckdb_con=con,
+            )[0]
+        finally:
+            con.close()
+        by_code = {diff.ts_code: diff for diff in observation.counterfactual_diffs}
+        assert by_code[code_a].factor_values["cs_close_rank"] == pytest.approx(1.0)
+        assert by_code[code_b].factor_values["cs_close_rank"] == pytest.approx(0.5)
+
+
+def test_unpublished_evidence_excluded_from_historical_observation(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    friday = dt.date(2026, 11, 27)
+    monday = dt.date(2026, 11, 30)
+    unpublished = (
+        DbEvidence(
+            table="stock_stk_factor_pro",
+            field="bias_6",
+            value=12.0,
+            trade_date=friday,
+            published_at=monday,
+        ),
+    )
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=5, bindings=(binding,))
+        tracker = ProbationTracker(store)
+        observation = tracker.advance_day(
+            friday,
+            evidence_by_scope={probation.scope: {CODE: unpublished}},
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, friday),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _code, _day: None,
+        )[0]
+        diff = observation.counterfactual_diffs[0]
+        assert diff.factor_values["bias_6"] is None
+        assert diff.candidate_effect == "aligned"
+
+
+def test_weighted_score_ranking_agrees_when_bought_symbol_leads(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="macd_hist",
+        role="weighted_score",
+        interpretation="higher momentum score preferred",
+    )
+    peer = "000002.SZ"
+    day1 = dt.date(2026, 11, 26)
+    day2 = dt.date(2026, 11, 27)
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=5, bindings=(binding,))
+        tracker = ProbationTracker(store)
+
+        obs_aligned = tracker.advance_day(
+            day1,
+            evidence_by_scope={
+                probation.scope: {
+                    CODE: _evidence(day1, macd_hist=2.0),
+                    peer: _evidence(day1, macd_hist=1.0),
+                }
+            },
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, day1),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _code, _day: None,
+        )[0]
+        aligned_effects = {d.ts_code: d.candidate_effect for d in obs_aligned.counterfactual_diffs}
+        assert aligned_effects == {CODE: "aligned", peer: "aligned"}
+
+        obs_shifted = tracker.advance_day(
+            day2,
+            evidence_by_scope={
+                probation.scope: {
+                    CODE: _evidence(day2, macd_hist=1.0),
+                    peer: _evidence(day2, macd_hist=2.0),
+                }
+            },
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, day2),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _code, _day: None,
+        )[0]
+        shifted_effects = {d.ts_code: d.candidate_effect for d in obs_shifted.counterfactual_diffs}
+        assert shifted_effects == {CODE: "rank_shift", peer: "rank_shift"}
+
+
+def test_non_trading_dates_do_not_advance_settlement_or_readiness(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    friday = dt.date(2026, 11, 27)
+    saturday = dt.date(2026, 11, 28)
+    monday = dt.date(2026, 11, 30)
+    tuesday = dt.date(2026, 12, 1)
+    prices = {
+        (CODE, friday): 10.0,
+        (CODE, monday): 9.7,
+        (CODE, tuesday): 9.5,
+    }
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=2, bindings=(binding,))
+        tracker = ProbationTracker(store, settlement_horizon_days=2)
+
+        tracker.advance_day(
+            friday,
+            evidence_by_scope={probation.scope: {CODE: _evidence(friday, bias_6=12.0)}},
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, friday),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        # Saturday run is skipped and does not trigger readiness or advance settlement horizon.
+        assert (
+            tracker.advance_day(
+                saturday,
+                evidence_by_scope={probation.scope: {CODE: ()}},
+                actions_by_scope={probation.scope: ()},
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
+            == []
+        )
+        assert store.latest_probation_status(probation.probation_id, as_of=saturday) == "observing"
+        assert len(store.list_probation_observations(probation.probation_id)) == 1
+
+        # Monday is only 1 trading day after Friday, so T+2 does not settle yet, while 2-day target is reached.
+        tracker.advance_day(
+            monday,
+            evidence_by_scope={probation.scope: {CODE: ()}},
+            actions_by_scope={probation.scope: ()},
+            nav_by_scope={probation.scope: 0.99},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert store.list_probation_settlements(probation.probation_id, as_of=monday) == ()
+        assert (
+            store.latest_probation_status(probation.probation_id, as_of=monday)
+            == "ready_for_decision"
+        )
+
+        # Separate probation with longer target confirms T+2 settles on Tuesday, not Monday.
+        prob2 = _setup(store, target_days=5, bindings=(binding,), probation_id="prob_t2")
+        tracker.advance_day(
+            friday,
+            evidence_by_scope={prob2.scope: {CODE: _evidence(friday, bias_6=12.0)}},
+            actions_by_scope={
+                prob2.scope: (_action(prob2.scope, friday),),
+            },
+            nav_by_scope={prob2.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert (
+            tracker.advance_day(
+                saturday,
+                evidence_by_scope={prob2.scope: {CODE: ()}},
+                actions_by_scope={prob2.scope: ()},
+                nav_by_scope={prob2.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
+            == []
+        )
+        tracker.advance_day(
+            monday,
+            evidence_by_scope={prob2.scope: {CODE: ()}},
+            actions_by_scope={prob2.scope: ()},
+            nav_by_scope={prob2.scope: 0.99},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert store.list_probation_settlements(prob2.probation_id, as_of=monday) == ()
+        tracker.advance_day(
+            tuesday,
+            evidence_by_scope={prob2.scope: {CODE: ()}},
+            actions_by_scope={prob2.scope: ()},
+            nav_by_scope={prob2.scope: 0.98},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        stls = store.list_probation_settlements(prob2.probation_id, as_of=tuesday)
+        assert len(stls) == 1
+        assert stls[0].settled_on == tuesday
+        assert stls[0].realized_return_delta == pytest.approx(0.05)
+
+
+def test_historical_rerun_after_delayed_settlement_does_not_conflict(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    friday = dt.date(2026, 11, 27)
+    monday = dt.date(2026, 11, 30)
+    tuesday = dt.date(2026, 12, 1)
+    prices = {
+        (CODE, friday): 10.0,
+        (CODE, tuesday): 9.4,
+    }
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=10, bindings=(binding,))
+        tracker = ProbationTracker(store, settlement_horizon_days=1)
+        tracker.advance_day(
+            friday,
+            evidence_by_scope={probation.scope: {CODE: _evidence(friday, bias_6=12.0)}},
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, friday),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        # Monday has missing price -> settlement deferred
+        tracker.advance_day(
+            monday,
+            evidence_by_scope={probation.scope: {CODE: ()}},
+            actions_by_scope={probation.scope: ()},
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert store.list_probation_settlements(probation.probation_id, as_of=monday) == ()
+        # Tuesday settles the Friday diff
+        tracker.advance_day(
+            tuesday,
+            evidence_by_scope={probation.scope: {CODE: ()}},
+            actions_by_scope={probation.scope: ()},
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        settled = store.list_probation_settlements(probation.probation_id, as_of=tuesday)
+        assert len(settled) == 1
+        assert settled[0].settled_on == tuesday
+
+        # Rerunning Monday after prices are backfilled must not raise settlement conflict
+        prices[(CODE, monday)] = 9.8
+        rerun = tracker.advance_day(
+            monday,
+            evidence_by_scope={probation.scope: {CODE: ()}},
+            actions_by_scope={probation.scope: ()},
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert len(rerun) == 1
+        all_settled = store.list_probation_settlements(probation.probation_id)
+        assert len(all_settled) == 1
+        assert all_settled[0].settled_on == tuesday

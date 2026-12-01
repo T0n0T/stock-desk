@@ -27,6 +27,7 @@ from stock_desk.evolution.models import (
     ProbationStatusEvent,
     default_probation_days,
     evolution_id,
+    expression_factor_spec,
 )
 from stock_desk.evolution.service import EvolutionService
 from stock_desk.evolution.splits import EvolutionSplit
@@ -35,7 +36,6 @@ from stock_desk.factors.builtin import DEFAULT_REGISTRY
 from stock_desk.factors.expression import ExpressionFactor, expression_metadata
 from stock_desk.factors.models import (
     FactorContext,
-    FactorSpec,
     StrategyFactorBinding,
 )
 from stock_desk.factors.registry import FactorRegistry
@@ -113,16 +113,7 @@ class EvolutionToolSession:
             raise ValueError("terminal decision already recorded for request")
 
 
-def _factor_spec(draft: ExpressionFactorDraft) -> FactorSpec:
-    return FactorSpec(
-        factor_id=draft.factor_id,
-        version=draft.factor_version,
-        name=f"受控表达式因子 {draft.factor_id}",
-        category="price_volume",
-        status="candidate",
-        as_of_rule="trade_date <= as_of (受控 akquant 表达式)",
-        description=f"进化研究临时表达式：{draft.expression}",
-    )
+_factor_spec = expression_factor_spec
 
 
 def _registry_and_bindings(

@@ -17,12 +17,12 @@ from stock_desk.evolution.models import (
     ProbationSettlement,
     ProbationStatusEvent,
     evolution_id,
+    expression_factor_spec,
 )
 from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors import DEFAULT_REGISTRY, ExpressionFactor, FactorContext, FactorRegistry
 from stock_desk.factors.models import FactorObservation, StrategyFactorBinding
 from stock_desk.investor.models import ActionAudit, InvestorScope
-from stock_desk.tools.evolution_tools import _factor_spec
 
 
 class ProbationTracker:
@@ -49,6 +49,21 @@ class ProbationTracker:
         self.min_degradation_settlements = min_degradation_settlements
         self.registry = registry or DEFAULT_REGISTRY
 
+    @staticmethod
+    def _is_trading_day(as_of: dt.date, duckdb_con: duckdb.DuckDBPyConnection | None) -> bool:
+        if as_of.weekday() >= 5:
+            return False
+        if duckdb_con is None:
+            return True
+        try:
+            row = duckdb_con.execute(
+                "SELECT 1 FROM stock_stk_factor_pro WHERE trade_date = ? LIMIT 1",
+                [as_of],
+            ).fetchone()
+        except duckdb.Error:
+            return True
+        return row is not None
+
     def advance_day(
         self,
         as_of: dt.date,
@@ -59,6 +74,8 @@ class ProbationTracker:
         price_lookup: Callable[[str, dt.date], float | None],
         duckdb_con: duckdb.DuckDBPyConnection | None = None,
     ) -> list[ProbationObservation]:
+        if not self._is_trading_day(as_of, duckdb_con):
+            return []
         results: list[ProbationObservation] = []
         for probation in self.store.list_probations(as_of=as_of):
             status = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
@@ -111,22 +128,29 @@ class ProbationTracker:
         evidence = evidence_by_scope.get(probation.scope, {})
         symbols = set(evidence)
         symbols.update(action_by_code)
+        sorted_symbols = sorted(symbols)
         diffs: list[CounterfactualDiff] = []
         evaluated_codes: list[str] = []
         evaluated: dict[
             str, tuple[tuple[FactorObservation | None, ...], dict[str, float | None]]
         ] = {}
         context = FactorContext(con=duckdb_con)
-        for code in sorted(symbols):
+        cross_sectional = self._evaluate_cross_sectional(
+            registry, bindings, context, sorted_symbols, as_of, notes
+        )
+        for code in sorted_symbols:
             evaluated_codes.append(code)
             dated_evidence = tuple(
-                item for item in evidence.get(code, ()) if item.trade_date <= as_of
+                item
+                for item in evidence.get(code, ())
+                if item.trade_date <= as_of
+                and (item.published_at is None or item.published_at <= as_of)
             )
             code_context = FactorContext(
                 con=duckdb_con, evidence=dated_evidence, _cache=context._cache
             )
             observations = self._evaluate_bindings(
-                registry, bindings, code_context, code, as_of, notes
+                registry, bindings, code_context, code, as_of, notes, cross_sectional
             )
             factor_values = {
                 binding.factor_id: observation.value if observation is not None else None
@@ -134,22 +158,31 @@ class ProbationTracker:
             }
             evaluated[code] = (observations, factor_values)
 
-        for code in sorted(symbols):
+        bought_by_factor = {
+            binding.factor_id: tuple(
+                values.get(binding.factor_id)
+                for sym, (_, values) in evaluated.items()
+                if sym in action_by_code
+            )
+            for binding in bindings
+        }
+        unbought_by_factor = {
+            binding.factor_id: tuple(
+                values.get(binding.factor_id)
+                for sym, (_, values) in evaluated.items()
+                if sym not in action_by_code
+            )
+            for binding in bindings
+        }
+        for code in sorted_symbols:
             observations, factor_values = evaluated[code]
             effect, reason = self._classify(
                 bindings,
                 observations,
                 action_by_code.get(code),
-                factor_values,
-                len(symbols),
                 registry,
-                {
-                    binding.factor_id: tuple(
-                        other_values.get(binding.factor_id)
-                        for other_values in (values for _, values in evaluated.values())
-                    )
-                    for binding in bindings
-                },
+                bought_by_factor,
+                unbought_by_factor,
             )
             baseline_action = (
                 action_by_code.get(code).action.action if code in action_by_code else "none"
@@ -223,7 +256,9 @@ class ProbationTracker:
                     f"expression factor conflicts with registry: {draft.factor_id}@{draft.factor_version}"
                 )
             registry.register(
-                ExpressionFactor(_factor_spec(draft), draft.expression, draft.financial_hypothesis),
+                ExpressionFactor(
+                    expression_factor_spec(draft), draft.expression, draft.financial_hypothesis
+                ),
                 replace=False,
             )
             bindings.append(
@@ -259,6 +294,54 @@ class ProbationTracker:
         return result
 
     @staticmethod
+    def _evaluate_cross_sectional(
+        registry: FactorRegistry,
+        bindings: Sequence[StrategyFactorBinding],
+        context: FactorContext,
+        symbols: Sequence[str],
+        as_of: dt.date,
+        notes: list[str],
+    ) -> dict[tuple[str, str], dict[str, FactorObservation]]:
+        results: dict[tuple[str, str], dict[str, FactorObservation]] = {}
+        if not symbols:
+            return results
+        for binding in bindings:
+            key = (binding.factor_id, binding.factor_version)
+            if key in results:
+                continue
+            if not registry.has(binding.factor_id, binding.factor_version):
+                continue
+            factor = registry.get(binding.factor_id, binding.factor_version)
+            if not (isinstance(factor, ExpressionFactor) and factor.uses_cross_section):
+                continue
+            by_code: dict[str, FactorObservation] = {}
+            try:
+                panel = factor.compute_panel(context, [as_of], symbols)
+                for row in panel.iter_rows(named=True):
+                    code = str(row["ts_code"])
+                    by_code[code] = factor.make_observation(
+                        ts_code=code,
+                        trade_date=as_of,
+                        available_on=row.get("available_on") or as_of,
+                        value=row.get("value"),
+                        label=row.get("label"),
+                        status=row.get("status"),
+                        source_refs=tuple(
+                            f"stock_stk_factor_pro:{col}" for col in factor.source_columns
+                        ),
+                        inputs={
+                            "expression": factor.expression,
+                            "hypothesis": factor.hypothesis,
+                        },
+                    )
+            except Exception as exc:  # noqa: BLE001
+                notes.append(
+                    f"factor {binding.factor_id}@{binding.factor_version} panel evaluation failed: {exc}"
+                )
+            results[key] = by_code
+        return results
+
+    @staticmethod
     def _evaluate_bindings(
         registry: FactorRegistry,
         bindings: Sequence[StrategyFactorBinding],
@@ -266,12 +349,22 @@ class ProbationTracker:
         code: str,
         as_of: dt.date,
         notes: list[str],
+        cross_sectional: Mapping[tuple[str, str], Mapping[str, FactorObservation]],
     ) -> tuple[FactorObservation | None, ...]:
         observations: list[FactorObservation | None] = []
         for binding in bindings:
             try:
                 factor = registry.get(binding.factor_id, binding.factor_version)
-                observations.append(factor.compute_point(context, code, as_of))
+                key = (binding.factor_id, binding.factor_version)
+                if key in cross_sectional:
+                    obs = cross_sectional[key].get(code)
+                    if obs is None:
+                        obs = factor.make_observation(
+                            ts_code=code, trade_date=as_of, status="missing"
+                        )
+                    observations.append(obs)
+                else:
+                    observations.append(factor.compute_point(context, code, as_of))
             except Exception as exc:  # noqa: BLE001
                 notes.append(
                     f"factor {binding.factor_id}@{binding.factor_version} failed for {code}: {exc}"
@@ -285,10 +378,9 @@ class ProbationTracker:
         bindings: Sequence[StrategyFactorBinding],
         observations: Sequence[FactorObservation | None],
         action: ActionAudit | None,
-        values: Mapping[str, float | None],
-        symbol_count: int,
         registry: FactorRegistry,
-        peer_values: Mapping[str, Sequence[float | None]],
+        bought_by_factor: Mapping[str, Sequence[float | None]],
+        unbought_by_factor: Mapping[str, Sequence[float | None]],
     ) -> tuple[str, str]:
         filter_bindings = [
             (binding, observation)
@@ -319,20 +411,18 @@ class ProbationTracker:
             and observation.value is not None
             and math.isfinite(observation.value)
         ]
-        if ranked and (
-            action is None
-            or any(
-                cls._rank_diverges(
-                    registry,
-                    binding,
-                    observation,
-                    action,
-                    peer_values.get(binding.factor_id, ()),
-                )
-                for binding, observation in ranked
+        if ranked and any(
+            cls._rank_diverges(
+                registry,
+                binding,
+                observation,
+                action,
+                bought_by_factor.get(binding.factor_id, ()),
+                unbought_by_factor.get(binding.factor_id, ()),
             )
+            for binding, observation in ranked
         ):
-            return "rank_shift", "candidate score diverges from the baseline action or peer scores"
+            return "rank_shift", "candidate score diverges from the baseline action or peer ranking"
         return "aligned", "candidate signal does not change the baseline action"
 
     @staticmethod
@@ -380,30 +470,48 @@ class ProbationTracker:
         )
 
     @staticmethod
+    def _orient_score(direction: str, value: float) -> float | None:
+        if direction == "higher_better":
+            return value
+        if direction == "lower_better":
+            return -value
+        return None
+
+    @classmethod
     def _rank_diverges(
+        cls,
         registry: FactorRegistry,
         binding: StrategyFactorBinding,
         observation: FactorObservation,
         action: ActionAudit | None,
-        peer_values: Sequence[float | None],
+        bought_values: Sequence[float | None],
+        unbought_values: Sequence[float | None],
     ) -> bool:
-        if observation.value is None:
+        if observation.value is None or not math.isfinite(observation.value):
             return False
-        finite_peers = {
-            float(value)
-            for value in peer_values
-            if value is not None and math.isfinite(float(value))
-        }
-        if len(finite_peers) > 1:
-            return True
         spec = registry.get(binding.factor_id, binding.factor_version).spec
-        if action is None:
+        oriented = cls._orient_score(spec.direction, float(observation.value))
+        if oriented is None:
             return False
-        if spec.direction == "higher_better":
-            return observation.value < 0.0
-        if spec.direction == "lower_better":
-            return observation.value > 0.0
-        return False
+        if action is not None:
+            if oriented < 0.0:
+                return True
+            unbought_scores = [
+                score
+                for val in unbought_values
+                if val is not None
+                and math.isfinite(float(val))
+                and (score := cls._orient_score(spec.direction, float(val))) is not None
+            ]
+            return any(peer > oriented for peer in unbought_scores)
+        bought_scores = [
+            score
+            for val in bought_values
+            if val is not None
+            and math.isfinite(float(val))
+            and (score := cls._orient_score(spec.direction, float(val))) is not None
+        ]
+        return any(oriented > peer for peer in bought_scores)
 
     def _settle_due(
         self,
@@ -416,9 +524,15 @@ class ProbationTracker:
     ) -> None:
         settled_keys = {
             (item.source_trade_date, item.ts_code, item.horizon_days)
-            for item in self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
+            for item in self.store.list_probation_settlements(probation.probation_id)
         }
-        dates = sorted({item.trade_date for item in observations if item.trade_date <= as_of})
+        dates = sorted(
+            {
+                item.trade_date
+                for item in observations
+                if item.trade_date <= as_of and item.trade_date.weekday() < 5
+            }
+        )
         for observation in observations:
             if observation.trade_date >= as_of:
                 continue

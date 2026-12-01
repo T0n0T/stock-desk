@@ -20,7 +20,7 @@ from pydantic import ConfigDict, Field, field_serializer, field_validator, model
 
 from stock_desk.contracts import Frozen
 from stock_desk.factors.evaluator import FactorEvalReport
-from stock_desk.factors.models import StrategyFactorBinding
+from stock_desk.factors.models import FactorSpec, StrategyFactorBinding
 from stock_desk.investor.models import InvestorScope
 from stock_desk.router.models import PerformanceWindow
 
@@ -135,6 +135,19 @@ class ExpressionFactorDraft(EvolutionModel):
     expression: Text
     financial_hypothesis: str = Field(min_length=4)
     role: FactorBindingRole = "context_filter"
+
+
+def expression_factor_spec(draft: ExpressionFactorDraft) -> FactorSpec:
+    """Build the canonical candidate FactorSpec for an ExpressionFactorDraft."""
+    return FactorSpec(
+        factor_id=draft.factor_id,
+        version=draft.factor_version,
+        name=f"受控表达式因子 {draft.factor_id}",
+        category="price_volume",
+        status="candidate",
+        as_of_rule="trade_date <= as_of (受控 akquant 表达式)",
+        description=f"进化研究临时表达式：{draft.expression}",
+    )
 
 
 class EvolutionExperiment(EvolutionModel):
