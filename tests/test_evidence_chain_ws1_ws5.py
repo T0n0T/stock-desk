@@ -20,19 +20,19 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from qr.contracts import AnalysisBrief, DbEvidence, EvidenceTier, SourceObservation
-from qr.investor.models import InvestorScope
-from qr.research import documents, fundamentals, microstructure, pools
-from qr.research.web_search import (
+from stock_desk.contracts import AnalysisBrief, DbEvidence, EvidenceTier, SourceObservation
+from stock_desk.investor.models import InvestorScope
+from stock_desk.research import documents, fundamentals, microstructure, pools
+from stock_desk.research.web_search import (
     BochaSearchProvider,
     DeepSeekSearchProvider,
     WebSearchService,
     build_deepseek_query,
     parse_published_date,
 )
-from qr.tools.investor_tools import investor_tools
-from qr.tools.research_tools import ResearchData, research_tools
-from qr.tools.router_tools import _brief, router_tools
+from stock_desk.tools.investor_tools import investor_tools
+from stock_desk.tools.research_tools import ResearchData, research_tools
+from stock_desk.tools.router_tools import _brief, router_tools
 
 DAY = dt.date(2026, 11, 27)
 
@@ -109,11 +109,11 @@ def test_ws1_fundamentals_projects_total_mv_and_fcf_variants(monkeypatch):
 
 
 def test_ws1_investor_watch_accepts_source_refs(tmp_path):
-    from qr.investor.models import PolicyContext
-    from qr.roles.loader import load_roles
-    from qr.store.repository import InvestorRepository
-    from qr.store.sqlite import StateStore
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.investor.models import PolicyContext
+    from stock_desk.roles.loader import load_roles
+    from stock_desk.store.repository import InvestorRepository
+    from stock_desk.store.sqlite import StateStore
+    from stock_desk.tools.investor_tools import InvestorTools
 
     store = StateStore(tmp_path / "state.sqlite3", temporary_replay=True)
     repo = InvestorRepository(store)
@@ -518,9 +518,9 @@ def test_ws5_fetch_cache_key_includes_caller_published_date():
 
 
 def test_ws4_and_ws5_tool_isolation_and_observation_propagation(tmp_path):
-    from qr.roles.loader import load_roles
-    from qr.store.sqlite import StateStore
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.roles.loader import load_roles
+    from stock_desk.store.sqlite import StateStore
+    from stock_desk.tools.investor_tools import InvestorTools
 
     # 网络搜索、微观结构与 PDF 解析工具仅出现在 researcher 工具面，绝不暴露给 investor 或 router
     researcher_only = {

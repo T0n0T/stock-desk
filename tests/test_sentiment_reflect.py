@@ -12,7 +12,7 @@ import datetime as dt
 
 import pytest
 
-from qr.research import sentiment as sent
+from stock_desk.research import sentiment as sent
 
 
 @pytest.fixture(scope="module")

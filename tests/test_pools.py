@@ -7,15 +7,15 @@ import datetime as dt
 import duckdb
 import pytest
 
-from qr.investor.models import (
+from stock_desk.investor.models import (
     AccountContext,
     ActionIntent,
     EvidenceFact,
     InvestorScope,
     PolicyContext,
 )
-from qr.policy.rules import evaluate_action, get_policy
-from qr.research import fundamentals, pools
+from stock_desk.policy.rules import evaluate_action, get_policy
+from stock_desk.research import fundamentals, pools
 
 DAY = dt.date(2026, 11, 27)
 
@@ -796,8 +796,8 @@ def test_yangjia_and_zuoshou_policies_enforce_gates():
 
 
 def test_facts_from_evidence_deduplicates_duplicate_field_names():
-    from qr.contracts import DbEvidence
-    from qr.policy.evidence import facts_from_evidence
+    from stock_desk.contracts import DbEvidence
+    from stock_desk.policy.evidence import facts_from_evidence
 
     evidence = (
         DbEvidence(

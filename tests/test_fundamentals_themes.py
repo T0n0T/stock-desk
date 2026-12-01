@@ -11,9 +11,9 @@ import datetime as dt
 
 import pytest
 
-from qr.research import fundamentals as fu
-from qr.research import stock_cache as sc
-from qr.research import themes as th
+from stock_desk.research import fundamentals as fu
+from stock_desk.research import stock_cache as sc
+from stock_desk.research import themes as th
 
 
 @pytest.fixture(scope="module")

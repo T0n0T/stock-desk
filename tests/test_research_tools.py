@@ -1,8 +1,8 @@
 import datetime as dt
 import math
 
-from qr.research import fundamentals
-from qr.tools.research_tools import ResearchData
+from stock_desk.research import fundamentals
+from stock_desk.tools.research_tools import ResearchData
 
 DAY = dt.date(2026, 11, 27)
 CODE = "301391.SZ"
@@ -96,7 +96,7 @@ class _CountingData:
 
 
 def test_read_only_tools_return_cached_results_without_refetching():
-    from qr.tools.research_tools import research_tools
+    from stock_desk.tools.research_tools import research_tools
 
     data = _CountingData()
     tools = {

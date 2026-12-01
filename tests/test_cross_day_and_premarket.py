@@ -13,26 +13,26 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from test_harness_deepagents import DAY, OTHER_CODE, ScriptedModel
 
-from qr.broker.models import OrderStatus
-from qr.broker.service import PaperBroker
-from qr.broker.store import BrokerStore
-from qr.contracts import DbEvidence, JobStatus, SourceObservation
-from qr.harness.runner import run_harness
-from qr.investor.models import InvestorScope, PolicyContext
-from qr.ledger.models import CashFlow
-from qr.ledger.service import PaperLedger
-from qr.policy.evidence import facts_from_evidence
-from qr.research.overnight import (
+from stock_desk.broker.models import OrderStatus
+from stock_desk.broker.service import PaperBroker
+from stock_desk.broker.store import BrokerStore
+from stock_desk.contracts import DbEvidence, JobStatus, SourceObservation
+from stock_desk.harness.runner import run_harness
+from stock_desk.investor.models import InvestorScope, PolicyContext
+from stock_desk.ledger.models import CashFlow
+from stock_desk.ledger.service import PaperLedger
+from stock_desk.policy.evidence import facts_from_evidence
+from stock_desk.research.overnight import (
     GlobalIndexQuote,
     OvernightBrief,
     OvernightCollector,
     resolve_proxy,
 )
-from qr.research.web_search import SearchHit, WebSearchBundle, WebSearchService
-from qr.roles.loader import load_roles
-from qr.store.repository import InvestorRepository
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.research.web_search import SearchHit, WebSearchBundle, WebSearchService
+from stock_desk.roles.loader import load_roles
+from stock_desk.store.repository import InvestorRepository
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 NEXT_DAY = DAY + dt.timedelta(days=1)
 CODE_A = OTHER_CODE  # 300750.SZ
@@ -198,7 +198,7 @@ class _EmptyPoolFollowUpResearch:
 
 
 class _FollowUpScriptedModel(ScriptedModel):
-    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+    def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
         system = messages[0].text
         previous = [m for m in messages if isinstance(m, ToolMessage)]
         last = previous[-1] if previous else None
@@ -210,7 +210,7 @@ class _FollowUpScriptedModel(ScriptedModel):
         if "阶段 invest。" in system:
             if not last:
                 calls = [call("task", subagent_type=INVESTOR, description="复核存量预案并决策")]
-        elif "candidate_pool" in qr_tools:
+        elif "candidate_pool" in stock_desk_tools:
             if not last:
                 calls = [call("candidate_pool", pool="yangjia_emotion_pool")]
             elif last.name == "candidate_pool":
@@ -219,7 +219,7 @@ class _FollowUpScriptedModel(ScriptedModel):
                 calls = [call("stock_quote", ts_code=CODE_A)]
             elif last.name == "stock_quote":
                 calls = [call("save_analysis", ts_code=CODE_A, summary="存量预案跟踪：跌破5日线")]
-        elif "assigned_research" in qr_tools:
+        elif "assigned_research" in stock_desk_tools:
             if not last:
                 calls = [call("state")]
             elif last.name == "state":
@@ -249,7 +249,11 @@ class _FollowUpScriptedModel(ScriptedModel):
                 ]
         else:
             return super()._generate(
-                messages, stop=stop, run_manager=run_manager, qr_tools=qr_tools, **kwargs
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                stock_desk_tools=stock_desk_tools,
+                **kwargs,
             )
         return ChatResult(
             generations=[ChatGeneration(message=AIMessage(content="ok", tool_calls=calls))]
@@ -356,14 +360,14 @@ class _FollowUpWithFactorEvidenceResearch(_EmptyPoolFollowUpResearch):
 class _FactorSheetCheckModel(_FollowUpScriptedModel):
     captured_factor_sheet: dict | None = None
 
-    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+    def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
         previous = [m for m in messages if isinstance(m, ToolMessage)]
         last = previous[-1] if previous else None
 
         def call(name, **args):
             return {"name": name, "args": args, "id": uuid4().hex, "type": "tool_call"}
 
-        if "assigned_research" in qr_tools:
+        if "assigned_research" in stock_desk_tools:
             if last and last.name == "assigned_research":
                 return ChatResult(
                     generations=[
@@ -400,7 +404,11 @@ class _FactorSheetCheckModel(_FollowUpScriptedModel):
                     generations=[ChatGeneration(message=AIMessage(content="ok", tool_calls=[]))]
                 )
         return super()._generate(
-            messages, stop=stop, run_manager=run_manager, qr_tools=qr_tools, **kwargs
+            messages,
+            stop=stop,
+            run_manager=run_manager,
+            stock_desk_tools=stock_desk_tools,
+            **kwargs,
         )
 
 
@@ -440,7 +448,7 @@ def test_follow_up_target_populates_factor_sheet_without_pool_hit(tmp_path):
 def test_evaluate_follow_up_metrics_in_memory_duckdb_no_lookahead():
     import duckdb
 
-    from qr.research.pools import evaluate_follow_up_metrics
+    from stock_desk.research.pools import evaluate_follow_up_metrics
 
     con = duckdb.connect(":memory:")
     con.execute(
@@ -532,21 +540,21 @@ def test_evaluate_follow_up_metrics_in_memory_duckdb_no_lookahead():
 
 
 def test_resolve_proxy_env_precedence(monkeypatch):
-    monkeypatch.delenv("QR_HTTP_PROXY", raising=False)
+    monkeypatch.delenv("STOCK_DESK_HTTP_PROXY", raising=False)
     monkeypatch.delenv("HTTPS_PROXY", raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
     monkeypatch.delenv("HTTP_PROXY", raising=False)
     monkeypatch.delenv("http_proxy", raising=False)
-    monkeypatch.delenv("QR_DISABLE_DEFAULT_PROXY", raising=False)
+    monkeypatch.delenv("STOCK_DESK_DISABLE_DEFAULT_PROXY", raising=False)
 
     assert resolve_proxy() == "http://192.168.2.8:7890"
     assert resolve_proxy("") is None
     assert resolve_proxy("http://127.0.0.1:8080") == "http://127.0.0.1:8080"
 
-    monkeypatch.setenv("QR_DISABLE_DEFAULT_PROXY", "1")
+    monkeypatch.setenv("STOCK_DESK_DISABLE_DEFAULT_PROXY", "1")
     assert resolve_proxy() is None
 
-    monkeypatch.setenv("QR_HTTP_PROXY", "http://10.0.0.1:7890")
+    monkeypatch.setenv("STOCK_DESK_HTTP_PROXY", "http://10.0.0.1:7890")
     assert resolve_proxy() == "http://10.0.0.1:7890"
 
 
@@ -652,7 +660,7 @@ def test_overnight_collector_filters_future_yahoo_bars_and_cls_news():
 
 
 class _PremarketScriptedModel(ScriptedModel):
-    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+    def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
         system = messages[0].text
         previous = [m for m in messages if isinstance(m, ToolMessage)]
         last = previous[-1] if previous else None
@@ -666,7 +674,7 @@ class _PremarketScriptedModel(ScriptedModel):
                 calls = [
                     call("task", subagent_type=INVESTOR, description="盘前复核未结案预案与挂单")
                 ]
-        elif "overnight_brief" in qr_tools:
+        elif "overnight_brief" in stock_desk_tools:
             if not last:
                 calls = [call("state")]
             elif last.name == "state":
@@ -686,7 +694,11 @@ class _PremarketScriptedModel(ScriptedModel):
                 ]
         else:
             return super()._generate(
-                messages, stop=stop, run_manager=run_manager, qr_tools=qr_tools, **kwargs
+                messages,
+                stop=stop,
+                run_manager=run_manager,
+                stock_desk_tools=stock_desk_tools,
+                **kwargs,
             )
         return ChatResult(
             generations=[ChatGeneration(message=AIMessage(content="ok", tool_calls=calls))]
@@ -704,8 +716,8 @@ def test_premarket_mode_auto_cancels_working_buy_order_on_invalidated_plan(tmp_p
             ledger.cash(SCOPE, CashFlow(trade_date=DAY, amount="100000"), key="seed")
         plan = _seed_plan(store, day=DAY, code=CODE_A, run_id="run-t")
         # Also import a decision package (required by yangjia buy policy)
-        from qr.contracts import Decision, Stance
-        from qr.policy.evidence import context_from_decision
+        from stock_desk.contracts import Decision, Stance
+        from stock_desk.policy.evidence import context_from_decision
 
         dec = Decision(
             agent=INVESTOR,

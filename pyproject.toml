@@ -3,7 +3,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "quant-research"
+name = "stock-desk"
 version = "0.1.0"
 description = "A股量化投研、声明式投资人和 Deep Agents 编排"
 readme = "README.md"
@@ -21,10 +21,10 @@ dependencies = [
 ]
 
 [project.scripts]
-qr = "qr.cli:main"
+stock-desk = "stock_desk.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/qr"]
+packages = ["src/stock_desk"]
 
 [dependency-groups]
 dev = ["pytest>=8.0", "ruff>=0.6"]
@@ -34,7 +34,7 @@ line-length = 100
 target-version = "py313"
 
 [tool.ruff.lint.per-file-ignores]
-"src/qr/research/{fundamentals,macro,sentiment}.py" = ["BLE001"]
+"src/stock_desk/research/{fundamentals,macro,sentiment}.py" = ["BLE001"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

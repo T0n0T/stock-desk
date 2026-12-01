@@ -12,14 +12,14 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/qr/router/models.py` | 投资人、预案、收益快照、状态、追问、提案与汇总契约 |
-| `src/qr/router/state.py` | SQLite 事务、快照幂等、按日期查询、请求与回答 |
-| `src/qr/router/health.py` | 无 IO 的窗口评估 |
-| `src/qr/router/summary.py` | 运行结果汇总、追问生成与状态落盘 |
-| `src/qr/router/display.py` | DisplaySkill 抽象、Markdown/JSON 实现 |
-| `src/qr/router/commands.py` | 离线 CLI 适配与文件校验 |
-| `src/qr/cli.py` | 注册 router-report、performance-import、review-prompt、review-answer |
-| `src/qr/agents/base.py` | 投资人策略版本与模式声明 |
+| `src/stock_desk/router/models.py` | 投资人、预案、收益快照、状态、追问、提案与汇总契约 |
+| `src/stock_desk/router/state.py` | SQLite 事务、快照幂等、按日期查询、请求与回答 |
+| `src/stock_desk/router/health.py` | 无 IO 的窗口评估 |
+| `src/stock_desk/router/summary.py` | 运行结果汇总、追问生成与状态落盘 |
+| `src/stock_desk/router/display.py` | DisplaySkill 抽象、Markdown/JSON 实现 |
+| `src/stock_desk/router/commands.py` | 离线 CLI 适配与文件校验 |
+| `src/stock_desk/cli.py` | 注册 router-report、performance-import、review-prompt、review-answer |
+| `src/stock_desk/agents/base.py` | 投资人策略版本与模式声明 |
 | `skills/investor-router/SKILL.md` | 顶层 agent 调用和展示流程 |
 | `tests/test_router.py` | 领域与仓储、汇总、CLI 回归 |
 | `docs/04-router与投资人状态.md` | 运行方法、输入格式、边界 |
@@ -72,7 +72,7 @@ assert past_request.proposal is None
 ## Validation record
 
 - `.venv/bin/python -m pytest tests/ -q`: **129 passed**, 3 existing `Pandas4Warning` warnings from `akquant`.
-- Ruff check and format check pass for `src/qr/router/{models,state,health,summary,display,commands}.py`, `src/qr/cli.py`, `src/qr/agents/base.py`, and `tests/test_router.py`. Existing `daily.py` and strategy workers retain 11 pre-existing lint findings (broad exception handling, unused import, string concatenation, and integer cast) and legacy formatting; these files are not reformatted in full.
+- Ruff check and format check pass for `src/stock_desk/router/{models,state,health,summary,display,commands}.py`, `src/stock_desk/cli.py`, `src/stock_desk/agents/base.py`, and `tests/test_router.py`. Existing `daily.py` and strategy workers retain 11 pre-existing lint findings (broad exception handling, unused import, string concatenation, and integer cast) and legacy formatting; these files are not reformatted in full.
 - `git diff --check` is clean. `skills/investor-router` passes the skill validator.
 - All four JSON examples in the router guide validate against their domain models. The existing 2026-11-27 run produces `data/reports/2026-11-27_62d6f0240849.{json,md}`; both investors correctly report missing paper NAV, with no fabricated returns or review requests.
 - Read-only review found and verified fixes for ambiguous request IDs, daily JSON output, preview memory writes, and live worker version/mode labeling. Final focused configuration checks: 6 passed.

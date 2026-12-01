@@ -1,4 +1,4 @@
-# quant-research 文档
+# stock-desk 文档
 
 | 文档 | 内容 |
 |---|---|

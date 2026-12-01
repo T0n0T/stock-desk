@@ -10,14 +10,20 @@ from threading import Barrier
 
 import pytest
 
-from qr.cli import main
-from qr.investor.models import ActionAudit, ActionCheck, ActionIntent, InvestorScope, PolicyContext
-from qr.ledger.models import CashFlow, PaperFill
-from qr.ledger.service import PaperLedger
-from qr.router.models import InvestorDefinition
-from qr.store.repository import InvestorRepository
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.cli import main
+from stock_desk.investor.models import (
+    ActionAudit,
+    ActionCheck,
+    ActionIntent,
+    InvestorScope,
+    PolicyContext,
+)
+from stock_desk.ledger.models import CashFlow, PaperFill
+from stock_desk.ledger.service import PaperLedger
+from stock_desk.router.models import InvestorDefinition
+from stock_desk.store.repository import InvestorRepository
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 DAY = date(2026, 11, 24)
 NEXT = date(2026, 11, 25)
@@ -82,8 +88,8 @@ def audit(
 
 @pytest.fixture
 def broker(tmp_path):
-    from qr.broker.service import PaperBroker
-    from qr.broker.store import BrokerStore
+    from stock_desk.broker.service import PaperBroker
+    from stock_desk.broker.store import BrokerStore
 
     with StateStore(tmp_path / "state.db") as state, BrokerStore(tmp_path / "broker.db") as store:
         ledger = PaperLedger(state)
@@ -92,7 +98,7 @@ def broker(tmp_path):
 
 
 def bar(**updates):
-    from qr.broker.models import MarketBar
+    from stock_desk.broker.models import MarketBar
 
     values = {"open": "9", "low": "8", "high": "11", "close": "10", "volume": 1000}
     return MarketBar(**(values | updates))
@@ -330,8 +336,8 @@ def test_day_order_cannot_match_on_the_next_day(broker):
 
 
 def test_concurrent_submit_serializes_reservations(broker, tmp_path):
-    from qr.broker.service import PaperBroker
-    from qr.broker.store import BrokerStore
+    from stock_desk.broker.service import PaperBroker
+    from stock_desk.broker.store import BrokerStore
 
     orders = (audit(broker.ledger, "one"), audit(broker.ledger, "two", code=OTHER))
     latch = Barrier(2)

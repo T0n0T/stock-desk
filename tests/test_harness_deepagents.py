@@ -7,13 +7,13 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 
-from qr.contracts import DbEvidence, FilterHit, JobStatus
-from qr.harness.runner import run_harness
-from qr.investor.models import InvestorScope
-from qr.ledger.models import CashFlow
-from qr.roles.loader import load_roles
-from qr.router.models import PerformanceSnapshot
-from qr.store.sqlite import StateStore
+from stock_desk.contracts import DbEvidence, FilterHit, JobStatus
+from stock_desk.harness.runner import run_harness
+from stock_desk.investor.models import InvestorScope
+from stock_desk.ledger.models import CashFlow
+from stock_desk.roles.loader import load_roles
+from stock_desk.router.models import PerformanceSnapshot
+from stock_desk.store.sqlite import StateStore
 
 DAY = dt.date(2026, 11, 27)
 CODE = "000001.SZ"
@@ -49,14 +49,14 @@ class ScriptedModel(BaseChatModel):
 
     @property
     def _llm_type(self):
-        return "qr-offline-test"
+        return "stock-desk-offline-test"
 
     def bind_tools(self, tools, **kwargs):
-        return self.bind(qr_tools=tuple(tool.name for tool in tools))
+        return self.bind(stock_desk_tools=tuple(tool.name for tool in tools))
 
-    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+    def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
         system = messages[0].text
-        self._seen.append((system, qr_tools))
+        self._seen.append((system, stock_desk_tools))
         previous = [message for message in messages if isinstance(message, ToolMessage)]
         last = previous[-1] if previous else None
 
@@ -82,7 +82,7 @@ class ScriptedModel(BaseChatModel):
             if last and last.name == "report_summary":
                 self._summaries.append(json.loads(last.content))
             calls = [] if last else [call("report_summary")]
-        elif "candidate_pool" in qr_tools:
+        elif "candidate_pool" in stock_desk_tools:
             stages = [
                 call("candidate_pool", pool="quality_screen"),
                 call("candidate_pool", pool="yangjia_emotion_pool"),
@@ -93,7 +93,7 @@ class ScriptedModel(BaseChatModel):
                 stages.append(call("save_analysis", ts_code=OTHER_CODE, summary="养家主线研究"))
                 stages.append(call("save_analysis", ts_code=THIRD_CODE, summary="作手反包研究"))
             calls = stages[len(previous) : len(previous) + 1]
-        elif "assigned_research" in qr_tools:
+        elif "assigned_research" in stock_desk_tools:
             if not last:
                 calls = [call("state")]
             elif last.name == "state":
@@ -189,7 +189,7 @@ class ScriptedModel(BaseChatModel):
                     }
                 )
                 calls = [steps[last.name]] if last.name in steps else []
-        elif "respond_review" in qr_tools:
+        elif "respond_review" in stock_desk_tools:
             if not last:
                 calls = [call("state")]
             elif last.name == "state":
@@ -207,7 +207,7 @@ class ScriptedModel(BaseChatModel):
             else:
                 calls = []
         else:
-            raise AssertionError((system, qr_tools))
+            raise AssertionError((system, stock_desk_tools))
         message = AIMessage(content="工作已汇总" if not calls else "", tool_calls=calls)
         return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -341,9 +341,9 @@ def test_assessment_saved_after_decision_is_still_audited(tmp_path):
 def test_investor_tools_reject_cross_symbol_writes_in_harness(tmp_path):
     import pytest
 
-    from qr.contracts import AnalysisBrief
-    from qr.harness.runner import _Run
-    from qr.tools.investor_tools import investor_tools
+    from stock_desk.contracts import AnalysisBrief
+    from stock_desk.harness.runner import _Run
+    from stock_desk.tools.investor_tools import investor_tools
 
     roles = load_roles()
     buffett_def = roles["buffett"].definition()

@@ -12,19 +12,19 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from pydantic import PrivateAttr
 from test_harness_deepagents import DAY, OTHER_CODE, ScriptedModel
 
-from qr.broker.models import BrokerAccountView, MarketBar
-from qr.broker.service import PaperBroker
-from qr.broker.store import BrokerStore
-from qr.cli import main
-from qr.contracts import DbEvidence, FilterHit, JobStatus
-from qr.harness.runner import run_harness
-from qr.investor.models import InvestorScope
-from qr.ledger.models import CashFlow
-from qr.ledger.service import PaperLedger
-from qr.policy.rules import POLICIES
-from qr.roles.loader import load_roles
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.broker.models import BrokerAccountView, MarketBar
+from stock_desk.broker.service import PaperBroker
+from stock_desk.broker.store import BrokerStore
+from stock_desk.cli import main
+from stock_desk.contracts import DbEvidence, FilterHit, JobStatus
+from stock_desk.harness.runner import run_harness
+from stock_desk.investor.models import InvestorScope
+from stock_desk.ledger.models import CashFlow
+from stock_desk.ledger.service import PaperLedger
+from stock_desk.policy.rules import POLICIES
+from stock_desk.roles.loader import load_roles
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 NEXT = DAY + dt.timedelta(days=3)
 CODE = OTHER_CODE
@@ -58,7 +58,7 @@ class BrokerScriptedModel(ScriptedModel):
     record_buy: bool = False
     _states: list[BrokerAccountView] = PrivateAttr(default_factory=list)
 
-    def _generate(self, messages, stop=None, run_manager=None, qr_tools=(), **kwargs):
+    def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
         system = messages[0].text
         previous = [message for message in messages if isinstance(message, ToolMessage)]
         last = previous[-1] if previous else None
@@ -70,12 +70,12 @@ class BrokerScriptedModel(ScriptedModel):
         if "阶段 invest。" in system:
             if not last:
                 calls = [call("task", subagent_type=INVESTOR, description="完成当日研究")]
-        elif "candidate_pool" in qr_tools:
+        elif "candidate_pool" in stock_desk_tools:
             if not last:
                 calls = [call("candidate_pool", pool="yangjia_emotion_pool")]
             elif last.name == "candidate_pool":
                 calls = [call("save_analysis", ts_code=CODE, summary="养家主线研究")]
-        elif "assigned_research" in qr_tools:
+        elif "assigned_research" in stock_desk_tools:
             if not last:
                 calls = [call("state")]
             elif last.name == "state":
@@ -124,7 +124,7 @@ class BrokerScriptedModel(ScriptedModel):
             if last:
                 assert last.status == "success", last.text
         else:
-            return super()._generate(messages, stop, run_manager, qr_tools, **kwargs)
+            return super()._generate(messages, stop, run_manager, stock_desk_tools, **kwargs)
         message = AIMessage(content="工作已汇总" if not calls else "", tool_calls=calls)
         return ChatResult(generations=[ChatGeneration(message=message)])
 
@@ -250,7 +250,7 @@ def test_investor_state_reads_broker_from_worker_thread(databases):
 
 
 def test_cli_accepts_explicit_broker_and_market_bars(tmp_path, monkeypatch, capsys, databases):
-    from qr.harness import runner
+    from stock_desk.harness import runner
 
     received = {}
 

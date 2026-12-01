@@ -10,19 +10,19 @@ import duckdb
 import polars as pl
 import pytest
 
-from qr.cli import main as cli_main
-from qr.evolution import (
+from stock_desk.cli import main as cli_main
+from stock_desk.evolution import (
     BacktestComparison,
     EvolutionExperiment,
     EvolutionGate,
     EvolutionService,
     EvolutionStore,
 )
-from qr.factors import DEFAULT_REGISTRY
-from qr.factors.expression import ExpressionFactor
-from qr.factors.models import StrategyFactorBinding
-from qr.router.models import OptimizationProposal, OptimizationRequest, PerformanceWindow
-from qr.store.sqlite import StateStore
+from stock_desk.factors import DEFAULT_REGISTRY
+from stock_desk.factors.expression import ExpressionFactor
+from stock_desk.factors.models import StrategyFactorBinding
+from stock_desk.router.models import OptimizationProposal, OptimizationRequest, PerformanceWindow
+from stock_desk.store.sqlite import StateStore
 
 
 def _sample_request(*, with_proposal: bool = True) -> OptimizationRequest:

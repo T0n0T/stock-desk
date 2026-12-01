@@ -4,8 +4,8 @@ Research date: 2026-11-29. The two checkouts were inspected read-only. All cited
 
 | Repository | Pinned commit | Primary source |
 |---|---|---|
-| [xbtlin/ai-berkshire](https://github.com/xbtlin/ai-berkshire/tree/1a4a447271560531f504eac997b8674b2766ae8a) | `1a4a447271560531f504eac997b8674b2766ae8a` | `/tmp/qr-investor-references.8AHbIi/ai-berkshire` |
-| [wbh604/UZI-Skill](https://github.com/wbh604/UZI-Skill/tree/1306528f989987a79547d550f206ad93e48c5772) | `1306528f989987a79547d550f206ad93e48c5772` | `/tmp/qr-investor-references.8AHbIi/UZI-Skill` |
+| [xbtlin/ai-berkshire](https://github.com/xbtlin/ai-berkshire/tree/1a4a447271560531f504eac997b8674b2766ae8a) | `1a4a447271560531f504eac997b8674b2766ae8a` | `/tmp/stock-desk-investor-references.8AHbIi/ai-berkshire` |
+| [wbh604/UZI-Skill](https://github.com/wbh604/UZI-Skill/tree/1306528f989987a79547d550f206ad93e48c5772) | `1306528f989987a79547d550f206ad93e48c5772` | `/tmp/stock-desk-investor-references.8AHbIi/UZI-Skill` |
 
 ## Strategy rules and action review
 

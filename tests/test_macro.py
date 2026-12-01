@@ -11,7 +11,7 @@ import datetime as dt
 
 import pytest
 
-from qr.research import macro
+from stock_desk.research import macro
 
 
 @pytest.fixture(scope="module")

@@ -153,7 +153,7 @@ blocked/unknown 的意图仍保留审计，便于复盘违纪倾向；任何结�
 
 ## 接入与展示
 
-新增 `src/qr/investor/`，分离契约、策略检查器、存储与工具；CLI 仅适配参数和输出。
+新增 `src/stock_desk/investor/`，分离契约、策略检查器、存储与工具；CLI 仅适配参数和输出。
 现有 InvestorWorker 接收可选的绑定工具，提示词增加工具流程与权限说明；已有无工具调用保持可运行。
 当前 LLM 客户端只有 JSON completion，本期交付 Python 工具接口和 CLI，供宿主/router agent 调用，
 不会把“在 prompt 里列工具名”宣传为模型已有函数调用循环。

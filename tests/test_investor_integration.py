@@ -5,11 +5,11 @@ import json
 
 import pytest
 
-from qr.contracts import DbEvidence, Decision, JobKind, RunReport
-from qr.router.models import InvestorDefinition
-from qr.router.summary import build_report
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.contracts import DbEvidence, Decision, JobKind, RunReport
+from stock_desk.router.models import InvestorDefinition
+from stock_desk.router.summary import build_report
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 DAY = dt.date(2026, 11, 27)
 NOW = dt.datetime(2026, 11, 27, 16, tzinfo=dt.UTC)
@@ -46,9 +46,9 @@ def run(name="yangjia"):
 
 
 def test_full_tool_chain_aggregates_actions_research_and_sources(tmp_path):
-    from qr.investor.models import ThesisReview
-    from qr.router.display import MarkdownDisplaySkill
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import ThesisReview
+    from stock_desk.router.display import MarkdownDisplaySkill
+    from stock_desk.store.repository import InvestorRepository
 
     d, source = definition(), run()
     with StateStore(tmp_path / "state.db") as store:
@@ -110,7 +110,7 @@ def test_full_tool_chain_aggregates_actions_research_and_sources(tmp_path):
 
 
 def test_cli_check_rejects_forged_verdict_and_answer_is_scoped(tmp_path, capsys):
-    from qr.cli import main
+    from stock_desk.cli import main
 
     path = tmp_path / "fake.json"
     path.write_text(json.dumps({"action": "buy", "reason": "try", "verdict": "pass"}))
@@ -138,7 +138,7 @@ def test_cli_check_rejects_forged_verdict_and_answer_is_scoped(tmp_path, capsys)
 
 
 def test_tool_review_answer_visible_in_router(tmp_path, capsys):
-    from qr.router.models import PerformanceSnapshot, ReviewPolicy
+    from stock_desk.router.models import PerformanceSnapshot, ReviewPolicy
 
     d = definition("buffett").model_copy(update={"review_policy": ReviewPolicy(window_size=1)})
     source = run("buffett")
@@ -175,7 +175,7 @@ def test_tool_review_answer_visible_in_router(tmp_path, capsys):
             other.respond_review(
                 request.request_id, analysis="x", changes=("y",), validation_plan="z"
             )
-    from qr.cli import main
+    from stock_desk.cli import main
 
     path = tmp_path / "answer.json"
     path.write_text(
@@ -214,9 +214,9 @@ def test_tool_review_answer_visible_in_router(tmp_path, capsys):
 
 
 def test_cli_real_run_plan_check_action_roundtrip_and_all_previews_are_readonly(tmp_path, capsys):
-    from qr.cli import main
-    from qr.investor.models import ThesisReview
-    from qr.store.repository import InvestorAssessment
+    from stock_desk.cli import main
+    from stock_desk.investor.models import ThesisReview
+    from stock_desk.store.repository import InvestorAssessment
 
     today = dt.datetime.now(dt.UTC).date()
     source = run().model_copy(

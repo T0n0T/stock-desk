@@ -3,16 +3,16 @@ import datetime as dt
 import pytest
 from pydantic import ValidationError
 
-from qr.contracts import DbEvidence, Decision, JobKind, RunReport, Stance
-from qr.investor.models import (
+from stock_desk.contracts import DbEvidence, Decision, JobKind, RunReport, Stance
+from stock_desk.investor.models import (
     AccountContext,
     ActionIntent,
     EvidenceFact,
     InvestorScope,
     PolicyContext,
 )
-from qr.policy.evidence import audit_decision, context_from_decision, context_from_run
-from qr.policy.rules import evaluate_action, get_policy
+from stock_desk.policy.evidence import audit_decision, context_from_decision, context_from_run
+from stock_desk.policy.rules import evaluate_action, get_policy
 
 DAY = dt.date(2026, 11, 27)
 
@@ -607,7 +607,7 @@ def test_run_adapter_preserves_later_source_availability_in_historical_audit():
 
 
 def test_typed_source_records_support_annual_values_and_moat_assessments():
-    from qr.investor.models import MoatAssessment, MoatDimension, YearValue
+    from stock_desk.investor.models import MoatAssessment, MoatDimension, YearValue
 
     years = [YearValue(year=year, value=17, available_on=DAY) for year in range(2021, 2026)]
     assert rule(evaluate(buffett_context(roe_5y=years)), "buffett.roe_5y").status == "pass"
@@ -632,7 +632,7 @@ def test_typed_source_records_support_annual_values_and_moat_assessments():
 def test_malformed_stance_and_moat_dimension_names_are_unknown(malformed):
     check = evaluate(yangjia_context(stance=malformed), investor="yangjia")
     assert rule(check, "yangjia.conviction_cap").status == "unknown"
-    from qr.policy.rules import evaluate_research
+    from stock_desk.policy.rules import evaluate_research
 
     audit = evaluate_research(
         intent("observe", "yangjia"),
@@ -666,7 +666,7 @@ def test_unrepresentable_numeric_evidence_is_unknown(field, huge):
 def test_buffett_research_audit_validates_raw_output_even_with_complete_financials(
     stance, conviction
 ):
-    from qr.policy.rules import evaluate_research
+    from stock_desk.policy.rules import evaluate_research
 
     check = evaluate_research(
         intent("observe"),
@@ -688,7 +688,7 @@ def test_buffett_research_audit_validates_raw_output_even_with_complete_financia
     ],
 )
 def test_buffett_research_audit_enforces_ability_circle(ability, stance, conviction, expected):
-    from qr.policy.rules import evaluate_research
+    from stock_desk.policy.rules import evaluate_research
 
     check = evaluate_research(
         intent("observe"),
@@ -725,7 +725,7 @@ def test_run_adapter_rejects_inconsistent_or_unusable_source_chronology(started,
     ["rule_id", "action_id", "strategy_version", "checker_revision", "input_hash", "rules_hash"],
 )
 def test_policy_output_identifiers_reject_path_like_values(field):
-    from qr.investor.models import ActionCheck, RuleResult
+    from stock_desk.investor.models import ActionCheck, RuleResult
 
     if field == "rule_id":
         with pytest.raises(ValidationError):

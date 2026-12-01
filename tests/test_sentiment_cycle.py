@@ -9,9 +9,9 @@ import datetime as dt
 
 import pytest
 
-from qr.contracts import Candidate, DbEvidence, MarketContext, Security
-from qr.research import sentiment_cycle as cyc
-from qr.research import stock_cache as sc
+from stock_desk.contracts import Candidate, DbEvidence, MarketContext, Security
+from stock_desk.research import sentiment_cycle as cyc
+from stock_desk.research import stock_cache as sc
 
 
 @pytest.fixture(scope="module")

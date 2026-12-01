@@ -11,8 +11,8 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from qr.contracts import DbEvidence, Stance
-from qr.factors import (
+from stock_desk.contracts import DbEvidence, Stance
+from stock_desk.factors import (
     DEFAULT_REGISTRY,
     MARKET_CODE,
     AkQuantFactorAdapter,
@@ -23,10 +23,10 @@ from qr.factors import (
     FactorSpec,
     StrategyFactorBinding,
 )
-from qr.factors.builtin import _EvidenceOrComputeFactor
-from qr.harness.runner import _Run
-from qr.roles.loader import load_roles
-from qr.store.sqlite import StateStore
+from stock_desk.factors.builtin import _EvidenceOrComputeFactor
+from stock_desk.harness.runner import _Run
+from stock_desk.roles.loader import load_roles
+from stock_desk.store.sqlite import StateStore
 
 
 def test_default_registry_and_role_factor_bindings_are_valid():
@@ -387,7 +387,7 @@ def test_custom_factor_registration_isolated_registry():
 
 
 def test_harness_factor_sheet_and_decision_citation_validation(tmp_path):
-    from qr.contracts import AnalysisBrief, FilterHit
+    from stock_desk.contracts import AnalysisBrief, FilterHit
 
     day = dt.date(2026, 11, 27)
     code = "600519.SH"
@@ -491,8 +491,8 @@ def test_harness_factor_sheet_and_decision_citation_validation(tmp_path):
 
 
 def test_fundamental_factors_consistent_across_snapshot_and_evidence_paths(monkeypatch):
-    from qr.research import fundamentals
-    from qr.tools.research_tools import ResearchData
+    from stock_desk.research import fundamentals
+    from stock_desk.tools.research_tools import ResearchData
 
     day = dt.date(2026, 11, 27)
     code = "600519.SH"

@@ -1,18 +1,18 @@
 # 顶层 router 与投资人状态
 
 设计背景见 [已批准设计](superpowers/specs/2026-11-29-investor-router-design.md)。
-顶层汇总通过 `qr.cli run-harness` 随日运行生成，也可用当前 `RunReport` 离线汇总。Deep Agents 编排角色，Python/Pydantic 与 SQLite 管理结构化状态。
+顶层汇总通过 `stock_desk.cli run-harness` 随日运行生成，也可用当前 `RunReport` 离线汇总。Deep Agents 编排角色，Python/Pydantic 与 SQLite 管理结构化状态。
 
 ## 命令
 
 在仓库根目录运行：
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m qr.cli run-harness --date 2026-11-27 --state-db /tmp/qr-preview.sqlite3 --dry-run
-PYTHONPATH=src .venv/bin/python -m qr.cli router-report --run run.json --state-db /tmp/qr-preview.sqlite3 --dry-run
-PYTHONPATH=src .venv/bin/python -m qr.cli performance-import data/nav.json
-PYTHONPATH=src .venv/bin/python -m qr.cli review-prompt review-ID
-PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
+PYTHONPATH=src .venv/bin/python -m stock_desk.cli run-harness --date 2026-11-27 --state-db /tmp/stock-desk-preview.sqlite3 --dry-run
+PYTHONPATH=src .venv/bin/python -m stock_desk.cli router-report --run run.json --state-db /tmp/stock-desk-preview.sqlite3 --dry-run
+PYTHONPATH=src .venv/bin/python -m stock_desk.cli performance-import data/nav.json
+PYTHONPATH=src .venv/bin/python -m stock_desk.cli review-prompt review-ID
+PYTHONPATH=src .venv/bin/python -m stock_desk.cli review-answer proposal.json
 ```
 
 `router-report` 与 `run-harness` 均支持 `--format json`、`--state-db`、`--output-dir` 和 `--dry-run`。`router-report` 还接受 `--investors-file` 和 `--plans-file`。默认 Markdown，落盘同时包含 JSON 和 Markdown。

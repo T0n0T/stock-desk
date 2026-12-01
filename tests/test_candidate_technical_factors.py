@@ -15,8 +15,8 @@ import duckdb
 import polars as pl
 import pytest
 
-from qr.contracts import DbEvidence
-from qr.factors import DEFAULT_REGISTRY, FactorContext, StrategyFactorBinding
+from stock_desk.contracts import DbEvidence
+from stock_desk.factors import DEFAULT_REGISTRY, FactorContext, StrategyFactorBinding
 
 # factor_id -> (raw column, unit, direction, status)
 CANDIDATES: dict[str, tuple[str, str, str, str]] = {

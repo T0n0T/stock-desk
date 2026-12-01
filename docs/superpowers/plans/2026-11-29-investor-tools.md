@@ -8,13 +8,13 @@
 
 **Tech Stack:** Python 3.13, Pydantic 2, SQLite, pytest, Ruff. No new runtime dependencies.
 
-**Workspace:** `/home/pi/.config/superpowers/worktrees/quant-research/investor-tools`, branch `feat/investor-tools`. Reuse the existing ignored `.venv` through a symlink. All tests must run in this workspace, with temporary state stores and no real default account writes.
+**Workspace:** `/home/pi/.config/superpowers/worktrees/stock-desk/investor-tools`, branch `feat/investor-tools`. Reuse the existing ignored `.venv` through a symlink. All tests must run in this workspace, with temporary state stores and no real default account writes.
 
 **Approved spec:** `docs/superpowers/specs/2026-11-29-investor-tools-design.md`.
 
 ## Task 1: Pure contracts, evidence and strategy checkers
 
-**Files:** Create `src/qr/investor/__init__.py`, `models.py`, `policy.py`, `evidence.py`; create `tests/test_investor_policy.py`.
+**Files:** Create `src/stock_desk/investor/__init__.py`, `models.py`, `policy.py`, `evidence.py`; create `tests/test_investor_policy.py`.
 
 - [x] Write deterministic behavioral tests before implementation. Use public Pydantic models and pure functions, with parameterized boundaries for Buffett and weak-to-strong. Include a minimal scope/action, a trusted evidence context, and assert blocked vs unknown vs pass; never mock a policy result.
 - [x] Run `.venv/bin/python -m pytest tests/test_investor_policy.py -q` and confirm missing functionality fails before implementing.
@@ -40,7 +40,7 @@ Reviewer checkpoint: spec compliance first, then quality. Resolve all important 
 
 ## Task 2: Append-only storage and scope-bound tools
 
-**Files:** Create `src/qr/investor/schema.py`, `store.py`, `tools.py`; modify `src/qr/router/state.py`; create `tests/test_investor_tools.py`.
+**Files:** Create `src/stock_desk/investor/schema.py`, `store.py`, `tools.py`; modify `src/stock_desk/router/state.py`; create `tests/test_investor_tools.py`.
 
 - [x] Write failing tests using a real temporary SQLite v1 database: upgrade preserves snapshots/requests, read-only v1 does not upgrade, missing read-only store creates no file. Cover investor/account/version isolation, visibility date, idempotent same-value writes and conflict rollback.
 - [x] Write failing tool tests for notes, watch events and derived watch state, hypothesis changes, conditional plans, own review answer and action audits. Cross-scope references, future events and backdated investor writes must fail.
@@ -66,7 +66,7 @@ Reviewer checkpoint: spec compliance, then quality. Use adversarial cases for fu
 
 ## Task 3: Worker, router and command integration
 
-**Files:** Modify `src/qr/agents/base.py`, `buffett.py`, `weak_to_strong.py`, `src/qr/router/models.py`, `summary.py`, `display.py`, `commands.py`, `daily.py`, `src/qr/cli.py` as needed; create `src/qr/investor/commands.py`; create `tests/test_investor_integration.py` and extend `tests/test_router.py`.
+**Files:** Modify `src/stock_desk/agents/base.py`, `buffett.py`, `weak_to_strong.py`, `src/stock_desk/router/models.py`, `summary.py`, `display.py`, `commands.py`, `daily.py`, `src/stock_desk/cli.py` as needed; create `src/stock_desk/investor/commands.py`; create `tests/test_investor_integration.py` and extend `tests/test_router.py`.
 
 - [x] Write failing end-to-end tests: note→watch→plan→check→record→router JSON/Markdown, own low-return review answer, legacy report parsing and CLI write dry-runs. Use temporary paths and no network/LLM.
 - [x] Reproduce the integration regressions before the follow-up fix. The successful-LLM preview created a cache file and a missing preview store ran CREATE statements.

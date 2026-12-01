@@ -3,7 +3,7 @@ import textwrap
 
 import pytest
 
-from qr.harness.model import resolve_model
+from stock_desk.harness.model import resolve_model
 
 
 def _write_hermes(home, *, key_cmd: str) -> None:
@@ -28,7 +28,7 @@ def _write_hermes(home, *, key_cmd: str) -> None:
 
 
 def _clear_model_env(monkeypatch) -> None:
-    for key in ("QR_MODEL", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"):
+    for key in ("STOCK_DESK_MODEL", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -59,7 +59,7 @@ def test_explicit_env_model_uses_env_endpoint_without_provider_headers(tmp_path,
     _write_hermes(tmp_path, key_cmd=_token_script(tmp_path, '{"access_token":"hermes-token"}'))
     monkeypatch.setenv("HOME", str(tmp_path))
     _clear_model_env(monkeypatch)
-    monkeypatch.setenv("QR_MODEL", "env-model")
+    monkeypatch.setenv("STOCK_DESK_MODEL", "env-model")
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://env.example/v1")
 
@@ -75,7 +75,7 @@ def test_explicit_env_model_without_key_uses_hermes_credentials(tmp_path, monkey
     _write_hermes(tmp_path, key_cmd=_token_script(tmp_path, '{"access_token":"hermes-token"}'))
     monkeypatch.setenv("HOME", str(tmp_path))
     _clear_model_env(monkeypatch)
-    monkeypatch.setenv("QR_MODEL", "test/hermes-model")
+    monkeypatch.setenv("STOCK_DESK_MODEL", "test/hermes-model")
 
     model = resolve_model()
 
@@ -107,7 +107,7 @@ def test_complete_env_endpoint_does_not_require_hermes_config(tmp_path, monkeypa
     (folder / "config.yaml").write_text("model: [broken", encoding="utf-8")
     monkeypatch.setenv("HOME", str(tmp_path))
     _clear_model_env(monkeypatch)
-    monkeypatch.setenv("QR_MODEL", "env-model")
+    monkeypatch.setenv("STOCK_DESK_MODEL", "env-model")
     monkeypatch.setenv("OPENAI_API_KEY", "env-key")
     monkeypatch.setenv("OPENAI_BASE_URL", "https://env.example/v1")
 

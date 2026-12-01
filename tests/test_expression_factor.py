@@ -8,10 +8,10 @@ import duckdb
 import polars as pl
 import pytest
 
-from qr.factors.evaluator import FactorEvalReport, FactorEvaluator
-from qr.factors.expression import ExpressionFactor, validate_expression
-from qr.factors.models import FACTOR_PANEL_SCHEMA, FactorContext, FactorSpec
-from qr.factors.registry import FactorRegistry
+from stock_desk.factors.evaluator import FactorEvalReport, FactorEvaluator
+from stock_desk.factors.expression import ExpressionFactor, validate_expression
+from stock_desk.factors.models import FACTOR_PANEL_SCHEMA, FactorContext, FactorSpec
+from stock_desk.factors.registry import FactorRegistry
 
 DAYS = [dt.date(2026, 11, 2) + dt.timedelta(days=offset) for offset in range(10)]
 # Base close and per-day slope chosen so cross-sectional ordering is stable.

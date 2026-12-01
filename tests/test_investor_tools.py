@@ -5,8 +5,8 @@ import sqlite3
 
 import pytest
 
-from qr.router.models import InvestorDefinition, PerformanceSnapshot
-from qr.store.sqlite import StateStore
+from stock_desk.router.models import InvestorDefinition, PerformanceSnapshot
+from stock_desk.store.sqlite import StateStore
 
 DAY = dt.date(2026, 11, 27)
 NOW = dt.datetime(2026, 11, 27, 16, tzinfo=dt.UTC)
@@ -39,13 +39,13 @@ def snapshot():
 
 
 def toolkit(store, day=DAY, **kwargs):
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.tools.investor_tools import InvestorTools
 
     return InvestorTools(definition(), day, store, clock=lambda: NOW, **kwargs)
 
 
 def context(scope, day=DAY, **changes):
-    from qr.investor.models import EvidenceFact, PolicyContext
+    from stock_desk.investor.models import EvidenceFact, PolicyContext
 
     return PolicyContext(
         scope=scope,
@@ -65,7 +65,7 @@ def context(scope, day=DAY, **changes):
 
 
 def imported_run(repo, scope, day=DAY):
-    from qr.contracts import Decision, JobKind, RunReport
+    from stock_desk.contracts import Decision, JobKind, RunReport
 
     report = RunReport(
         run_id=f"r-{day}",
@@ -101,7 +101,7 @@ def test_missing_read_only_store_reports_tools_unavailable_without_file(tmp_path
 
 
 def test_events_are_append_only_idempotent_and_scope_date_filtered(tmp_path):
-    from qr.store.repository import InvestorRepository
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -124,7 +124,7 @@ def test_events_are_append_only_idempotent_and_scope_date_filtered(tmp_path):
 
 
 def test_watch_list_thesis_and_replacement_keep_old_history(tmp_path):
-    from qr.investor.models import ThesisReview
+    from stock_desk.investor.models import ThesisReview
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -170,9 +170,9 @@ def test_preview_and_backdated_writes_never_mutate_live_history(tmp_path):
 
 
 def test_host_evidence_is_immutable_idempotent_and_checks_recompute(tmp_path):
-    from qr.investor.models import AccountContext
-    from qr.policy.rules import evaluate_action, get_policy
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import AccountContext
+    from stock_desk.policy.rules import evaluate_action, get_policy
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -238,8 +238,8 @@ def test_actual_snapshot_cash_never_invents_holdings(tmp_path):
 
 
 def test_invalid_refs_future_availability_and_plan_contract(tmp_path):
-    from qr.store.repository import InvestorRepository
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.store.repository import InvestorRepository
+    from stock_desk.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -319,7 +319,7 @@ def test_cancel_revision_only_own_unimplemented_unwithdrawn_action(tmp_path):
 
 
 def review_request():
-    from qr.router.models import OptimizationRequest, PerformanceWindow
+    from stock_desk.router.models import OptimizationRequest, PerformanceWindow
 
     return OptimizationRequest(
         request_id="own-review",
@@ -340,7 +340,7 @@ def review_request():
 
 
 def test_own_review_answer_preview_idempotency_scope_and_cooldown_inputs(tmp_path):
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         store.create_request(review_request())
@@ -375,8 +375,8 @@ def test_repository_event_conflict_rolls_back_entire_outer_transaction(tmp_path)
 
 
 def test_all_write_previews_share_validation_and_leave_no_rows(tmp_path):
-    from qr.investor.models import ThesisReview
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import ThesisReview
+    from stock_desk.store.repository import InvestorRepository
 
     path = tmp_path / "state.sqlite"
     with StateStore(path) as store:
@@ -415,8 +415,8 @@ def test_all_write_previews_share_validation_and_leave_no_rows(tmp_path):
 
 
 def test_future_business_facts_cannot_be_read_as_current_evidence(tmp_path):
-    from qr.investor.models import EvidenceFact, PolicyContext
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import EvidenceFact, PolicyContext
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -451,7 +451,7 @@ def test_future_business_facts_cannot_be_read_as_current_evidence(tmp_path):
 def test_typed_investor_assessments_are_visible_judgments_and_reject_raw_facts(tmp_path):
     from pydantic import ValidationError
 
-    from qr.store.repository import InvestorAssessment, InvestorRepository
+    from stock_desk.store.repository import InvestorAssessment, InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -484,8 +484,8 @@ def test_typed_investor_assessments_are_visible_judgments_and_reject_raw_facts(t
 
 
 def test_conflicting_account_sources_reject_and_unknown_never_erases_snapshot_cash(tmp_path):
-    from qr.investor.models import AccountContext
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import AccountContext
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -525,8 +525,8 @@ def test_conflicting_account_sources_reject_and_unknown_never_erases_snapshot_ca
 def test_account_conflicts_keep_original_dates_across_all_reference_permutations(tmp_path):
     from itertools import permutations
 
-    from qr.investor.models import AccountContext
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import AccountContext
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -577,8 +577,8 @@ def test_account_conflicts_keep_original_dates_across_all_reference_permutations
 def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fields(tmp_path):
     from itertools import permutations
 
-    from qr.investor.models import AccountContext
-    from qr.store.repository import InvestorRepository
+    from stock_desk.investor.models import AccountContext
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -630,9 +630,9 @@ def test_account_uses_freshest_date_and_merges_only_same_date_complementary_fiel
 
 
 def test_audit_archives_exact_context_before_host_state_changes_and_retries_reuse_it(tmp_path):
-    from qr.policy.rules import evaluate_action, get_policy
-    from qr.store.repository import InvestorRepository
-    from qr.tools.investor_tools import InvestorTools
+    from stock_desk.policy.rules import evaluate_action, get_policy
+    from stock_desk.store.repository import InvestorRepository
+    from stock_desk.tools.investor_tools import InvestorTools
 
     with StateStore(tmp_path / "state.sqlite") as store:
         tools = toolkit(store)
@@ -673,7 +673,7 @@ def test_audit_archives_exact_context_before_host_state_changes_and_retries_reus
 
 
 def test_audit_and_archived_context_roll_back_together(tmp_path, monkeypatch):
-    from qr.store.repository import InvestorRepository
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite") as store:
         insert = InvestorRepository._insert
@@ -691,7 +691,7 @@ def test_audit_and_archived_context_roll_back_together(tmp_path, monkeypatch):
 
 
 def test_bare_reference_is_rejected_with_prefix_hint(tmp_path):
-    from qr.store.repository import InvestorRepository
+    from stock_desk.store.repository import InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite3") as store:
         tools = toolkit(store)
@@ -700,8 +700,8 @@ def test_bare_reference_is_rejected_with_prefix_hint(tmp_path):
 
 
 def test_resolve_context_deduplicates_identical_assessment_facts(tmp_path):
-    from qr.investor.models import PolicyContext
-    from qr.store.repository import InvestorAssessment, InvestorRepository
+    from stock_desk.investor.models import PolicyContext
+    from stock_desk.store.repository import InvestorAssessment, InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite3") as store:
         tools = toolkit(store)
@@ -745,7 +745,7 @@ def test_resolve_context_deduplicates_identical_assessment_facts(tmp_path):
 
 
 def test_assessment_facts_use_latest_value_per_field(tmp_path):
-    from qr.store.repository import InvestorAssessment, InvestorRepository
+    from stock_desk.store.repository import InvestorAssessment, InvestorRepository
 
     with StateStore(tmp_path / "state.sqlite3") as store:
         tools = toolkit(store)

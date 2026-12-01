@@ -8,7 +8,7 @@ import datetime as dt
 import pytest
 from pydantic import ValidationError
 
-from qr.contracts import (
+from stock_desk.contracts import (
     DEFAULT_MAX_MODEL_CALLS,
     Budget,
     Candidate,
@@ -18,7 +18,7 @@ from qr.contracts import (
     Security,
     Stance,
 )
-from qr.router.commands import register_commands
+from stock_desk.router.commands import register_commands
 
 
 def _cand(extra: dict | None = None) -> Candidate:

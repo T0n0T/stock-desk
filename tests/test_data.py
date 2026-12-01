@@ -6,7 +6,7 @@ import datetime as dt
 
 import pytest
 
-from qr.research import stock_cache as sc
+from stock_desk.research import stock_cache as sc
 
 
 @pytest.fixture(scope="module")
@@ -67,7 +67,7 @@ def test_backtest_uses_real_capital_not_fixed_lots(con):
     历史 bug：早期 quantity=100，10 只票只动用本金 1.8%，总收益被摊成 0.61%，
     回撤率分母也被压小，指标全部失真。
     """
-    from qr.backtest import engine
+    from stock_desk.backtest import engine
 
     day = sc.latest_trade_date(con)
     r = sc.momentum_screen(con, day, lookback=20, min_gain=0.15, top_n=10)

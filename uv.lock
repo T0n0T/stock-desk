@@ -1498,47 +1498,6 @@ wheels = [
 ]
 
 [[package]]
-name = "quant-research"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "akquant" },
-    { name = "deepagents" },
-    { name = "duckdb" },
-    { name = "langchain-openai" },
-    { name = "polars" },
-    { name = "pydantic" },
-    { name = "pyyaml" },
-    { name = "six" },
-    { name = "tushare" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "akquant", specifier = "==0.4.6" },
-    { name = "deepagents", specifier = ">=0.7.43" },
-    { name = "duckdb", specifier = ">=2.0" },
-    { name = "langchain-openai", specifier = ">=1.8.5" },
-    { name = "polars", specifier = ">=2.0" },
-    { name = "pydantic", specifier = ">=2.0" },
-    { name = "pyyaml", specifier = ">=6.0" },
-    { name = "six", specifier = ">=1.16" },
-    { name = "tushare", specifier = ">=1.4" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.0" },
-    { name = "ruff", specifier = ">=0.6" },
-]
-
-[[package]]
 name = "regex"
 version = "2026.11.25"
 source = { registry = "https://mirrors.ustc.edu.cn/pypi/simple" }
@@ -1785,6 +1744,47 @@ source = { registry = "https://mirrors.ustc.edu.cn/pypi/simple" }
 sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/82/77/d59ca6aa338bdd8d880234d15b7c466cb176e44502899a9df81ba2e13cd0/soupsieve-4.1.3.tar.gz", hash = "sha256:13f70186c8f40bf8d0ff7bbab09a18fb149600b465269207b5e5b588f55fda08", size = 181564, upload-time = "2026-11-20T12:58:27.613Z" }
 wheels = [
     { url = "https://mirrors.ustc.edu.cn/pypi/packages/f6/f7/be207468cac6ad79389f36cf1fce4f2836960df91659979ec486c727bb2e/soupsieve-4.1.3-py3-none-any.whl", hash = "sha256:7a390d1a57d1ab7bb228531e9b8a750a5ebf87db774e0ef6faeeac057d22a5bf", size = 59792, upload-time = "2026-11-20T12:58:26.459Z" },
+]
+
+[[package]]
+name = "stock-desk"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "akquant" },
+    { name = "deepagents" },
+    { name = "duckdb" },
+    { name = "langchain-openai" },
+    { name = "polars" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "six" },
+    { name = "tushare" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "akquant", specifier = "==0.4.6" },
+    { name = "deepagents", specifier = ">=0.7.43" },
+    { name = "duckdb", specifier = ">=2.0" },
+    { name = "langchain-openai", specifier = ">=1.8.5" },
+    { name = "polars", specifier = ">=2.0" },
+    { name = "pydantic", specifier = ">=2.0" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "six", specifier = ">=1.16" },
+    { name = "tushare", specifier = ">=1.4" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.0" },
+    { name = "ruff", specifier = ">=0.6" },
 ]
 
 [[package]]

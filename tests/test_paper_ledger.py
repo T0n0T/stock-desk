@@ -4,13 +4,13 @@ from decimal import Decimal
 
 import pytest
 
-from qr.cli import main
-from qr.investor.models import InvestorScope
-from qr.ledger.models import CashFlow, PaperFill
-from qr.ledger.service import PaperLedger
-from qr.router.models import InvestorDefinition, PerformanceSnapshot
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.cli import main
+from stock_desk.investor.models import InvestorScope
+from stock_desk.ledger.models import CashFlow, PaperFill
+from stock_desk.ledger.service import PaperLedger
+from stock_desk.router.models import InvestorDefinition, PerformanceSnapshot
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 DAY = dt.date(2026, 11, 24)
 NEXT = DAY + dt.timedelta(days=1)

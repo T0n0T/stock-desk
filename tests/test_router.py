@@ -6,18 +6,18 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from qr.contracts import DbEvidence, Decision, JobKind, JobStatus, RunReport
-from qr.router.display import JsonDisplaySkill, MarkdownDisplaySkill
-from qr.router.health import evaluate_health
-from qr.router.models import (
+from stock_desk.contracts import DbEvidence, Decision, JobKind, JobStatus, RunReport
+from stock_desk.router.display import JsonDisplaySkill, MarkdownDisplaySkill
+from stock_desk.router.health import evaluate_health
+from stock_desk.router.models import (
     DailyPlan,
     InvestorDefinition,
     OptimizationProposal,
     PerformanceSnapshot,
     ReviewPolicy,
 )
-from qr.router.summary import build_report
-from qr.store.sqlite import StateStore
+from stock_desk.router.summary import build_report
+from stock_desk.store.sqlite import StateStore
 
 DAY = dt.date(2026, 11, 27)
 
@@ -322,7 +322,7 @@ def test_plan_must_match_investor_version_date_and_run(tmp_path):
 def test_cli_offline_report_import_prompt_and_answer(tmp_path, capsys):
     import json
 
-    from qr.cli import main
+    from stock_desk.cli import main
 
     run_path = tmp_path / "run.json"
     run_path.write_text(run().model_dump_json(), encoding="utf-8")
@@ -370,7 +370,7 @@ def test_cli_offline_report_import_prompt_and_answer(tmp_path, capsys):
 
 
 def test_cli_preview_writes_neither_state_nor_output(tmp_path):
-    from qr.cli import main
+    from stock_desk.cli import main
 
     path = tmp_path / "run.json"
     path.write_text(run().model_dump_json())
@@ -396,7 +396,7 @@ def test_cli_preview_writes_neither_state_nor_output(tmp_path):
 
 
 def test_unknown_run_version_and_future_evidence_are_rejected(tmp_path):
-    from qr.contracts import DbEvidence, Decision, Stance
+    from stock_desk.contracts import DbEvidence, Decision, Stance
 
     decision = Decision(
         agent="buffett",
@@ -420,7 +420,7 @@ def test_unknown_run_version_and_future_evidence_are_rejected(tmp_path):
 
 
 def test_display_preserves_brief_evidence_and_degradation(tmp_path):
-    from qr.contracts import AnalysisBrief, DbEvidence, KbClaim
+    from stock_desk.contracts import AnalysisBrief, DbEvidence, KbClaim
 
     source = run().model_copy(
         update={
@@ -448,7 +448,7 @@ def test_display_preserves_brief_evidence_and_degradation(tmp_path):
 
 
 def test_models_reject_inconsistent_window_request_and_status():
-    from qr.router.models import InvestorStatus, OptimizationRequest, PerformanceWindow
+    from stock_desk.router.models import InvestorStatus, OptimizationRequest, PerformanceWindow
 
     with pytest.raises(ValidationError):
         PerformanceWindow(
@@ -589,7 +589,7 @@ def test_concurrent_snapshot_import_is_idempotent(tmp_path):
 
 
 def test_compact_report_omits_full_evidence_and_stays_model_sized(tmp_path):
-    from qr.tools.router_tools import compact_report
+    from stock_desk.tools.router_tools import compact_report
 
     evidence = tuple(
         DbEvidence(table="quotes", field=f"f{index}", value=index, trade_date=DAY)

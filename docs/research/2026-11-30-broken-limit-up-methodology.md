@@ -45,4 +45,4 @@
 ## 4. 移除原因与后续演进方向
 
 - 实盘/样本验证中发现该单一形态口径过滤过窄且依赖纯涨停断板时间轴，与炒股养家“情绪周期 + 热门主线 + 板块宽度 + 强势承接”的核心选股框架存在偏差。
-- 代码中的 `broken_limit_up_pool` 已移除；历史上 `strategy_version = "1"` 的确定性策略校验规则仍保留在 `src/qr/policy/rules.py` 以兼容历史回放与既有审计记录，新运行默认使用 `strategy_version = "2"` 与 `yangjia_daily_screen` 候选池。
+- 代码中的 `broken_limit_up_pool` 已移除；历史上 `strategy_version = "1"` 的确定性策略校验规则仍保留在 `src/stock_desk/policy/rules.py` 以兼容历史回放与既有审计记录，新运行默认使用 `strategy_version = "2"` 与 `yangjia_daily_screen` 候选池。

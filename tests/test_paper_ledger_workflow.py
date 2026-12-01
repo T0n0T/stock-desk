@@ -7,12 +7,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from qr.contracts import DbEvidence, Decision, JobKind, RunReport
-from qr.investor.models import EvidenceFact, PolicyContext, ThesisReview
-from qr.router.models import InvestorDefinition, ReviewPolicy
-from qr.store.repository import InvestorRepository
-from qr.store.sqlite import StateStore
-from qr.tools.investor_tools import InvestorTools
+from stock_desk.contracts import DbEvidence, Decision, JobKind, RunReport
+from stock_desk.investor.models import EvidenceFact, PolicyContext, ThesisReview
+from stock_desk.router.models import InvestorDefinition, ReviewPolicy
+from stock_desk.store.repository import InvestorRepository
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools
 
 CODE = "000001.SZ"
 FIRST = dt.date(2026, 11, 24)
@@ -77,7 +77,7 @@ def test_paper_workflow_agent_and_cli(tmp_path):
             [
                 sys.executable,
                 "-m",
-                "qr.cli",
+                "stock_desk.cli",
                 *args,
                 "--state-db",
                 str(state_path),
