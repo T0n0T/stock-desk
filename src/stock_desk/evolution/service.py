@@ -15,8 +15,11 @@ from stock_desk.evolution.models import (
     EvolutionGate,
     EvolutionHypothesis,
     ExperimentKind,
+    ExperimentStage,
+    ExpressionFactorDraft,
     GateCheckItem,
     GateVerdict,
+    ProbationStatusEvent,
     evolution_id,
 )
 from stock_desk.evolution.store import EvolutionStore
@@ -122,12 +125,17 @@ class EvolutionService:
         gate: EvolutionGate | None = None,
         backtest_comparison: BacktestComparison | None = None,
         candidate_factors: Sequence[StrategyFactorBinding] | None = None,
+        stage: ExperimentStage = "holdout",
+        iteration: int = 1,
+        parent_experiment_id: str | None = None,
+        expression_specs: Sequence[ExpressionFactorDraft] = (),
     ) -> EvolutionExperiment:
         """Run deterministic walk-forward evaluation for a hypothesis and persist the report.
 
         ``candidate_factors`` optionally overrides the hypothesis bindings for this
         evaluation only (used by ``stock-desk evolution evaluate --expression`` to assess
         an ad-hoc ``ExpressionFactor`` without mutating the stored hypothesis).
+        ``expression_specs`` records the drafts used in the evaluation.
         """
         hypothesis = self.store.get_hypothesis(hypothesis_id)
         if hypothesis is None:
@@ -242,6 +250,7 @@ class EvolutionService:
         )
         summary = self._build_summary(hypothesis, verdict, checks, backtest_comparison)
 
+        drafts = tuple(expression_specs)
         eid = evolution_id(
             "exp",
             {
@@ -252,6 +261,10 @@ class EvolutionService:
                 "gate": resolved_gate.model_dump(mode="json"),
                 "factors": [[binding.factor_id, binding.factor_version] for binding in bindings],
                 "verdict": verdict,
+                "stage": stage,
+                "iteration": iteration,
+                "parent_experiment_id": parent_experiment_id,
+                "expression_specs": [draft.model_dump(mode="json") for draft in drafts],
             },
         )
         experiment = EvolutionExperiment(
@@ -264,6 +277,10 @@ class EvolutionService:
             train_end=train_end,
             oos_start=oos_start,
             oos_end=oos_end,
+            stage=stage,
+            iteration=iteration,
+            parent_experiment_id=parent_experiment_id,
+            expression_specs=drafts,
             gate=resolved_gate,
             factor_reports=tuple(reports),
             backtest_comparison=backtest_comparison,
@@ -287,6 +304,7 @@ class EvolutionService:
 
         Only `pass` experiments can be approved for a new strategy version;
         `fail` or `insufficient_data` experiments may only be rejected or deferred.
+        Any active probation closes in the same transaction as the decision.
         """
         experiment = self.store.get_experiment(experiment_id)
         if experiment is None:
@@ -319,7 +337,31 @@ class EvolutionService:
             rationale=rationale,
             new_strategy_version=new_strategy_version,
         )
-        return self.store.save_approval(decision)
+        with self.store.transaction():
+            decision = self.store.save_approval(decision)
+            probation = self.store.get_probation_by_experiment(experiment_id)
+            if (
+                probation is not None
+                and self.store.latest_probation_status(probation.probation_id) != "closed"
+            ):
+                self.store.save_probation_event(
+                    ProbationStatusEvent(
+                        event_id=evolution_id(
+                            "pev",
+                            {
+                                "probation_id": probation.probation_id,
+                                "decision_id": decision.decision_id,
+                                "status": "closed",
+                            },
+                        ),
+                        probation_id=probation.probation_id,
+                        event_date=decided_on,
+                        status="closed",
+                        reason=f"closed by {action}: {rationale}",
+                        decision_id=decision.decision_id,
+                    )
+                )
+        return decision
 
     @staticmethod
     def _evaluate_gate(
