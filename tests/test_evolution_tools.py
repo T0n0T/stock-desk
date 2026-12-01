@@ -487,6 +487,9 @@ def test_evolution_tools_budget_holdout_lock_and_probation_enrollment(
     available = tool_map["list_available_factors"]()
     assert "bias_6" in {spec["factor_id"] for spec in available["built_in_factors"]}
     assert "close" in available["expression_columns"]
+    assert available["expression_column_suffixes"] == ["_qfq", "_bfq"]
+    assert "_qfq" in available["expression_column_suffix_note"]
+    assert "_bfq" in available["expression_column_suffix_note"]
     assert "Delay" in available["expression_operators"]
 
     original_ids = {spec.qualified_id for spec in DEFAULT_REGISTRY.list_specs()}
@@ -541,7 +544,7 @@ def test_evolution_tools_budget_holdout_lock_and_probation_enrollment(
     assert holdout.expression_specs[0].factor_id == "candidate_price_mean_ratio"
     assert result["attempt_stats"] == {
         "schema_version": 1,
-        "total_experiments": 2,
+        "total_experiments": 3,
         "val_passed": sum(
             experiment.verdict == "pass"
             for experiment in session.evolution_store.list_experiments(
@@ -663,3 +666,226 @@ def test_failed_holdout_advisory_does_not_enroll_probation(evolution_tool_sessio
     advisory = session.evolution_store.list_advisories(request_id=session.request.request_id)[0]
     assert advisory.recommended_action == "reject"
     assert session.evolution_store.list_probations(request_id=session.request.request_id) == ()
+
+
+def test_factor_researcher_compiles_with_harness(evolution_tool_session):
+    import threading
+
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+
+    from stock_desk.harness.factory import CallBudget, compile_role
+
+    class _DummyModel(GenericFakeChatModel):
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+    role = load_roles()["factor_researcher"]
+    tools = evolution_tools(evolution_tool_session)
+    for tool in tools:
+        assert tool.__doc__ and tool.__doc__.strip()
+    agent = compile_role(
+        role,
+        _DummyModel(messages=iter([AIMessage(content="ok")])),
+        tools,
+        CallBudget(4, threading.Lock()),
+    )
+    assert agent is not None
+
+
+def test_evolution_session_rejects_invalid_budget_and_future_request_dates(evolution_tool_session):
+    from stock_desk.tools.evolution_tools import EvolutionToolSession
+
+    session = evolution_tool_session
+    base_kwargs = {
+        "request": session.request,
+        "as_of": session.as_of,
+        "split": session.split,
+        "evolution_store": session.evolution_store,
+        "duckdb_con": session.duckdb_con,
+        "current_factors": session.current_factors,
+        "gate": session.gate,
+        "price_panel": session.price_panel,
+        "factor_context": session.factor_context,
+    }
+    for bad_max in (0, 7):
+        with pytest.raises(ValueError, match="max_experiments"):
+            EvolutionToolSession(**(base_kwargs | {"max_experiments": bad_max}))
+    for bad_rounds in (0, 4):
+        with pytest.raises(ValueError, match="max_rounds"):
+            EvolutionToolSession(**(base_kwargs | {"max_rounds": bad_rounds}))
+
+    future_day = session.as_of + dt.timedelta(days=1)
+    with pytest.raises(ValueError, match="created_on"):
+        EvolutionToolSession(
+            **(
+                base_kwargs
+                | {"request": session.request.model_copy(update={"created_on": future_day})}
+            )
+        )
+    assert session.request.proposal is not None
+    with pytest.raises(ValueError, match="submitted_on"):
+        EvolutionToolSession(
+            **(
+                base_kwargs
+                | {
+                    "request": session.request.model_copy(
+                        update={
+                            "proposal": session.request.proposal.model_copy(
+                                update={"submitted_on": future_day}
+                            )
+                        }
+                    )
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="source window"):
+        EvolutionToolSession(
+            **(
+                base_kwargs
+                | {
+                    "request": session.request.model_copy(
+                        update={
+                            "window": session.request.window.model_copy(
+                                update={"end_date": future_day}
+                            )
+                        }
+                    )
+                }
+            )
+        )
+
+
+def test_evolution_tools_reject_duplicate_candidates_and_builtin_expression_conflict(
+    evolution_tool_session,
+):
+    session = evolution_tool_session
+    tools = {tool.__name__: tool for tool in evolution_tools(session)}
+    dup_binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        factor_version="1",
+        role="weighted_score",
+        interpretation="Duplicate candidate binding.",
+    )
+    with pytest.raises(ValueError, match="candidate factor IDs must be unique"):
+        tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Duplicate candidate test.",
+            rationale="Should reject duplicate candidate bindings.",
+            candidate_factors=(dup_binding, dup_binding),
+        )
+
+    with pytest.raises(ValueError, match="conflicts with existing registry factor"):
+        tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Built-in ID collision test.",
+            rationale="Should reject overriding an existing built-in factor ID.",
+            candidate_factors=(),
+            expressions=(
+                ExpressionFactorDraft(
+                    factor_id="rsi_6",
+                    factor_version="1",
+                    expression="close_qfq / Ts_Mean(close_qfq, 5)",
+                    financial_hypothesis="Attempt to shadow a built-in factor ID.",
+                ),
+            ),
+        )
+
+
+def test_submit_for_holdout_persisted_session_reconstruction_and_validation(evolution_tool_session):
+    from stock_desk.tools.evolution_tools import EvolutionToolSession
+
+    session = evolution_tool_session
+    tools = {tool.__name__: tool for tool in evolution_tools(session)}
+    explore = tools["run_explore_experiment"](
+        kind="factor_screen",
+        summary="Persist explore with ad-hoc expression.",
+        rationale="Verify reconstruction in a fresh host session.",
+        expressions=(
+            ExpressionFactorDraft(
+                factor_id="persisted_price_ratio",
+                expression="close_qfq / Ts_Mean(close_qfq, 5)",
+                financial_hypothesis="Trend ratio persists across host sessions.",
+            ),
+        ),
+    )
+
+    # Fresh session with mismatched scope must reject persisted explore
+    other_request = session.request.model_copy(
+        update={
+            "investor": "buffett",
+            "account_id": "buffett-paper",
+            "proposal": session.request.proposal.model_copy(
+                update={"investor": "buffett", "account_id": "buffett-paper"}
+            )
+            if session.request.proposal
+            else None,
+        }
+    )
+    mismatched_scope_session = EvolutionToolSession(
+        request=other_request,
+        as_of=session.as_of,
+        split=session.split,
+        evolution_store=session.evolution_store,
+        duckdb_con=session.duckdb_con,
+        current_factors=session.current_factors,
+        gate=session.gate,
+        price_panel=session.price_panel,
+        factor_context=session.factor_context,
+    )
+    with pytest.raises(ValueError, match="scope does not match"):
+        {t.__name__: t for t in evolution_tools(mismatched_scope_session)}["submit_for_holdout"](
+            experiment_id=explore["experiment_id"],
+            style_fit_note="mismatch",
+        )
+
+    # Fresh session with mismatched split boundaries must reject persisted explore
+    alt_dates = session.split.all_dates
+    alt_split = EvolutionSplit(
+        train_start=alt_dates[0],
+        train_end=alt_dates[1],
+        val_start=alt_dates[2],
+        val_end=alt_dates[5],
+        holdout_start=alt_dates[6],
+        holdout_end=alt_dates[8],
+        all_dates=alt_dates,
+        universe=session.split.universe,
+    )
+    mismatched_split_session = EvolutionToolSession(
+        request=session.request,
+        as_of=session.as_of,
+        split=alt_split,
+        evolution_store=session.evolution_store,
+        duckdb_con=session.duckdb_con,
+        current_factors=session.current_factors,
+        gate=session.gate,
+        price_panel=session.price_panel,
+        factor_context=session.factor_context,
+    )
+    with pytest.raises(ValueError, match="split boundaries do not match"):
+        {t.__name__: t for t in evolution_tools(mismatched_split_session)}["submit_for_holdout"](
+            experiment_id=explore["experiment_id"],
+            style_fit_note="mismatch",
+        )
+
+    # Fresh session with matching identity & split reconstructs bindings from store and succeeds
+    fresh_session = EvolutionToolSession(
+        request=session.request,
+        as_of=session.as_of,
+        split=session.split,
+        evolution_store=session.evolution_store,
+        duckdb_con=session.duckdb_con,
+        current_factors=session.current_factors,
+        gate=session.gate,
+        price_panel=session.price_panel,
+        factor_context=session.factor_context,
+    )
+    assert fresh_session.experiment_bindings == {}
+    result = {t.__name__: t for t in evolution_tools(fresh_session)}["submit_for_holdout"](
+        experiment_id=explore["experiment_id"],
+        style_fit_note="Reconstructed cleanly from persisted store.",
+        summary="Holdout evaluated in fresh session.",
+    )
+    assert result["holdout_verdict"] == "pass"
+    assert result["attempt_stats"]["total_experiments"] == 2
+    assert result["attempt_stats"]["holdout_passed"] == 1

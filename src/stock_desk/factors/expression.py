@@ -183,6 +183,19 @@ def _is_allowed_column(name: str) -> bool:
     return "_qfq" in name or "_bfq" in name
 
 
+def expression_metadata() -> dict[str, object]:
+    """Return public metadata describing allowed expression columns and operators."""
+    return {
+        "base_columns": sorted(_BASE_COLUMNS),
+        "column_suffixes": ["_qfq", "_bfq"],
+        "column_suffix_note": (
+            "Columns containing '_qfq' (forward-adjusted) or '_bfq' (backward-adjusted), "
+            "such as close_qfq, bias1_qfq, or ma_qfq_20, are also accepted."
+        ),
+        "operators": sorted(set(_CANONICAL_OPS.values()) | set(_OP_ALIASES)),
+    }
+
+
 def _require_positive_window(args: Sequence[ast.expr], index: int, op: str) -> None:
     if index < 0 or index >= len(args):
         raise ValueError(f"{op} requires a positive integer window argument")
