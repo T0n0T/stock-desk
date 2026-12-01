@@ -33,6 +33,17 @@ ExperimentKind = Literal[
 ]
 GateVerdict = Literal["pass", "fail", "insufficient_data"]
 ApprovalAction = Literal["approve", "reject", "defer"]
+ExperimentStage = Literal["explore", "holdout"]
+AdvisoryAction = Literal["observe", "reject", "defer"]
+ProbationStatus = Literal["observing", "flagged_degraded", "ready_for_decision", "closed"]
+CounterfactualEffect = Literal["would_block", "would_highlight", "rank_shift", "aligned"]
+FactorBindingRole = Literal["hard_gate", "weighted_score", "context_filter", "reference"]
+
+DEFAULT_PROBATION_DAYS: dict[str, int] = {"buffett": 20, "yangjia": 10, "zuoshou": 10}
+
+
+def default_probation_days(investor: str) -> int:
+    return DEFAULT_PROBATION_DAYS.get(investor, 10)
 
 
 def evolution_id(prefix: str, payload: dict) -> str:
@@ -112,6 +123,16 @@ class GateCheckItem(EvolutionModel):
     reason: Text
 
 
+class ExpressionFactorDraft(EvolutionModel):
+    """Persistable constructor arguments for a controlled expression factor."""
+
+    factor_id: Text
+    factor_version: Text = "1"
+    expression: Text
+    financial_hypothesis: str = Field(min_length=4)
+    role: FactorBindingRole = "context_filter"
+
+
 class EvolutionExperiment(EvolutionModel):
     """Reproducible offline evaluation record for one EvolutionHypothesis."""
 
@@ -124,6 +145,10 @@ class EvolutionExperiment(EvolutionModel):
     train_end: dt.date
     oos_start: dt.date
     oos_end: dt.date
+    stage: ExperimentStage = "holdout"
+    iteration: int = Field(default=1, ge=1)
+    parent_experiment_id: Text | None = None
+    expression_specs: tuple[ExpressionFactorDraft, ...] = ()
     gate: EvolutionGate = Field(default_factory=EvolutionGate)
     factor_reports: tuple[FactorEvalReport, ...] = ()
     backtest_comparison: BacktestComparison | None = None
@@ -172,4 +197,110 @@ class ApprovalDecision(EvolutionModel):
                 raise ValueError("new_strategy_version must bump current strategy_version")
         elif self.new_strategy_version is not None:
             raise ValueError("only approved decisions may assign new_strategy_version")
+        return self
+
+
+class FactorExplanation(EvolutionModel):
+    """Economic interpretation and operating limits for one candidate factor."""
+
+    factor_id: Text
+    factor_version: Text = "1"
+    economic_rationale: Text
+    suitable_regime: Text
+    invalidation_conditions: tuple[Text, ...] = Field(min_length=1)
+
+
+class AttemptStats(EvolutionModel):
+    """Counts of bounded exploration and final holdout attempts."""
+
+    total_experiments: int = Field(ge=0)
+    val_passed: int = Field(ge=0)
+    holdout_passed: int = Field(ge=0)
+
+
+class EvolutionAdvisory(EvolutionModel):
+    """Researcher's advisory for an evolution request and its investor style."""
+
+    advisory_id: Text
+    request_id: Text
+    hypothesis_id: Text | None = None
+    experiment_id: Text | None = None
+    scope: InvestorScope
+    created_on: dt.date
+    factor_explanations: tuple[FactorExplanation, ...] = ()
+    style_fit_note: Text
+    attempt_stats: AttemptStats
+    recommended_action: AdvisoryAction
+    summary: Text
+
+
+class ProbationRecord(EvolutionModel):
+    """Immutable registration of a passing candidate's forward probation."""
+
+    probation_id: Text
+    experiment_id: Text
+    hypothesis_id: Text
+    advisory_id: Text
+    request_id: Text
+    scope: InvestorScope
+    started_on: dt.date
+    target_trading_days: int = Field(ge=1, le=250)
+
+
+class ProbationStatusEvent(EvolutionModel):
+    """Append-only transition in a candidate probation's lifecycle."""
+
+    event_id: Text
+    probation_id: Text
+    event_date: dt.date
+    status: ProbationStatus
+    reason: Text
+    decision_id: Text | None = None
+
+    @model_validator(mode="after")
+    def _validate_decision_reference(self) -> ProbationStatusEvent:
+        if self.decision_id is not None and self.status != "closed":
+            raise ValueError("decision_id may only be set when status is closed")
+        return self
+
+
+class CounterfactualDiff(EvolutionModel):
+    """One candidate-vs-baseline action comparison for a security."""
+
+    ts_code: Text
+    baseline_action: Text
+    candidate_effect: CounterfactualEffect
+    factor_values: dict[str, float | None] = Field(default_factory=dict)
+    reason: Text
+    horizon_days: int = Field(default=5, ge=1)
+
+
+class ProbationObservation(EvolutionModel):
+    """Deterministic daily market and counterfactual snapshot during probation."""
+
+    observation_id: Text
+    probation_id: Text
+    trade_date: dt.date
+    evaluated_codes: tuple[Text, ...] = ()
+    counterfactual_diffs: tuple[CounterfactualDiff, ...] = ()
+    baseline_nav: Number | None = None
+    degradation_flag: bool = False
+    notes: tuple[Text, ...] = ()
+
+
+class ProbationSettlement(EvolutionModel):
+    """Delayed outcome for a probation observation after its forward horizon."""
+
+    probation_id: Text
+    source_trade_date: dt.date
+    ts_code: Text
+    horizon_days: int = Field(default=5, ge=1)
+    settled_on: dt.date
+    realized_return_delta: Number
+    note: Text
+
+    @model_validator(mode="after")
+    def _validate_settlement_date(self) -> ProbationSettlement:
+        if self.settled_on <= self.source_trade_date:
+            raise ValueError("settled_on must be after source_trade_date")
         return self
