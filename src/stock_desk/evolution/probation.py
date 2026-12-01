@@ -1,0 +1,503 @@
+"""Deterministic daily counterfactual evaluation for factor probations."""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from collections.abc import Callable, Mapping, Sequence
+
+import duckdb
+
+from stock_desk.contracts import DbEvidence
+from stock_desk.evolution.models import (
+    CounterfactualDiff,
+    EvolutionExperiment,
+    ProbationObservation,
+    ProbationRecord,
+    ProbationSettlement,
+    ProbationStatusEvent,
+    evolution_id,
+)
+from stock_desk.evolution.store import EvolutionStore
+from stock_desk.factors import DEFAULT_REGISTRY, ExpressionFactor, FactorContext, FactorRegistry
+from stock_desk.factors.models import FactorObservation, StrategyFactorBinding
+from stock_desk.investor.models import ActionAudit, InvestorScope
+from stock_desk.tools.evolution_tools import _factor_spec
+
+
+class ProbationTracker:
+    """Advance candidate factors through a zero-LLM forward probation."""
+
+    def __init__(
+        self,
+        store: EvolutionStore,
+        *,
+        settlement_horizon_days: int = 5,
+        degradation_threshold: float = -0.02,
+        min_degradation_settlements: int = 3,
+        registry: FactorRegistry | None = None,
+    ) -> None:
+        if settlement_horizon_days < 1:
+            raise ValueError("settlement_horizon_days must be >= 1")
+        if min_degradation_settlements < 1:
+            raise ValueError("min_degradation_settlements must be >= 1")
+        if not math.isfinite(float(degradation_threshold)):
+            raise ValueError("degradation_threshold must be finite")
+        self.store = store
+        self.settlement_horizon_days = settlement_horizon_days
+        self.degradation_threshold = float(degradation_threshold)
+        self.min_degradation_settlements = min_degradation_settlements
+        self.registry = registry or DEFAULT_REGISTRY
+
+    def advance_day(
+        self,
+        as_of: dt.date,
+        *,
+        evidence_by_scope: Mapping[InvestorScope, Mapping[str, Sequence[DbEvidence]]],
+        actions_by_scope: Mapping[InvestorScope, Sequence[ActionAudit]],
+        nav_by_scope: Mapping[InvestorScope, float | None],
+        price_lookup: Callable[[str, dt.date], float | None],
+        duckdb_con: duckdb.DuckDBPyConnection | None = None,
+    ) -> list[ProbationObservation]:
+        results: list[ProbationObservation] = []
+        for probation in self.store.list_probations(as_of=as_of):
+            status = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
+            if status not in {"observing", "flagged_degraded"}:
+                continue
+            with self.store.transaction():
+                results.append(
+                    self._advance_probation(
+                        probation,
+                        as_of,
+                        evidence_by_scope=evidence_by_scope,
+                        actions_by_scope=actions_by_scope,
+                        nav_by_scope=nav_by_scope,
+                        price_lookup=price_lookup,
+                        duckdb_con=duckdb_con,
+                    )
+                )
+        return results
+
+    def _advance_probation(
+        self,
+        probation: ProbationRecord,
+        as_of: dt.date,
+        *,
+        evidence_by_scope: Mapping[InvestorScope, Mapping[str, Sequence[DbEvidence]]],
+        actions_by_scope: Mapping[InvestorScope, Sequence[ActionAudit]],
+        nav_by_scope: Mapping[InvestorScope, float | None],
+        price_lookup: Callable[[str, dt.date], float | None],
+        duckdb_con: duckdb.DuckDBPyConnection | None,
+    ) -> ProbationObservation:
+        prior = self.store.list_probation_observations(probation.probation_id, as_of=as_of)
+        existing = next((item for item in prior if item.trade_date == as_of), None)
+
+        notes: list[str] = []
+        experiment = self.store.get_experiment(probation.experiment_id)
+        hypothesis = self.store.get_hypothesis(probation.hypothesis_id)
+        bindings: tuple[StrategyFactorBinding, ...] = ()
+        registry = self.registry.clone()
+        if experiment is None:
+            notes.append(f"experiment {probation.experiment_id} is missing")
+        elif hypothesis is None:
+            notes.append(f"hypothesis {probation.hypothesis_id} is missing")
+        else:
+            registry, bindings = self._rebuild_registry(
+                self.registry, hypothesis.candidate_factors, experiment
+            )
+
+        actions = self._passing_actions(actions_by_scope.get(probation.scope, ()), as_of)
+        action_by_code = self._actions_by_code(actions)
+        evidence = evidence_by_scope.get(probation.scope, {})
+        symbols = set(evidence)
+        symbols.update(action_by_code)
+        diffs: list[CounterfactualDiff] = []
+        evaluated_codes: list[str] = []
+        evaluated: dict[
+            str, tuple[tuple[FactorObservation | None, ...], dict[str, float | None]]
+        ] = {}
+        context = FactorContext(con=duckdb_con)
+        for code in sorted(symbols):
+            evaluated_codes.append(code)
+            dated_evidence = tuple(
+                item for item in evidence.get(code, ()) if item.trade_date <= as_of
+            )
+            code_context = FactorContext(
+                con=duckdb_con, evidence=dated_evidence, _cache=context._cache
+            )
+            observations = self._evaluate_bindings(
+                registry, bindings, code_context, code, as_of, notes
+            )
+            factor_values = {
+                binding.factor_id: observation.value if observation is not None else None
+                for binding, observation in zip(bindings, observations, strict=True)
+            }
+            evaluated[code] = (observations, factor_values)
+
+        for code in sorted(symbols):
+            observations, factor_values = evaluated[code]
+            effect, reason = self._classify(
+                bindings,
+                observations,
+                action_by_code.get(code),
+                factor_values,
+                len(symbols),
+                registry,
+                {
+                    binding.factor_id: tuple(
+                        other_values.get(binding.factor_id)
+                        for other_values in (values for _, values in evaluated.values())
+                    )
+                    for binding in bindings
+                },
+            )
+            baseline_action = (
+                action_by_code.get(code).action.action if code in action_by_code else "none"
+            )
+            diffs.append(
+                CounterfactualDiff(
+                    ts_code=code,
+                    baseline_action=baseline_action,
+                    candidate_effect=effect,
+                    factor_values=factor_values,
+                    reason=reason,
+                    horizon_days=self.settlement_horizon_days,
+                )
+            )
+
+        if existing is None:
+            observation = ProbationObservation(
+                observation_id=evolution_id(
+                    "pobs", {"probation_id": probation.probation_id, "trade_date": as_of}
+                ),
+                probation_id=probation.probation_id,
+                trade_date=as_of,
+                evaluated_codes=tuple(evaluated_codes),
+                counterfactual_diffs=tuple(diffs),
+                baseline_nav=nav_by_scope.get(probation.scope),
+                notes=tuple(notes),
+            )
+
+        self._settle_due(
+            probation,
+            as_of,
+            observations=prior + (() if existing is not None else (observation,)),
+            price_lookup=price_lookup,
+            notes=notes,
+        )
+        settlements = self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
+        is_degraded = (
+            len(settlements) >= self.min_degradation_settlements
+            and sum(item.realized_return_delta for item in settlements)
+            <= self.degradation_threshold
+        )
+        if existing is None:
+            observation = observation.model_copy(
+                update={"degradation_flag": is_degraded, "notes": tuple(notes)}
+            )
+            self.store.save_probation_observation(observation)
+        else:
+            observation = existing
+        self._transition(probation, as_of, len(prior) + (0 if existing else 1), is_degraded)
+        return observation
+
+    @staticmethod
+    def _rebuild_registry(
+        base_registry: FactorRegistry,
+        candidate_bindings: Sequence[StrategyFactorBinding],
+        experiment: EvolutionExperiment,
+    ) -> tuple[FactorRegistry, tuple[StrategyFactorBinding, ...]]:
+        registry = base_registry.clone()
+        # The tracker uses its configured registry in the caller. This helper only
+        # supplies the expression construction and binding order.
+        bindings = list(candidate_bindings)
+        expression_ids = {
+            (item.factor_id, item.factor_version) for item in experiment.expression_specs
+        }
+        bindings = [
+            item for item in bindings if (item.factor_id, item.factor_version) not in expression_ids
+        ]
+        for draft in experiment.expression_specs:
+            if registry.has(draft.factor_id, draft.factor_version):
+                raise ValueError(
+                    f"expression factor conflicts with registry: {draft.factor_id}@{draft.factor_version}"
+                )
+            registry.register(
+                ExpressionFactor(_factor_spec(draft), draft.expression, draft.financial_hypothesis),
+                replace=False,
+            )
+            bindings.append(
+                StrategyFactorBinding(
+                    factor_id=draft.factor_id,
+                    factor_version=draft.factor_version,
+                    role=draft.role,
+                    interpretation=draft.financial_hypothesis,
+                )
+            )
+        return registry, tuple(bindings)
+
+    @staticmethod
+    def _passing_actions(actions: Sequence[ActionAudit], as_of: dt.date) -> tuple[ActionAudit, ...]:
+        return tuple(
+            sorted(
+                (
+                    item
+                    for item in actions
+                    if item.check.status == "pass"
+                    and item.action.action in {"buy", "increase"}
+                    and item.action.as_of == as_of
+                ),
+                key=lambda item: item.action.action_id,
+            )
+        )
+
+    @staticmethod
+    def _actions_by_code(actions: Sequence[ActionAudit]) -> dict[str, ActionAudit]:
+        result: dict[str, ActionAudit] = {}
+        for item in actions:
+            result.setdefault(item.action.ts_code, item)
+        return result
+
+    @staticmethod
+    def _evaluate_bindings(
+        registry: FactorRegistry,
+        bindings: Sequence[StrategyFactorBinding],
+        context: FactorContext,
+        code: str,
+        as_of: dt.date,
+        notes: list[str],
+    ) -> tuple[FactorObservation | None, ...]:
+        observations: list[FactorObservation | None] = []
+        for binding in bindings:
+            try:
+                factor = registry.get(binding.factor_id, binding.factor_version)
+                observations.append(factor.compute_point(context, code, as_of))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(
+                    f"factor {binding.factor_id}@{binding.factor_version} failed for {code}: {exc}"
+                )
+                observations.append(None)
+        return tuple(observations)
+
+    @classmethod
+    def _classify(
+        cls,
+        bindings: Sequence[StrategyFactorBinding],
+        observations: Sequence[FactorObservation | None],
+        action: ActionAudit | None,
+        values: Mapping[str, float | None],
+        symbol_count: int,
+        registry: FactorRegistry,
+        peer_values: Mapping[str, Sequence[float | None]],
+    ) -> tuple[str, str]:
+        filter_bindings = [
+            (binding, observation)
+            for binding, observation in zip(bindings, observations, strict=True)
+            if binding.role in {"hard_gate", "context_filter"}
+        ]
+        if (
+            any(cls._blocks(registry, observation) for _, observation in filter_bindings)
+            and action is not None
+        ):
+            return (
+                "would_block",
+                "candidate filter is an extreme adverse signal for a passing buy/increase",
+            )
+        if action is None and any(
+            cls._highlights(registry, observation) for _, observation in filter_bindings
+        ):
+            return (
+                "would_highlight",
+                "candidate filter gives a strong favorable signal without a buy/increase action",
+            )
+
+        ranked = [
+            (binding, observation)
+            for binding, observation in zip(bindings, observations, strict=True)
+            if binding.role in {"weighted_score", "reference"}
+            and observation is not None
+            and observation.value is not None
+            and math.isfinite(observation.value)
+        ]
+        if ranked and (
+            action is None
+            or any(
+                cls._rank_diverges(
+                    registry,
+                    binding,
+                    observation,
+                    action,
+                    peer_values.get(binding.factor_id, ()),
+                )
+                for binding, observation in ranked
+            )
+        ):
+            return "rank_shift", "candidate score diverges from the baseline action or peer scores"
+        return "aligned", "candidate signal does not change the baseline action"
+
+    @staticmethod
+    def _blocks(registry: FactorRegistry, observation: FactorObservation | None) -> bool:
+        if observation is None or observation.value is None or not math.isfinite(observation.value):
+            return False
+        value = observation.value
+        factor_id = observation.factor_id
+        direction = registry.get(observation.factor_id, observation.factor_version).spec.direction
+        if factor_id in {"bias_6", "bias_12"}:
+            return value > 8.0
+        if factor_id in {"rsi_6", "rsi_12"}:
+            return value >= 80.0
+        if factor_id == "kdj_j":
+            return value >= 100.0
+        # The semantic metadata is not carried by FactorObservation. These
+        # generic rules cover custom indicators with familiar units.
+        return (
+            value < 0.0
+            if direction == "higher_better"
+            else value > 0.0
+            if direction == "lower_better"
+            else False
+        )
+
+    @staticmethod
+    def _highlights(registry: FactorRegistry, observation: FactorObservation | None) -> bool:
+        if observation is None or observation.value is None or not math.isfinite(observation.value):
+            return False
+        value = observation.value
+        factor_id = observation.factor_id
+        if factor_id in {"bias_6", "bias_12"}:
+            return value <= -5.0
+        if factor_id in {"rsi_6", "rsi_12"}:
+            return value <= 25.0
+        if factor_id == "kdj_j":
+            return value <= 0.0
+        direction = registry.get(observation.factor_id, observation.factor_version).spec.direction
+        return (
+            value > 0.0
+            if direction == "higher_better"
+            else value < 0.0
+            if direction == "lower_better"
+            else False
+        )
+
+    @staticmethod
+    def _rank_diverges(
+        registry: FactorRegistry,
+        binding: StrategyFactorBinding,
+        observation: FactorObservation,
+        action: ActionAudit | None,
+        peer_values: Sequence[float | None],
+    ) -> bool:
+        if observation.value is None:
+            return False
+        finite_peers = {
+            float(value)
+            for value in peer_values
+            if value is not None and math.isfinite(float(value))
+        }
+        if len(finite_peers) > 1:
+            return True
+        spec = registry.get(binding.factor_id, binding.factor_version).spec
+        if action is None:
+            return False
+        if spec.direction == "higher_better":
+            return observation.value < 0.0
+        if spec.direction == "lower_better":
+            return observation.value > 0.0
+        return False
+
+    def _settle_due(
+        self,
+        probation: ProbationRecord,
+        as_of: dt.date,
+        *,
+        observations: Sequence[ProbationObservation],
+        price_lookup: Callable[[str, dt.date], float | None],
+        notes: list[str],
+    ) -> None:
+        settled_keys = {
+            (item.source_trade_date, item.ts_code, item.horizon_days)
+            for item in self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
+        }
+        dates = sorted({item.trade_date for item in observations if item.trade_date <= as_of})
+        for observation in observations:
+            if observation.trade_date >= as_of:
+                continue
+            later_dates = [day for day in dates if observation.trade_date < day <= as_of]
+            for diff in observation.counterfactual_diffs:
+                if diff.candidate_effect not in {"would_block", "would_highlight"}:
+                    continue
+                key = (observation.trade_date, diff.ts_code, diff.horizon_days)
+                if key in settled_keys:
+                    continue
+                if (
+                    len(later_dates) < diff.horizon_days
+                    or (as_of - observation.trade_date).days < diff.horizon_days
+                ):
+                    continue
+                source_price = self._finite_price(
+                    price_lookup, diff.ts_code, observation.trade_date
+                )
+                current_price = self._finite_price(price_lookup, diff.ts_code, as_of)
+                if source_price is None or current_price is None:
+                    notes.append(
+                        f"price unavailable for {diff.ts_code} settlement from {observation.trade_date}"
+                    )
+                    continue
+                realized = (current_price - source_price) / source_price
+                delta = -realized if diff.candidate_effect == "would_block" else realized
+                self.store.save_probation_settlement(
+                    ProbationSettlement(
+                        probation_id=probation.probation_id,
+                        source_trade_date=observation.trade_date,
+                        ts_code=diff.ts_code,
+                        horizon_days=diff.horizon_days,
+                        settled_on=as_of,
+                        realized_return_delta=delta,
+                        note=f"{diff.candidate_effect} settlement",
+                    )
+                )
+
+    @staticmethod
+    def _finite_price(
+        price_lookup: Callable[[str, dt.date], float | None], code: str, day: dt.date
+    ) -> float | None:
+        try:
+            value = price_lookup(code, day)
+            if value is None:
+                return None
+            numeric = float(value)
+        except Exception:  # noqa: BLE001
+            return None
+        if not math.isfinite(numeric) or numeric <= 0:
+            return None
+        return numeric
+
+    def _transition(
+        self, probation: ProbationRecord, as_of: dt.date, observation_count: int, is_degraded: bool
+    ) -> None:
+        current = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
+        if observation_count >= probation.target_trading_days:
+            target = "ready_for_decision"
+            reason = "target probation trading days reached"
+        elif is_degraded:
+            target = "flagged_degraded"
+            reason = "cumulative realized return delta exceeded degradation threshold"
+        else:
+            return
+        if current == target:
+            return
+        self.store.save_probation_event(
+            ProbationStatusEvent(
+                event_id=evolution_id(
+                    "pev",
+                    {"probation_id": probation.probation_id, "event_date": as_of, "status": target},
+                ),
+                probation_id=probation.probation_id,
+                event_date=as_of,
+                status=target,
+                reason=reason,
+            )
+        )
+
+
+__all__ = ["ProbationTracker"]

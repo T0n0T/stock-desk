@@ -25,6 +25,7 @@ from stock_desk.evolution.models import (
     default_probation_days,
     evolution_id,
 )
+from stock_desk.evolution.probation import ProbationTracker
 from stock_desk.evolution.service import EvolutionService
 from stock_desk.evolution.store import (
     DEFAULT_EVOLUTION_DB,
@@ -58,6 +59,7 @@ __all__ = [
     "ProbationSettlement",
     "ProbationStatus",
     "ProbationStatusEvent",
+    "ProbationTracker",
     "default_probation_days",
     "evolution_id",
 ]
