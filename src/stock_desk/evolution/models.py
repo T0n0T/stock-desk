@@ -318,8 +318,7 @@ class ProbationSettlement(EvolutionModel):
 
     @model_validator(mode="after")
     def _validate_settlement_date(self) -> ProbationSettlement:
-        min_settled_on = self.source_trade_date + dt.timedelta(days=self.horizon_days)
-        if self.settled_on < min_settled_on:
+        if (self.settled_on - self.source_trade_date).days < self.horizon_days:
             raise ValueError(
                 f"settled_on must be at least {self.horizon_days} calendar days "
                 "after source_trade_date"

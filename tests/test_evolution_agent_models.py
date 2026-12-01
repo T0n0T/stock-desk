@@ -208,6 +208,17 @@ def test_probation_settlement_requires_later_settlement_date():
             note="settled before horizon elapsed",
         )
 
+    with pytest.raises(ValidationError):
+        ProbationSettlement(
+            probation_id="prob_1",
+            source_trade_date=dt.date(2026, 12, 1),
+            ts_code="600519.SH",
+            horizon_days=10**9,
+            settled_on=dt.date(2026, 12, 8),
+            realized_return_delta=0.01,
+            note="excessive horizon raises ValidationError instead of OverflowError",
+        )
+
     settlement = ProbationSettlement(
         probation_id="prob_1",
         source_trade_date=dt.date(2026, 12, 1),
