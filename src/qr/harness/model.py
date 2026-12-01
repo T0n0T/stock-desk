@@ -58,6 +58,7 @@ def resolve_model(model=None):
             headers[provider.get("session_affinity_header", "x-opencode-session")] = str(uuid4())
     if not name or not token:
         raise ValueError("configure QR_MODEL and OPENAI_API_KEY or a Hermes provider")
+    timeout_s = float(os.environ.get("QR_LLM_TIMEOUT", "180"))
     return ChatOpenAI(
-        model=name, base_url=base_url, api_key=token, default_headers=headers, timeout=90
+        model=name, base_url=base_url, api_key=token, default_headers=headers, timeout=timeout_s
     )

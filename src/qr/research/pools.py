@@ -1262,6 +1262,176 @@ def zuoshou_rebound_pool(
     return pl.DataFrame(results[:top_n])
 
 
+def evaluate_follow_up_metrics(
+    con: duckdb.DuckDBPyConnection,
+    day: dt.date,
+    ts_code: str,
+    *,
+    pool: str,
+) -> dict[str, object]:
+    """Compute point-in-time (trade_date <= day) pool-derived metrics for a single follow-up symbol.
+
+    Used when a stock is carried over across days via `follow_up_targets` (position / working order /
+    watchlist / active plan) and did not enter the day's screened pool. Populates market sentiment
+    cycle fields, MA5 deviation, recent limit-up / theme mainline metrics, and (for zuoshou)
+    rebound confirmation status without leaking any future data.
+    """
+    metrics: dict[str, object] = {}
+    if pool not in ("yangjia_emotion_pool", "zuoshou_rebound_pool"):
+        return metrics
+
+    window_len = 7 if pool == "zuoshou_rebound_pool" else 5
+    window_dates = _recent_trade_dates(con, day, window_len)
+    if not window_dates:
+        return metrics
+
+    recent_5d = _recent_trade_dates(con, day, 5)
+    recent_5d_set = set(recent_5d)
+    main_themes = _rolling_main_themes(con, day, lookback_days=5, top_k=8)
+    main_theme_set = {t for t, _ in main_themes}
+
+    # Pull stock_stk_factor_pro bars + MA5 for the window (strictly trade_date <= day)
+    ph_win = ",".join("?" for _ in window_dates)
+    bars_df = _q(
+        con,
+        f"""
+        WITH ma5 AS (
+            SELECT ts_code, AVG(close_qfq) AS ma5
+            FROM (
+                SELECT ts_code, close_qfq,
+                       ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
+                FROM stock_stk_factor_pro
+                WHERE trade_date <= ? AND ts_code = ?
+            ) t
+            WHERE rn <= 5
+            GROUP BY ts_code
+        )
+        SELECT f.trade_date,
+               f.open_qfq AS open,
+               f.close_qfq AS close,
+               f.pct_chg,
+               f.amount,
+               f.turnover_rate,
+               f.volume_ratio,
+               m.ma5
+        FROM stock_stk_factor_pro f
+        LEFT JOIN ma5 m ON m.ts_code = f.ts_code
+        WHERE f.trade_date IN ({ph_win})
+          AND f.ts_code = ?
+          AND f.vol > 0
+        ORDER BY f.trade_date ASC
+        """,
+        [day, ts_code, *window_dates, ts_code],
+    )
+    bars = bars_df.to_dicts() if bars_df.height > 0 else []
+    today_bar = next((b for b in bars if b["trade_date"] == day), None)
+    if today_bar is not None:
+        today_close = today_bar.get("close")
+        ma5 = today_bar.get("ma5")
+        if today_close is not None and ma5 is not None and float(ma5) > 0:
+            metrics["dist_ma5_pct"] = round(float(today_close) / float(ma5) - 1.0, 4)
+        for key in ("pct_chg", "turnover_rate", "volume_ratio"):
+            if today_bar.get(key) is not None:
+                metrics[key] = today_bar[key]
+
+    # Pull limit-up history for this stock within the lookback window (strictly <= day)
+    lu_dates_scope = window_dates[:-1] if pool == "zuoshou_rebound_pool" else recent_5d
+    if lu_dates_scope:
+        ph_lu = ",".join("?" for _ in lu_dates_scope)
+        lu_rows = con.execute(
+            f"""
+            SELECT trade_date, tag, lu_desc
+            FROM stock_limit_list_ths
+            WHERE limit_type = '涨停池'
+              AND ts_code = ?
+              AND trade_date IN ({ph_lu})
+            ORDER BY trade_date ASC
+            """,
+            [ts_code, *lu_dates_scope],
+        ).fetchall()
+    else:
+        lu_rows = []
+
+    lu_dates: set[dt.date] = set()
+    max_board = 0
+    tags: set[str] = set()
+    for trade_date, tag, lu_desc in lu_rows:
+        lu_dates.add(trade_date)
+        bh = _parse_board_height(tag)
+        if pool == "yangjia_emotion_pool":
+            if trade_date in recent_5d_set:
+                max_board = max(max_board, bh)
+        else:
+            max_board = max(max_board, bh)
+        tags.update(themes._split_tags(lu_desc))
+
+    matched = sorted(t for t in tags if t in main_theme_set)
+    is_mainline = bool(matched)
+    lu_cnt = len(lu_dates)
+    metrics["recent_lu_count"] = lu_cnt
+    metrics["board_height"] = max_board
+    if matched:
+        metrics["theme_matched"] = "+".join(matched)
+
+    if pool == "yangjia_emotion_pool":
+        metrics["theme_is_mainline"] = is_mainline or max_board >= 2
+        return metrics
+
+    # zuoshou_rebound_pool
+    metrics["theme_is_mainline"] = is_mainline or lu_cnt >= 2
+    if today_bar is None or not lu_dates:
+        metrics["rebound_confirmed"] = False
+        return metrics
+
+    first_lu = min(lu_dates)
+    break_bars = [
+        b
+        for b in bars
+        if first_lu < b["trade_date"] < day
+        and b["trade_date"] not in lu_dates
+        and classify_break_day(b.get("open"), b.get("close"), b.get("pct_chg")) != "none"
+    ]
+    if not break_bars:
+        metrics["rebound_confirmed"] = False
+        return metrics
+
+    anchor = max(break_bars, key=lambda b: float(b["open"]))
+    break_open = float(anchor["open"])
+    break_day_kind = classify_break_day(
+        anchor.get("open"), anchor.get("close"), anchor.get("pct_chg")
+    )
+    metrics["break_date"] = anchor["trade_date"].isoformat()
+    metrics["break_day_kind"] = break_day_kind
+    metrics["break_open"] = round(break_open, 2)
+
+    today_open = float(today_bar.get("open") or 0.0)
+    today_close = float(today_bar.get("close") or 0.0)
+    today_pct = float(today_bar.get("pct_chg") or 0.0)
+    dist_ma5 = metrics.get("dist_ma5_pct")
+
+    if break_open > 0 and today_close > 0:
+        rebound_over_pct = round((today_close / break_open - 1.0) * 100.0, 2)
+        metrics["rebound_over_break_pct"] = rebound_over_pct
+        earlier_engulfed = any(
+            anchor["trade_date"] < b["trade_date"] < day
+            and b.get("close") is not None
+            and float(b["close"]) >= break_open
+            for b in bars
+        )
+        confirmed = (
+            today_close >= break_open
+            and today_pct >= 3.0
+            and today_close >= today_open
+            and not earlier_engulfed
+            and (dist_ma5 is None or float(dist_ma5) >= 0.0)
+        )
+        metrics["rebound_confirmed"] = confirmed
+    else:
+        metrics["rebound_confirmed"] = False
+
+    return metrics
+
+
 POOLS = {
     "quality_screen": quality_screen_pool,
     "yangjia_emotion_pool": yangjia_emotion_pool,

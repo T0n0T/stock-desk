@@ -54,6 +54,9 @@ class EvolutionGate(EvolutionModel):
     min_sample_dates: int = Field(default=5, ge=1)
     min_coverage_ratio: float = Field(default=0.7, ge=0.0, le=1.0)
     min_abs_oos_ic: float = Field(default=0.02, ge=0.0)
+    # Optional: when set, OOS |ICIR| must also meet this threshold. Default
+    # ``None`` keeps historical gate semantics unchanged.
+    min_abs_oos_icir: float | None = Field(default=None, ge=0.0)
     require_same_sign_is_oos: bool = True
     primary_horizon_days: int = Field(default=5, ge=1)
 

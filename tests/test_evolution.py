@@ -3,20 +3,26 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 
+import duckdb
 import polars as pl
 import pytest
 
 from qr.cli import main as cli_main
 from qr.evolution import (
     BacktestComparison,
+    EvolutionExperiment,
     EvolutionGate,
     EvolutionService,
     EvolutionStore,
 )
+from qr.factors import DEFAULT_REGISTRY
+from qr.factors.expression import ExpressionFactor
 from qr.factors.models import StrategyFactorBinding
 from qr.router.models import OptimizationProposal, OptimizationRequest, PerformanceWindow
+from qr.store.sqlite import StateStore
 
 
 def _sample_request(*, with_proposal: bool = True) -> OptimizationRequest:
@@ -302,3 +308,220 @@ def test_evolution_flags_insufficient_oos_samples_and_enforces_walk_forward(tmp_
             gate=EvolutionGate(min_sample_dates=5, primary_horizon_days=1),
         )
         assert exp.verdict == "insufficient_data"
+
+
+# ── CLI: propose -> evaluate closed loop against a temporary DuckDB ──
+
+TRAIN_START = dt.date(2026, 11, 2)
+TRAIN_END = dt.date(2026, 11, 13)
+OOS_START = dt.date(2026, 11, 16)
+OOS_END = dt.date(2026, 11, 27)
+TRADING_DAYS = tuple(TRAIN_START + dt.timedelta(days=offset) for offset in range(26))
+FUTURE_DAYS = (dt.date(2026, 11, 30), dt.date(2026, 12, 1))
+SYMBOLS = tuple(f"00000{idx}.SZ" for idx in range(1, 7))
+
+
+def _seed_state_store(path, *, with_proposal: bool) -> OptimizationRequest:
+    """Write a review request and optionally its answered proposal."""
+    request = _sample_request(with_proposal=False)
+    proposal = _sample_request(with_proposal=True).proposal
+    with StateStore(path) as store:
+        store.create_request(request)
+        if with_proposal and proposal is not None:
+            store.answer(proposal)
+    return request
+
+
+def _seed_factor_duckdb(path) -> None:
+    """Synthetic `stock_stk_factor_pro` with stable cross-sectional ordering.
+
+    Prices rise faster for higher symbol indices while `bias1_qfq` equals the
+    symbol index, so `bias_6` has a deterministic +1.0 daily RankIC. Rows after
+    ``OOS_END`` are deliberately extreme to prove look-ahead isolation.
+    """
+    con = duckdb.connect(str(path))
+    try:
+        con.execute(
+            "CREATE TABLE stock_stk_factor_pro ("
+            "ts_code VARCHAR, trade_date DATE, close_qfq DOUBLE, bias1_qfq DOUBLE)"
+        )
+        rows: list[tuple[str, dt.date, float, float]] = []
+        for idx, code in enumerate(SYMBOLS, start=1):
+            close = 10.0 + idx
+            for day in TRADING_DAYS:
+                rows.append((code, day, close, float(idx)))
+                close *= 1.0 + 0.001 * idx
+        for code in SYMBOLS:
+            for day in FUTURE_DAYS:
+                rows.append((code, day, 999_999.0, 999_999.0))
+        con.executemany("INSERT INTO stock_stk_factor_pro VALUES (?, ?, ?, ?)", rows)
+    finally:
+        con.close()
+
+
+def _evolution_args(evolution_db) -> list[str]:
+    return ["evolution", "--evolution-db", str(evolution_db)]
+
+
+def _evaluate_args(evolution_db, duckdb_path, hypothesis_id: str) -> list[str]:
+    return [
+        *_evolution_args(evolution_db),
+        "evaluate",
+        hypothesis_id,
+        "--train-start",
+        TRAIN_START.isoformat(),
+        "--train-end",
+        TRAIN_END.isoformat(),
+        "--oos-start",
+        OOS_START.isoformat(),
+        "--oos-end",
+        OOS_END.isoformat(),
+        "--duckdb",
+        str(duckdb_path),
+        "--horizons",
+        "1",
+        "--min-oos-dates",
+        "3",
+        "--min-oos-ic",
+        "0.01",
+        "--primary-horizon",
+        "1",
+    ]
+
+
+def test_cli_propose_and_evaluate_registered_candidate_factor(tmp_path, capsys):
+    state_db = tmp_path / "state.sqlite3"
+    evolution_db = tmp_path / "evolution.sqlite3"
+    duckdb_path = tmp_path / "factors.duckdb"
+    _seed_state_store(state_db, with_proposal=True)
+    _seed_factor_duckdb(duckdb_path)
+
+    rc = cli_main(
+        [
+            *_evolution_args(evolution_db),
+            "propose",
+            "req_demo_1",
+            "--state-db",
+            str(state_db),
+            "--summary",
+            "验证 bias_6 乖离率对后续收益的横截面区分度",
+            "--factor",
+            "bias_6",
+            "--date",
+            "2026-11-20",
+        ]
+    )
+    assert rc == 0
+    hypothesis = json.loads(capsys.readouterr().out)
+    assert hypothesis["request_id"] == "req_demo_1"
+    assert hypothesis["candidate_factors"][0] == {
+        "factor_id": "bias_6",
+        "factor_version": "1",
+        "role": "context_filter",
+        "interpretation": "验证 bias_6 乖离率对后续收益的横截面区分度",
+    }
+
+    rc = cli_main(_evaluate_args(evolution_db, duckdb_path, hypothesis["hypothesis_id"]))
+    assert rc == 0
+    experiment = json.loads(capsys.readouterr().out)
+    assert experiment["verdict"] == "pass"
+    assert experiment["factor_reports"][0]["factor_id"] == "bias_6"
+    # 12 OOS dates minus the final date without a forward return.
+    assert experiment["factor_reports"][0]["horizons"][0]["sample_dates"] == 11
+    # No row after oos_end may influence the evaluation.
+    assert experiment["factor_reports"][0]["end_date"] == OOS_END.isoformat()
+    assert experiment["oos_end"] == OOS_END.isoformat()
+
+    with EvolutionStore(evolution_db, read_only=True) as store:
+        assert store.get_experiment(experiment["experiment_id"]) == (
+            EvolutionExperiment.model_validate(experiment)
+        )
+        # Recording an experiment never activates a strategy rule.
+        assert store.list_approvals(experiment_id=experiment["experiment_id"]) == ()
+
+    rc = cli_main([*_evolution_args(evolution_db), "list"])
+    assert rc == 0
+    listing = capsys.readouterr().out
+    assert experiment["experiment_id"] in listing
+    assert hypothesis["hypothesis_id"] in listing
+
+    # The process-wide registry keeps the original candidate factor untouched.
+    assert DEFAULT_REGISTRY.has("bias_6", "1")
+    assert not isinstance(DEFAULT_REGISTRY.get("bias_6", "1"), ExpressionFactor)
+    assert DEFAULT_REGISTRY.get("bias_6", "1").spec.status == "candidate"
+
+
+def test_cli_evaluate_with_expression_factor(tmp_path, capsys):
+    state_db = tmp_path / "state.sqlite3"
+    evolution_db = tmp_path / "evolution.sqlite3"
+    duckdb_path = tmp_path / "factors.duckdb"
+    _seed_state_store(state_db, with_proposal=True)
+    _seed_factor_duckdb(duckdb_path)
+
+    rc = cli_main(
+        [
+            *_evolution_args(evolution_db),
+            "propose",
+            "req_demo_1",
+            "--state-db",
+            str(state_db),
+            "--summary",
+            "验证短期均价偏离对后续收益的横截面区分度",
+            "--factor",
+            "bias_6",
+            "--date",
+            "2026-11-20",
+        ]
+    )
+    assert rc == 0
+    hypothesis = json.loads(capsys.readouterr().out)
+
+    rc = cli_main(
+        [
+            *_evaluate_args(evolution_db, duckdb_path, hypothesis["hypothesis_id"]),
+            "--expression",
+            "Ts_Mean(close_qfq, 2) / close_qfq - 1",
+            "--expr-factor-id",
+            "expr_momentum",
+            "--expr-hypothesis",
+            "两日均价偏离刻画短线资金承接强度",
+            "--universe",
+            ",".join(SYMBOLS),
+        ]
+    )
+    assert rc == 0
+    experiment = json.loads(capsys.readouterr().out)
+    assert experiment["verdict"] == "pass"
+    assert experiment["factor_reports"][0]["factor_id"] == "expr_momentum"
+    assert experiment["factor_reports"][0]["horizons"][0]["sample_dates"] == 11
+
+    with EvolutionStore(evolution_db, read_only=True) as store:
+        assert store.get_experiment(experiment["experiment_id"]) is not None
+
+    # The ad-hoc expression factor must never leak into the global registry.
+    assert DEFAULT_REGISTRY.has("expr_momentum", "1") is False
+    assert not isinstance(DEFAULT_REGISTRY.get("bias_6", "1"), ExpressionFactor)
+
+
+def test_cli_propose_rejects_unanswered_request(tmp_path, capsys):
+    state_db = tmp_path / "state.sqlite3"
+    evolution_db = tmp_path / "evolution.sqlite3"
+    _seed_state_store(state_db, with_proposal=False)
+
+    rc = cli_main(
+        [
+            *_evolution_args(evolution_db),
+            "propose",
+            "req_demo_1",
+            "--state-db",
+            str(state_db),
+            "--summary",
+            "未回复的复盘不能发起进化实验",
+            "--factor",
+            "bias_6",
+        ]
+    )
+    assert rc == 1
+    assert "no recorded proposal" in capsys.readouterr().err
+    with EvolutionStore(evolution_db, read_only=True) as store:
+        assert store.list_hypotheses() == ()

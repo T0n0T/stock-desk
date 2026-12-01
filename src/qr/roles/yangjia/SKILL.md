@@ -47,5 +47,7 @@ references:
 # 投资人工具与动作自查
 
 当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
-先调用 `state` 和 `assigned_research`，再用 `record_decision` 保存判断。保存条件预案（必须含明确观察条件与失效条件）后，以已保存的 `run_ref`、`decision_ref`、预案引用调用 `check_action`，再用 `record_action` 保存动作审计。
-工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:`、`plan:` 引用；不得填写 `表名:字段名`。只处理 `assigned_research` 返回给你的标的（及自身已有持仓或关注清单标的）。
+先调用 `state` 和 `assigned_research`：
+1. **跨日记忆与预案复核优先**：先检查 `state` 中的持仓、`broker.working_orders`、`watchlist`、`active_plans` 和 `recent_decisions`。对历史未结案的 `active_plans`，对照当日情绪周期与个股承接调用 `update_plan_status` 显式更新状态（`confirmed` / `deferred` / `triggered` / `invalidated` / `expired` / `superseded`）；在盘前 `premarket` 阶段结合 `overnight_brief`（美股/外盘情绪、隔夜政策与板块催化）复核昨日预案，若外围暴跌或情绪转冷导致分歧转一致逻辑失效，及时标为 `deferred` 或 `invalidated`（宿主将自动撤销关联未成交买单）或提交 `cancel` 审计。
+2. **新标的评估与审计**：用 `record_decision` 保存判断。保存条件预案（必须含明确观察条件与失效条件）后，以已保存的 `run_ref`、`decision_ref`、预案引用调用 `check_action`，再用 `record_action` 保存动作审计。
+工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:`、`plan:` 引用；不得填写 `表名:字段名`。只处理 `assigned_research` 返回给你的标的（及自身已有持仓、挂单、关注清单或未结案预案标的）。

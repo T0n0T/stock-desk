@@ -3,6 +3,7 @@
 from qr.factors.akquant_adapter import AkQuantFactorAdapter, CrossSectionFactorStore
 from qr.factors.builtin import DEFAULT_REGISTRY, MARKET_PHASES, build_default_registry
 from qr.factors.evaluator import FactorEvalReport, FactorEvaluator, HorizonMetrics
+from qr.factors.expression import ExpressionFactor, validate_expression
 from qr.factors.models import (
     FACTOR_PANEL_SCHEMA,
     MARKET_CODE,
@@ -24,6 +25,7 @@ __all__ = [
     "MARKET_PHASES",
     "AkQuantFactorAdapter",
     "CrossSectionFactorStore",
+    "ExpressionFactor",
     "Factor",
     "FactorBundle",
     "FactorCitation",
@@ -37,4 +39,5 @@ __all__ = [
     "StrategyFactorBinding",
     "build_default_registry",
     "empty_factor_panel",
+    "validate_expression",
 ]

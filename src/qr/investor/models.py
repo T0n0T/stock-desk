@@ -114,6 +114,46 @@ class ResearchEvent(Frozen):
         return self
 
 
+PlanStatusKind = Literal[
+    "active",
+    "confirmed",
+    "deferred",
+    "triggered",
+    "invalidated",
+    "expired",
+    "superseded",
+]
+
+
+class PlanStatusUpdate(Frozen):
+    plan_event_id: Identifier
+    status: PlanStatusKind
+    reason: Text
+    next_review_date: dt.date | None = None
+
+
+class ActivePlanView(Frozen):
+    plan_event_id: Identifier
+    ts_code: str = Field(min_length=1)
+    created_on: dt.date
+    status: PlanStatusKind = "active"
+    status_updated_on: dt.date
+    status_reason: str | None = None
+    observation_conditions: tuple[Text, ...] = ()
+    invalidation_conditions: tuple[Text, ...] = ()
+    next_review_date: dt.date | None = None
+    source_refs: tuple[Text, ...] = ()
+
+
+class RecentDecisionView(Frozen):
+    event_id: Identifier
+    ts_code: str = Field(min_length=1)
+    trade_date: dt.date
+    stance: str = Field(min_length=1)
+    conviction: int = Field(ge=0, le=100)
+    thesis: str = Field(min_length=1)
+
+
 class ThesisReview(Frozen):
     hypothesis_ref: str = Field(min_length=1)
     status: Literal["成立", "弱化", "受损", "破裂", "supported", "weakened", "damaged", "broken"]

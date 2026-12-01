@@ -70,10 +70,10 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
     "strategy_version": "1",
     "account_id": "buffett-paper",
     "review_policy": {
-      "window_size": 20,
-      "max_window_days": 45,
+      "window_size": 10,
+      "max_window_days": 30,
       "return_threshold": 0,
-      "cooldown_days": 20
+      "cooldown_days": 14
     },
     "paused": false
   },
@@ -99,7 +99,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 
 ## 状态与追问
 
-默认要求 21 个快照、20 个估值间隔，窗口跨度不超过 45 个自然日，**最新快照必须等于报告日期**。
+默认要求 11 个快照、10 个估值间隔，窗口跨度不超过 30 个自然日，**最新快照必须等于报告日期**。按每日收盘估值理解，10 个间隔约为两周交易日。当前按已记录的快照计数，尚未使用交易日历校验每个交易日都有快照，因此缺少交易日快照时，实际覆盖的交易日数可能超过 10 个。
 仅使用同投资人/账户/版本的模拟盘快照，忽略未来日期及回测来源。
 
 | 状态 | 含义 |
@@ -109,7 +109,7 @@ PYTHONPATH=src .venv/bin/python -m qr.cli review-answer proposal.json
 | `needs_review` | 窗口收益严格低于阈值，向对应投资人发起优化追问 |
 | `paused` | 来自投资人配置的显式暂停，不因亏损自动停用 |
 
-未回答请求持续复用；回答后默认冷却 20 个自然日，到期且仍低收益才创建新请求。
+未回答请求持续复用；回答后默认冷却 14 个自然日，到期且仍低收益才创建新请求，持续低收益时约每两周复盘一次。
 即使冷却期为 0，同一身份同一业务日也最多产生一条。历史查询隐藏未来请求与未来回答。
 已有较晚日期请求时，不允许补写更早的新请求，避免出现重复待办；这种回放使用 `--dry-run`。
 

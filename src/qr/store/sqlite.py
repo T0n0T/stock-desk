@@ -157,10 +157,19 @@ class StateStore:
     def request(self, request_id: str) -> OptimizationRequest:
         if self._missing:
             raise ValueError(f"unknown optimization request: {request_id}")
-        row = self.con.execute("SELECT payload FROM requests WHERE id=?", (request_id,)).fetchone()
+        row = self.con.execute(
+            "SELECT r.payload, p.payload FROM requests r "
+            "LEFT JOIN proposals p ON p.request_id = r.id WHERE r.id=?",
+            (request_id,),
+        ).fetchone()
         if not row:
             raise ValueError(f"unknown optimization request: {request_id}")
-        return OptimizationRequest.model_validate_json(row[0])
+        request = OptimizationRequest.model_validate_json(row[0])
+        if row[1] is None:
+            return request
+        return request.model_copy(
+            update={"proposal": OptimizationProposal.model_validate_json(row[1])}
+        )
 
     def create_request(self, request: OptimizationRequest) -> OptimizationRequest:
         with self.transaction():

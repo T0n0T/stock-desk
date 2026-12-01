@@ -20,12 +20,15 @@ class RouterModel(Frozen):
 
 
 class ReviewPolicy(RouterModel):
-    """运维触发条件，不代表策略已被统计验证。收益为小数口径。"""
+    """运维触发条件，不代表策略已被统计验证。收益为小数口径。
 
-    window_size: int = Field(default=20, ge=1, le=365)
-    max_window_days: int = Field(default=45, ge=1)
+    ``window_size`` 表示净值快照之间的估值间隔数，因此 N 个间隔需要 N + 1 个快照。
+    """
+
+    window_size: int = Field(default=10, ge=1, le=365)
+    max_window_days: int = Field(default=30, ge=1)
     return_threshold: Number = Field(default=0.0, ge=-1)
-    cooldown_days: int = Field(default=20, ge=0)
+    cooldown_days: int = Field(default=14, ge=0)
 
 
 class InvestorDefinition(RouterModel):

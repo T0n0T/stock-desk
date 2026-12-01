@@ -14,15 +14,19 @@ from pydantic import Field, model_serializer
 from qr.broker.models import BrokerAccountView
 from qr.broker.service import PaperBroker
 from qr.broker.store import BrokerStore
-from qr.contracts import KbClaim, Stance
+from qr.contracts import Decision, KbClaim, Stance
 from qr.factors.models import FactorCitation
 from qr.investor.models import (
     AccountContext,
     ActionAudit,
     ActionIntent,
     ActionKind,
+    ActivePlanView,
     Frozen,
     InvestorScope,
+    PlanStatusKind,
+    PlanStatusUpdate,
+    RecentDecisionView,
     ResearchEvent,
     Text,
     ThesisReview,
@@ -57,6 +61,8 @@ class ToolState(Frozen):
     broker: BrokerAccountView | None = None
     pending_requests: tuple[OptimizationRequest, ...] = ()
     watchlist: tuple[str, ...] = ()
+    active_plans: tuple[ActivePlanView, ...] = ()
+    recent_decisions: tuple[RecentDecisionView, ...] = ()
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
@@ -84,6 +90,9 @@ class _ReviewAnswer(Frozen):
     validation_plan: Text
 
 
+_CLOSED_PLAN_STATUSES = frozenset({"triggered", "invalidated", "expired", "superseded"})
+
+
 class InvestorTools:
     def __init__(
         self,
@@ -104,12 +113,82 @@ class InvestorTools:
         self._store, self._repo, self._clock = store, InvestorRepository(store), clock
         self._broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
 
+    @staticmethod
+    def _project_active_plans(events: list[ResearchEvent]) -> tuple[ActivePlanView, ...]:
+        replaced = {e.supersedes_id for e in events if e.supersedes_id}
+        plans_by_id: dict[str, tuple[ResearchEvent, DailyPlan]] = {}
+        latest_status: dict[str, tuple[ResearchEvent, PlanStatusUpdate]] = {}
+        for event in events:
+            if event.kind == "plan":
+                plans_by_id[event.event_id] = (event, DailyPlan.model_validate_json(event.body))
+            elif event.kind == "plan_status":
+                update = PlanStatusUpdate.model_validate_json(event.body)
+                latest_status[update.plan_event_id] = (event, update)
+        active: list[ActivePlanView] = []
+        for plan_id, (plan_event, plan) in plans_by_id.items():
+            if plan_id in replaced:
+                continue
+            status_entry = latest_status.get(plan_id)
+            if status_entry is not None:
+                status_event, update = status_entry
+                if update.status in _CLOSED_PLAN_STATUSES:
+                    continue
+                status: PlanStatusKind = update.status
+                updated_on = status_event.business_date
+                status_reason = update.reason
+                next_review = update.next_review_date
+            else:
+                status = "active"
+                updated_on = plan_event.business_date
+                status_reason = None
+                next_review = None
+            active.append(
+                ActivePlanView(
+                    plan_event_id=plan_id,
+                    ts_code=plan.ts_code,
+                    created_on=plan.trade_date,
+                    status=status,
+                    status_updated_on=updated_on,
+                    status_reason=status_reason,
+                    observation_conditions=plan.observation_conditions,
+                    invalidation_conditions=plan.invalidation_conditions,
+                    next_review_date=next_review,
+                    source_refs=plan_event.source_refs,
+                )
+            )
+        return tuple(active)
+
+    @staticmethod
+    def _project_recent_decisions(
+        events: list[ResearchEvent], *, limit: int = 10
+    ) -> tuple[RecentDecisionView, ...]:
+        latest_by_code: dict[str, RecentDecisionView] = {}
+        for event in events:
+            if event.kind != "decision":
+                continue
+            decision = Decision.model_validate_json(event.body)
+            latest_by_code[decision.ts_code] = RecentDecisionView(
+                event_id=event.event_id,
+                ts_code=decision.ts_code,
+                trade_date=decision.trade_date,
+                stance=decision.stance.value,
+                conviction=decision.conviction,
+                thesis=decision.thesis[:240],
+            )
+        ordered = sorted(
+            latest_by_code.values(),
+            key=lambda item: (item.trade_date, item.ts_code),
+            reverse=True,
+        )
+        return tuple(ordered[:limit])
+
     def state(self) -> ToolState:
         broker = self._broker.account_view(self.scope, self.as_of) if self._broker else None
         with self._store.transaction(write=False):
             snapshots = self._store.snapshots(self.definition, self.as_of)
+            all_events = self._repo.events(self.scope, self.as_of)
             watches = {}
-            for event in self._repo.events(self.scope, self.as_of):
+            for event in all_events:
                 if event.kind == "watch":
                     watches[event.ts_code] = _Watch.model_validate_json(event.body).watching
             return ToolState(
@@ -126,6 +205,8 @@ class InvestorTools:
                     if r.proposal is None
                 ),
                 watchlist=tuple(sorted(code for code, watching in watches.items() if watching)),
+                active_plans=self._project_active_plans(all_events),
+                recent_decisions=self._project_recent_decisions(all_events),
             )
 
     def history(self, ts_code=None, *, current=False) -> ToolHistory:
@@ -338,6 +419,42 @@ class InvestorTools:
                 dry_run=dry_run,
             )
 
+    def update_plan_status(
+        self,
+        ts_code,
+        plan_event_id: str,
+        status: PlanStatusKind,
+        *,
+        reason: str,
+        idempotency_key: str,
+        source_refs=(),
+        next_review_date: dt.date | None = None,
+        dry_run: bool = False,
+    ) -> ResearchEvent:
+        if next_review_date is not None and next_review_date < self.as_of:
+            raise ValueError("next review date is in the past")
+        update = PlanStatusUpdate(
+            plan_event_id=plan_event_id,
+            status=status,
+            reason=reason,
+            next_review_date=next_review_date,
+        )
+        plan_ref = f"plan:{plan_event_id}"
+        refs = tuple(dict.fromkeys((plan_ref, *source_refs)))
+        with self._store.transaction(write=not dry_run):
+            target = self._repo.reference(plan_ref, self.scope, ts_code, self.as_of)
+            if not isinstance(target, ResearchEvent) or target.kind != "plan":
+                raise ValueError("plan_event_id must reference an existing plan")
+            self._repo.validate_refs(refs, self.scope, ts_code, self.as_of, strict=True)
+            return self._event(
+                ts_code,
+                "plan_status",
+                update.model_dump_json(),
+                source_refs=refs,
+                idempotency_key=idempotency_key,
+                dry_run=dry_run,
+            )
+
     def _action(
         self,
         ts_code,
@@ -485,6 +602,7 @@ def investor_tools(
     factor_sheet=None,
     allowed_codes=None,
     review_only: bool = False,
+    premarket_brief=None,
 ):
     def _ensure_allowed(ts_code: str) -> None:
         if allowed_codes is None:
@@ -514,6 +632,118 @@ def investor_tools(
 
     if review_only:
         return [state, history, respond_review]
+
+    def update_plan_status(
+        ts_code: str,
+        plan_event_id: str,
+        status: PlanStatusKind,
+        reason: str,
+        idempotency_key: str,
+        source_refs: list[str] | None = None,
+        next_review_date: dt.date | None = None,
+    ) -> ResearchEvent:
+        """Append a lifecycle status update for one of your own conditional plans.
+
+        status must be one of: active, confirmed, deferred, triggered, invalidated, expired, superseded.
+        Closed statuses (triggered/invalidated/expired/superseded) remove the plan from active_plans.
+        """
+        _ensure_allowed(ts_code)
+        return bound.update_plan_status(
+            ts_code,
+            plan_event_id,
+            status,
+            reason=reason,
+            idempotency_key=idempotency_key,
+            source_refs=source_refs or (),
+            next_review_date=next_review_date,
+        )
+
+    def append_note(
+        ts_code: str,
+        body: str,
+        idempotency_key: str,
+        source_refs: list[str] | None = None,
+        supersedes_id: str | None = None,
+    ) -> ResearchEvent:
+        """Append or supersede your own dated research note."""
+        _ensure_allowed(ts_code)
+        return bound.append_note(
+            ts_code,
+            body,
+            source_refs=source_refs or (),
+            idempotency_key=idempotency_key,
+            supersedes_id=supersedes_id,
+        )
+
+    def check_action(
+        ts_code: str,
+        action: ActionKind,
+        reason: str,
+        idempotency_key: str,
+        source_refs: list[str] | None = None,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
+        supersedes_action_id: str | None = None,
+    ):
+        """Recompute strategy checks on an intended action from scoped sources and account facts.
+
+        source_refs must be existing evidence:/run:/event:/decision: references,
+        never raw table:field names.
+        """
+        _ensure_allowed(ts_code)
+        return bound.check_action(
+            ts_code,
+            action,
+            reason,
+            source_refs=source_refs or (),
+            quantity=quantity,
+            limit_price=limit_price,
+            idempotency_key=idempotency_key,
+            supersedes_action_id=supersedes_action_id,
+        )
+
+    def record_action(
+        ts_code: str,
+        action: ActionKind,
+        reason: str,
+        idempotency_key: str,
+        source_refs: list[str] | None = None,
+        quantity: int | None = None,
+        limit_price: Decimal | None = None,
+        supersedes_action_id: str | None = None,
+    ) -> ActionAudit:
+        """Append an intent audit, recomputing every rule using the supplied source references.
+
+        source_refs must be existing evidence:/run:/event:/decision: references,
+        never raw table:field names.
+        """
+        _ensure_allowed(ts_code)
+        return bound.record_action(
+            ts_code,
+            action,
+            reason,
+            source_refs=source_refs or (),
+            quantity=quantity,
+            limit_price=limit_price,
+            idempotency_key=idempotency_key,
+            supersedes_action_id=supersedes_action_id,
+        )
+
+    if premarket_brief is not None:
+
+        def overnight_brief() -> dict:
+            """Read pre-market overnight global indices (Yahoo Finance) and cls.cn news."""
+            return premarket_brief()
+
+        return [
+            state,
+            history,
+            overnight_brief,
+            update_plan_status,
+            append_note,
+            check_action,
+            record_action,
+        ]
 
     def assigned_research() -> dict:
         """Read research assigned to you for this run, including source references and factor sheets."""
@@ -552,23 +782,6 @@ def investor_tools(
             )
         return save_decision(
             bound, ts_code, stance, conviction, thesis, risks or [], kb_claims or []
-        )
-
-    def append_note(
-        ts_code: str,
-        body: str,
-        idempotency_key: str,
-        source_refs: list[str] | None = None,
-        supersedes_id: str | None = None,
-    ) -> ResearchEvent:
-        """Append or supersede your own dated research note."""
-        _ensure_allowed(ts_code)
-        return bound.append_note(
-            ts_code,
-            body,
-            source_refs=source_refs or (),
-            idempotency_key=idempotency_key,
-            supersedes_id=supersedes_id,
         )
 
     def watch(
@@ -636,60 +849,6 @@ def investor_tools(
             supersedes_id=supersedes_id,
         )
 
-    def check_action(
-        ts_code: str,
-        action: ActionKind,
-        reason: str,
-        idempotency_key: str,
-        source_refs: list[str] | None = None,
-        quantity: int | None = None,
-        limit_price: Decimal | None = None,
-        supersedes_action_id: str | None = None,
-    ):
-        """Recompute strategy checks on an intended action from scoped sources and account facts.
-
-        source_refs must be existing evidence:/run:/event:/decision: references,
-        never raw table:field names.
-        """
-        _ensure_allowed(ts_code)
-        return bound.check_action(
-            ts_code,
-            action,
-            reason,
-            source_refs=source_refs or (),
-            quantity=quantity,
-            limit_price=limit_price,
-            idempotency_key=idempotency_key,
-            supersedes_action_id=supersedes_action_id,
-        )
-
-    def record_action(
-        ts_code: str,
-        action: ActionKind,
-        reason: str,
-        idempotency_key: str,
-        source_refs: list[str] | None = None,
-        quantity: int | None = None,
-        limit_price: Decimal | None = None,
-        supersedes_action_id: str | None = None,
-    ) -> ActionAudit:
-        """Append an intent audit, recomputing every rule using the supplied source references.
-
-        source_refs must be existing evidence:/run:/event:/decision: references,
-        never raw table:field names.
-        """
-        _ensure_allowed(ts_code)
-        return bound.record_action(
-            ts_code,
-            action,
-            reason,
-            source_refs=source_refs or (),
-            quantity=quantity,
-            limit_price=limit_price,
-            idempotency_key=idempotency_key,
-            supersedes_action_id=supersedes_action_id,
-        )
-
     return [
         state,
         history,
@@ -701,6 +860,7 @@ def investor_tools(
         review_thesis,
         save_assessment,
         save_plan,
+        update_plan_status,
         check_action,
         record_action,
         respond_review,

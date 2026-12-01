@@ -121,11 +121,24 @@ class EvolutionService:
         horizons: Sequence[int] = (1, 5, 20),
         gate: EvolutionGate | None = None,
         backtest_comparison: BacktestComparison | None = None,
+        candidate_factors: Sequence[StrategyFactorBinding] | None = None,
     ) -> EvolutionExperiment:
-        """Run deterministic walk-forward evaluation for a hypothesis and persist the report."""
+        """Run deterministic walk-forward evaluation for a hypothesis and persist the report.
+
+        ``candidate_factors`` optionally overrides the hypothesis bindings for this
+        evaluation only (used by ``qr evolution evaluate --expression`` to assess
+        an ad-hoc ``ExpressionFactor`` without mutating the stored hypothesis).
+        """
         hypothesis = self.store.get_hypothesis(hypothesis_id)
         if hypothesis is None:
             raise KeyError(f"unknown hypothesis: {hypothesis_id}")
+        bindings = (
+            tuple(candidate_factors)
+            if candidate_factors is not None
+            else hypothesis.candidate_factors
+        )
+        if not bindings:
+            raise ValueError("hypothesis has no candidate factors to evaluate")
 
         resolved_gate = gate or EvolutionGate()
         if resolved_gate.primary_horizon_days not in horizons:
@@ -135,7 +148,7 @@ class EvolutionService:
         if panel is None:
             if ctx is None or not dates or not universe:
                 raise ValueError("either factor_panel or (ctx, dates, universe) must be provided")
-            keys = [(b.factor_id, b.factor_version) for b in hypothesis.candidate_factors]
+            keys = [(b.factor_id, b.factor_version) for b in bindings]
             panel = self.registry.compute_panel(keys, ctx, dates, universe)
 
         # Restrict panel strictly to [train_start, oos_end] to prevent leakage beyond oos_end
@@ -149,7 +162,7 @@ class EvolutionService:
 
         # Evaluate each candidate factor on train and OOS separately, then merge into FactorEvalReport
         reports: list[FactorEvalReport] = []
-        for binding in hypothesis.candidate_factors:
+        for binding in bindings:
             full_report = self.evaluator.evaluate_panel(
                 scoped_panel,
                 price_panel,
@@ -237,6 +250,7 @@ class EvolutionService:
                 "train": [train_start.isoformat(), train_end.isoformat()],
                 "oos": [oos_start.isoformat(), oos_end.isoformat()],
                 "gate": resolved_gate.model_dump(mode="json"),
+                "factors": [[binding.factor_id, binding.factor_version] for binding in bindings],
                 "verdict": verdict,
             },
         )
@@ -384,6 +398,33 @@ class EvolutionService:
                         reason="OOS |RankIC| meets minimum signal strength",
                     )
                 )
+
+            if gate.min_abs_oos_icir is not None:
+                oos_icir = primary.icir
+                if oos_icir is None:
+                    any_insufficient = True
+                    checks.append(
+                        GateCheckItem(
+                            criterion=f"{tag}.oos_icir",
+                            passed=None,
+                            observed=None,
+                            threshold=gate.min_abs_oos_icir,
+                            reason="OOS ICIR unavailable",
+                        )
+                    )
+                else:
+                    icir_ok = abs(oos_icir) >= gate.min_abs_oos_icir
+                    if not icir_ok:
+                        any_failed = True
+                    checks.append(
+                        GateCheckItem(
+                            criterion=f"{tag}.oos_icir",
+                            passed=icir_ok,
+                            observed=oos_icir,
+                            threshold=gate.min_abs_oos_icir,
+                            reason="OOS |ICIR| meets minimum signal stability",
+                        )
+                    )
 
             if gate.require_same_sign_is_oos:
                 is_ic = primary.in_sample_ic

@@ -196,18 +196,22 @@ class ResearchData:
             ("vol", "vol", "成交量（手）"),
             ("amount", "amount", "成交额（千元）"),
             ("turnover_rate", "turnover_rate", "换手率（%）"),
+            ("volume_ratio", "volume_ratio", "量比"),
             ("pe_ttm", "pe_ttm", "市盈率TTM"),
             ("pb", "pb", "市净率"),
+            ("dv_ttm", "dv_ttm", "股息率（%）"),
             ("total_mv", "total_mv_wan", "总市值（万元）"),
             ("circ_mv", "circ_mv_wan", "流通市值（万元）"),
         )
         select_sql = ",".join(col for col, _, _ in cols)
         with stock_cache.connect() as con:
             row = con.execute(
-                f"SELECT {select_sql} FROM stock_stk_factor_pro WHERE trade_date=? AND ts_code=?",
+                f"SELECT {select_sql}, ma_qfq_5 FROM stock_stk_factor_pro WHERE trade_date=? AND ts_code=?",
                 (self.as_of, code),
             ).fetchone()
-        return tuple(
+        if not row:
+            return ()
+        facts = [
             _fact(
                 self.as_of,
                 "stock_stk_factor_pro",
@@ -216,9 +220,74 @@ class ResearchData:
                 note,
                 source_tier=EvidenceTier.PRIMARY,
             )
-            for (_, field, note), value in zip(cols, row or ())
+            for (_, field, note), value in zip(cols, row[:-1])
             if value is not None
-        )
+        ]
+        close_qfq = row[7]
+        ma5 = row[-1]
+        if close_qfq is not None and ma5 is not None and float(ma5) > 0:
+            facts.append(
+                _fact(
+                    self.as_of,
+                    "stock_stk_factor_pro",
+                    "dist_ma5_pct",
+                    round(float(close_qfq) / float(ma5) - 1.0, 4),
+                    "距5日线偏离比例（小数）",
+                    source_tier=EvidenceTier.PRIMARY,
+                )
+            )
+        return tuple(facts)
+
+    def follow_up_evidence(self, pool: str, code: str) -> tuple[DbEvidence, ...]:
+        """Compute point-in-time market cycle and pool-side metrics for a non-pool follow-up target."""
+        day = self.as_of
+        if pool not in ("yangjia_emotion_pool", "zuoshou_rebound_pool"):
+            return ()
+        with stock_cache.connect() as con:
+            if not stock_cache.data_is_ready(con, day):
+                return ()
+            cycle = sentiment_cycle.assess(con, day)
+            metrics = pools.evaluate_follow_up_metrics(con, day, code, pool=pool)
+        field_notes = {
+            "dist_ma5_pct": "距5日线偏离比例（小数）",
+            "pct_chg": "当日涨跌幅（%）",
+            "turnover_rate": "换手率（%）",
+            "volume_ratio": "量比",
+            "theme_is_mainline": "是否命中主线题材或高人气梯队",
+            "theme_matched": "命中的主线题材/人气标签",
+            "board_height": "连板高度",
+            "recent_lu_count": "近期涨停次数",
+            "break_date": "前期分歧断板日（收阴或收跌）",
+            "break_day_kind": "断板日形态（negative_body收阴/down_close_fake_yang假阳收跌）",
+            "break_open": "前期分歧断板日开盘价锚点",
+            "rebound_over_break_pct": "收盘反包断板日开盘价幅度（%）",
+            "rebound_confirmed": "多日弱转强反包确认",
+        }
+        facts: list[DbEvidence] = [
+            _fact(
+                day,
+                "stock_stk_factor_pro",
+                field,
+                value,
+                field_notes.get(field),
+                source_tier=EvidenceTier.PRIMARY,
+            )
+            for field, value in metrics.items()
+            if value is not None
+        ]
+        if cycle is not None:
+            facts.extend(
+                _fact(
+                    day,
+                    "stock_limit_list_ths",
+                    field,
+                    value,
+                    note,
+                    source_tier=EvidenceTier.PRIMARY,
+                )
+                for field, value, note in cycle.as_evidence()
+            )
+        return tuple(facts)
 
     def financials(self, code):
         try:
@@ -462,12 +531,20 @@ class ResearchData:
         return asdict(bundle)
 
 
-def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates):
+def research_tools(
+    data: ResearchData,
+    allowed_pools: set[str],
+    save,
+    candidates,
+    *,
+    follow_up: dict[str, dict] | None = None,
+):
     facts: dict[str, dict[str, tuple[DbEvidence, ...]]] = {}
     observations: dict[str, list[SourceObservation]] = {}
     sources: dict[str, list[EvidenceSource]] = {}
     parsed_docs: dict[str, documents.ParsedDocument] = {}
     cache = {}
+    follow_up_map = dict(follow_up or {})
 
     def _add_obs(ts_code: str | None, items: tuple[SourceObservation, ...]) -> None:
         if not ts_code or not items:
@@ -484,6 +561,10 @@ def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates
         if "environment" not in cache:
             cache["environment"] = data.environment()
         return cache["environment"]
+
+    def follow_up_targets() -> dict:
+        """Read host-assigned follow-up symbols (positions, working orders, watchlist, active plans)."""
+        return dict(follow_up_map)
 
     def candidate_pool(pool: Pool) -> dict:
         """Read an enabled candidate pool. Filter hits are screening results, separate from facts."""
@@ -630,12 +711,15 @@ def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates
         key_points: list[str] | None = None,
         kb_claims: list[KbClaim] | None = None,
     ) -> dict:
-        """Save a candidate brief and route captured evidence and source diagnostics to investors."""
+        """Save a candidate or follow-up brief and route captured evidence and diagnostics to investors."""
         if allowed_pools - candidates.keys():
             raise ValueError("query all enabled pools before saving analysis")
         matching = {pool: rows[ts_code] for pool, rows in candidates.items() if ts_code in rows}
-        if not matching or not summary.strip():
-            raise ValueError("analysis requires a screened candidate and a summary")
+        is_follow_up = ts_code in follow_up_map
+        if (not matching and not is_follow_up) or not summary.strip():
+            raise ValueError(
+                "analysis requires a screened candidate or follow-up target and a summary"
+            )
         pool_facts = [fact for _, evidence, _ in matching.values() for fact in evidence]
         stock_facts = [fact for batch in facts.get(ts_code, {}).values() for fact in batch]
         stock_obs = tuple(dict.fromkeys(observations.get(ts_code, ())))
@@ -654,7 +738,7 @@ def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates
         )
         return save(brief, matching, tuple(stock_facts))
 
-    return [
+    tools = [
         market_environment,
         candidate_pool,
         stock_quote,
@@ -668,3 +752,6 @@ def research_tools(data: ResearchData, allowed_pools: set[str], save, candidates
         macro_news,
         save_analysis,
     ]
+    if follow_up_map:
+        tools.insert(1, follow_up_targets)
+    return tools

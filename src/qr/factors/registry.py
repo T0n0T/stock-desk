@@ -26,12 +26,27 @@ class FactorRegistry:
     def __init__(self) -> None:
         self._factors: dict[tuple[str, str], Factor] = {}
 
-    def register(self, factor: Factor) -> Factor:
+    def register(self, factor: Factor, *, replace: bool = False) -> Factor:
         key = (factor.spec.factor_id, factor.spec.version)
-        if key in self._factors:
+        if key in self._factors and not replace:
             raise ValueError(f"factor already registered: {factor.spec.qualified_id}")
         self._factors[key] = factor
         return factor
+
+    def clone(self) -> FactorRegistry:
+        """Return an independent registry sharing the same immutable factor objects.
+
+        Used by ad-hoc evolution evaluation to register temporary expression
+        factors without mutating the process-wide ``DEFAULT_REGISTRY``.
+        """
+        clone = FactorRegistry()
+        clone._factors = dict(self._factors)
+        return clone
+
+    def default_version(self, factor_id: str) -> str | None:
+        """Return the newest registered version for ``factor_id``, if any."""
+        versions = sorted(version for fid, version in self._factors if fid == factor_id)
+        return versions[-1] if versions else None
 
     def get(self, factor_id: str, version: str = "1") -> Factor:
         key = (factor_id, version)

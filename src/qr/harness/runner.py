@@ -23,9 +23,10 @@ from qr.factors.builtin import DEFAULT_REGISTRY
 from qr.factors.models import FactorBundle, FactorCitation, FactorContext
 from qr.harness.factory import CallBudget, compile_role
 from qr.harness.model import resolve_model
-from qr.investor.models import InvestorScope, PolicyContext, ResearchEvent
+from qr.investor.models import InvestorScope, PlanStatusUpdate, PolicyContext, ResearchEvent
 from qr.ledger.service import PaperLedger
 from qr.policy.evidence import context_from_decision, facts_from_evidence
+from qr.research.overnight import OvernightBrief, OvernightCollector
 from qr.roles.loader import load_roles
 from qr.router.models import RouterReport
 from qr.router.summary import build_report
@@ -98,6 +99,8 @@ class _Run:
         self.run_id = f"harness-{uuid4().hex}"
         self.started = self.clock().isoformat()
         self.briefs, self.decisions, self.assigned = {}, {}, {}
+        self.follow_up_owners: dict[str, set[InvestorScope]] = {}
+        self.follow_up_meta: dict[str, dict] = {}
         self.factor_bundles: dict[tuple[InvestorScope, str], FactorBundle] = {}
         self.errors = []
         self.investors = {
@@ -107,17 +110,62 @@ class _Run:
             for definition in definitions
         }
 
+    def _collect_follow_up_targets(self) -> dict[str, dict]:
+        """Collect per-investor open positions, working orders, watchlist and active plans."""
+        owners: dict[str, set[InvestorScope]] = {}
+        meta: dict[str, dict] = {}
+        for name, bound in self.investors.items():
+            state = bound.state()
+            reasons_by_code: dict[str, set[str]] = {}
+            if state.account.positions:
+                for pos in state.account.positions:
+                    reasons_by_code.setdefault(pos.ts_code, set()).add("position")
+            if state.broker is not None:
+                for pos in state.broker.positions:
+                    reasons_by_code.setdefault(pos.ts_code, set()).add("position")
+                for order in state.broker.working_orders:
+                    reasons_by_code.setdefault(order.ts_code, set()).add("working_order")
+            for code in state.watchlist:
+                reasons_by_code.setdefault(code, set()).add("watchlist")
+            for plan in state.active_plans:
+                reasons_by_code.setdefault(plan.ts_code, set()).add("active_plan")
+            for code, reasons in reasons_by_code.items():
+                owners.setdefault(code, set()).add(bound.scope)
+                entry = meta.setdefault(code, {"investors": [], "reasons": []})
+                if name not in entry["investors"]:
+                    entry["investors"].append(name)
+                for reason in sorted(reasons):
+                    if reason not in entry["reasons"]:
+                        entry["reasons"].append(reason)
+        self.follow_up_owners = owners
+        self.follow_up_meta = {
+            code: {
+                "investors": sorted(info["investors"]),
+                "reasons": sorted(info["reasons"]),
+            }
+            for code, info in sorted(meta.items())
+        }
+        return self.follow_up_meta
+
     def _save_analysis(self, brief, matching, extra_facts):
         ResearchEvent.valid_code(brief.ts_code)
         run_ref = f"run:{self.run_id}"
         assigned = {}
+        follow_up_scopes = self.follow_up_owners.get(brief.ts_code, set())
         with self.store.transaction():
             self.store.save_brief(self.run_id, brief, self.clock().date())
             for name, bound in self.investors.items():
                 pool = self.roles[name].pool
-                if pool not in matching:
+                in_pool = pool in matching
+                is_owner = bound.scope in follow_up_scopes
+                if not in_pool and not is_owner:
                     continue
-                _, pool_facts, hits = matching[pool]
+                if in_pool:
+                    _, pool_facts, hits = matching[pool]
+                else:
+                    follow_up_fn = getattr(self.data, "follow_up_evidence", None)
+                    pool_facts = follow_up_fn(pool, brief.ts_code) if callable(follow_up_fn) else ()
+                    hits = ()
                 evidence = tuple(dict.fromkeys((*pool_facts, *extra_facts)))
                 context = PolicyContext(
                     scope=bound.scope,
@@ -204,6 +252,7 @@ class _Run:
         if bound is not None and bound.scope == scope:
             state = bound.state()
             allowed.update(state.watchlist)
+            allowed.update(plan.ts_code for plan in state.active_plans)
             if state.account.positions:
                 allowed.update(pos.ts_code for pos in state.account.positions)
             if state.broker is not None:
@@ -348,24 +397,36 @@ class _Run:
 
     def daily(self):
         pools = {self.roles[name].pool for name in self.investors}
+        follow_up = self._collect_follow_up_targets()
         observed = {}
+        follow_up_hint = (
+            f"同时调用 follow_up_targets 获取存量跟踪标的 {sorted(follow_up)}，逐一补充行情/公告证据并调用 save_analysis。"
+            if follow_up
+            else ""
+        )
         research = self.child(
             "researcher",
-            research_tools(self.data, pools, self._save_analysis, observed),
-            f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，再对每个池的全部候选逐一调用 save_analysis；即使结论是回避，也要保存事实、理由与证据缺口。",
+            research_tools(self.data, pools, self._save_analysis, observed, follow_up=follow_up),
+            f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，{follow_up_hint}再对每个池的全部候选及存量跟踪标的逐一调用 save_analysis；即使结论是回避，也要保存事实、理由与证据缺口。",
         )
         self.phase("research", "调用 researcher 子角色生成并保存投研摘要。", [research])
         if unseen := pools - observed.keys():
             self.errors.append(f"research: missed candidate pools {', '.join(sorted(unseen))}")
+        expected_codes = {code for rows in observed.values() for code in rows} | set(follow_up)
         if not self.briefs:
-            if any(observed.values()):
+            if expected_codes:
                 self.errors.append("research: no analysis briefs saved")
             return
-        unsaved = {code for rows in observed.values() for code in rows} - self.briefs.keys()
+        unsaved = expected_codes - self.briefs.keys()
         if unsaved:
             self.errors.append(
                 f"research: no analysis briefs saved for {', '.join(sorted(unsaved))}"
             )
+        active_scopes = {
+            bound.scope
+            for bound in self.investors.values()
+            if bound.scope in self.assigned or self._has_open_follow_up(bound)
+        }
         children = [
             self.child(
                 name,
@@ -376,14 +437,16 @@ class _Run:
                     factor_sheet=self._factor_sheet_for,
                     allowed_codes=self._allowed_codes_for,
                 ),
-                f"业务日期 {self.as_of}。读取自身状态、assigned_research 和 factor_sheet。记录研究判断（尽量附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。只能操作 assigned_research 返回的标的或自身持仓/关注清单标的。",
+                f"业务日期 {self.as_of}。先调用 state 查看持仓、挂单、关注清单、active_plans（未结案预案）和 recent_decisions，再读取 assigned_research 和 factor_sheet。对历史 active_plans 须按当日事实用 update_plan_status 显式结案或续期（triggered/invalidated/expired/deferred/confirmed）；再对新标的记录研究判断（附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。只能操作 assigned_research 返回的标的或自身持仓/挂单/关注清单/未结案预案标的。",
             )
             for name, bound in self.investors.items()
-            if bound.scope in self.assigned
+            if bound.scope in active_scopes
         ]
+        if not children:
+            return
         self.phase(
             "invest",
-            "对每个可用子角色调用 task，要求各自读取 assigned_research 完成判断、预案、动作自查与审计；任务描述不要复制其他投资人的候选清单。",
+            "对每个可用子角色调用 task，要求各自先复核历史持仓与 active_plans，再读取 assigned_research 完成判断、预案、动作自查与审计；任务描述不要复制其他投资人的候选清单。",
             children,
         )
         missing = {
@@ -394,6 +457,131 @@ class _Run:
         }
         if missing:
             self.errors.append(f"invest: no decisions saved for {', '.join(sorted(missing))}")
+
+    @staticmethod
+    def _has_open_follow_up(bound: InvestorTools) -> bool:
+        state = bound.state()
+        if state.watchlist or state.active_plans or state.account.positions:
+            return True
+        return bool(
+            state.broker is not None and (state.broker.positions or state.broker.working_orders)
+        )
+
+    @staticmethod
+    def _has_premarket_exposure(bound: InvestorTools) -> bool:
+        state = bound.state()
+        if state.active_plans or state.account.positions:
+            return True
+        return bool(
+            state.broker is not None and (state.broker.positions or state.broker.working_orders)
+        )
+
+    def premarket(
+        self,
+        *,
+        broker: PaperBroker | None = None,
+        overnight_brief: OvernightBrief | None = None,
+        overnight_proxy: str | None = None,
+    ) -> dict:
+        """Pre-market review: wake investors with open plans/orders/positions and auto-cancel invalidated buy orders."""
+        exposed = [
+            (name, bound)
+            for name, bound in self.investors.items()
+            if self._has_premarket_exposure(bound)
+        ]
+        if not exposed:
+            return {"as_of": self.as_of.isoformat(), "woken": [], "cancelled_orders": []}
+
+        brief = overnight_brief
+        if brief is None:
+            brief = OvernightCollector(proxy=overnight_proxy).collect(self.as_of)
+        brief_dict = brief.to_dict()
+
+        children = [
+            self.child(
+                name,
+                investor_tools(
+                    bound,
+                    None,
+                    None,
+                    allowed_codes=self._allowed_codes_for,
+                    premarket_brief=lambda b=brief_dict: b,
+                ),
+                f"盘前复核（业务日期 {self.as_of}，开盘前）。先调用 state 查看持仓、broker.working_orders、active_plans，再调用 overnight_brief 获取隔夜美股/外盘行情与财联社电报。对每条 active_plans 逐一判断是否维持（update_plan_status -> confirmed）、推迟（deferred）或失效（invalidated）；若决定撤回未成交挂单，可直接调用 record_action(action='cancel', supersedes_action_id=原动作ID) 或将对应预案标为 deferred/invalidated（宿主将自动撤销关联的未成交买入/加仓挂单）。严禁虚构盘中行情。",
+            )
+            for name, bound in exposed
+        ]
+        self.phase(
+            "premarket",
+            "为每个有持仓、挂单或未结案预案的投资人调用 task，要求读取 overnight_brief 并复核 active_plans 与挂单。",
+            children,
+        )
+        cancelled: list[str] = []
+        if broker is not None:
+            cancelled = self._apply_premarket_cancellations(broker)
+        return {
+            "as_of": self.as_of.isoformat(),
+            "woken": [name for name, _ in exposed],
+            "cancelled_orders": cancelled,
+            "overnight_indices": len(brief.global_indices),
+            "cls_news": len(brief.cls_news),
+        }
+
+    def _apply_premarket_cancellations(self, broker: PaperBroker) -> list[str]:
+        """Host-side deterministic cancellation for premarket cancel audits or deferred/invalidated plans."""
+        cancelled_ids: list[str] = []
+        for bound in self.investors.values():
+            working = [
+                order
+                for order in broker.store.orders(self.as_of, scope=bound.scope)
+                if order.is_working
+            ]
+            if not working:
+                continue
+            working_by_action = {order.action_id: order for order in working}
+            cancelled_actions: dict[str, str] = {}
+            for audit in self.repository.actions(bound.scope, self.as_of):
+                if (
+                    audit.action.as_of == self.as_of
+                    and audit.action.action == "cancel"
+                    and audit.supersedes_action_id
+                ):
+                    cancelled_actions[audit.supersedes_action_id] = audit.action.reason
+
+            deferred_or_invalidated_codes: dict[str, tuple[str, str]] = {}
+            for event in self.repository.events(bound.scope, self.as_of):
+                if event.kind == "plan_status" and event.business_date == self.as_of:
+                    upd = PlanStatusUpdate.model_validate_json(event.body)
+                    if upd.status in {"deferred", "invalidated"}:
+                        deferred_or_invalidated_codes[event.ts_code] = (upd.status, upd.reason)
+
+            for action_id, reason in cancelled_actions.items():
+                order = working_by_action.get(action_id)
+                if order is not None and order.order_id not in cancelled_ids:
+                    broker.cancel_order(
+                        order.order_id,
+                        self.as_of,
+                        scope=bound.scope,
+                        reason=f"premarket cancel audit: {reason}",
+                    )
+                    cancelled_ids.append(order.order_id)
+
+            for order in working:
+                if order.order_id in cancelled_ids:
+                    continue
+                if order.action not in {"buy", "increase"}:
+                    continue
+                plan_flag = deferred_or_invalidated_codes.get(order.ts_code)
+                if plan_flag is not None:
+                    status, reason = plan_flag
+                    broker.cancel_order(
+                        order.order_id,
+                        self.as_of,
+                        scope=bound.scope,
+                        reason=f"premarket plan {status}: {reason}",
+                    )
+                    cancelled_ids.append(order.order_id)
+        return cancelled_ids
 
     def submit_broker_orders(self, broker: PaperBroker, tif: TimeInForce):
         for bound in self.investors.values():
@@ -435,7 +623,7 @@ def run_harness(
     as_of: dt.date,
     *,
     investors: tuple[str, ...] = (),
-    mode: Literal["daily", "review"] = "daily",
+    mode: Literal["daily", "review", "premarket"] = "daily",
     dry_run: bool = False,
     state_db: Path = DEFAULT_DB,
     model=None,
@@ -452,10 +640,12 @@ def run_harness(
     submit_broker_orders: bool = False,
     order_tif: TimeInForce = "gtc",
     expire_broker_orders: bool = False,
+    overnight_brief: OvernightBrief | None = None,
+    overnight_proxy: str | None = None,
 ):
-    """Run the daily workflow with opt-in broker matching and host order submission."""
+    """Run the daily, premarket, or review workflow with opt-in broker matching and host order submission."""
     if (
-        mode not in ("daily", "review")
+        mode not in ("daily", "review", "premarket")
         or (max_model_calls is not None and max_model_calls < 1)
         or top_n < 1
     ):
@@ -466,9 +656,8 @@ def run_harness(
             "historical runs require dry-run or explicit temporary replay; future dates are unavailable"
         )
     if as_of < today:
-        clock = lambda: dt.datetime.combine(
-            as_of, dt.time(23, 59), tzinfo=ZoneInfo("Asia/Shanghai")
-        )
+        replay_time = dt.time(9, 0) if mode == "premarket" else dt.time(23, 59)
+        clock = lambda: dt.datetime.combine(as_of, replay_time, tzinfo=ZoneInfo("Asia/Shanghai"))
     roles = load_roles()
     definitions = {
         name: role.definition() for name, role in roles.items() if role.kind == "investor"
@@ -477,7 +666,12 @@ def run_harness(
     if unknown := set(selected) - definitions.keys():
         raise ValueError(f"unknown investor: {', '.join(sorted(unknown))}")
     if max_model_calls is None:
-        estimated_calls = 30 + 8 * top_n * len(selected) if mode == "daily" else 0
+        if mode == "daily":
+            estimated_calls = 30 + 8 * top_n * len(selected)
+        elif mode == "premarket":
+            estimated_calls = 20 + 8 * len(selected)
+        else:
+            estimated_calls = 0
         max_model_calls = max(DEFAULT_MAX_MODEL_CALLS, estimated_calls)
     data = research_data if research_data is not None else ResearchData(as_of, top_n)
     if data.as_of != as_of:
@@ -499,8 +693,21 @@ def run_harness(
             dry_run,
             broker_store=broker_store,
         )
+        broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
+        if mode == "premarket":
+            run.premarket(
+                broker=broker,
+                overnight_brief=overnight_brief,
+                overnight_proxy=overnight_proxy,
+            )
+            summary = run.phase(
+                "summary",
+                "读取 report_summary 并概括盘前隔夜复核、预案状态更新与挂单撤单情况。",
+            )
+            return run.report(persist=True).model_copy(
+                update={"preview": dry_run, "router_summary": summary}
+            )
         if mode == "daily":
-            broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
             if broker is not None and market_bars is not None:
                 symbols = {
                     order.ts_code for order in broker.store.orders(as_of) if order.is_working

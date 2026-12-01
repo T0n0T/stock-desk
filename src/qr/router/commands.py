@@ -95,6 +95,7 @@ def cmd_harness(args):
         market_bars=bars,
         submit_broker_orders=args.submit_broker_orders,
         order_tif=args.order_tif,
+        overnight_proxy=args.overnight_proxy,
     )
     return output_report(report, args)
 
@@ -153,7 +154,12 @@ def register_commands(sub):
     harness = sub.add_parser("run-harness", help="运行 Deep Agents 投研与复盘")
     harness.add_argument("--date", type=dt.date.fromisoformat, required=True)
     harness.add_argument("--investor", action="append", help="可重复传入，默认所有投资人")
-    harness.add_argument("--mode", choices=("daily", "review"), default="daily")
+    harness.add_argument("--mode", choices=("daily", "premarket", "review"), default="daily")
+    harness.add_argument(
+        "--overnight-proxy",
+        default=None,
+        help="盘前外盘行情（Yahoo Finance）HTTP代理，默认读 QR_HTTP_PROXY / HTTPS_PROXY 或 192.168.2.8:7890",
+    )
     harness.add_argument("--state-db", type=Path, default=DEFAULT_DB)
     harness.add_argument("--broker-db", type=Path, help="可选模拟盘委托库")
     harness.add_argument("--market-bars-file", type=Path, help="当日不复权 OHLCV JSON 对象")

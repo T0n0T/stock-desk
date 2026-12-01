@@ -406,6 +406,192 @@ def _pro_field_point(
     return _compute
 
 
+def _pro_table_columns(ctx: FactorContext) -> set[str]:
+    """Return the set of columns present on `stock_stk_factor_pro` (cached per context).
+
+    Schema drift is expected: production owns the full 261-column factor table while
+    lightweight test fixtures and cached DBs create only a subset. Callers must
+    intersect their desired columns with this set to avoid DuckDB binder errors.
+    """
+    if ctx.con is None:
+        return set()
+
+    def _fetch():
+        rows = ctx.con.execute(
+            "SELECT column_name FROM duckdb_columns() WHERE table_name = 'stock_stk_factor_pro'"
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    return ctx.cached(("pro_columns",), _fetch)
+
+
+def _pro_columns_row(
+    ctx: FactorContext,
+    ts_code: str,
+    as_of: dt.date,
+    columns: Sequence[str],
+) -> dict[str, Any] | None:
+    """Fetch selected columns from `stock_stk_factor_pro` for one row, schema-safe."""
+    if ctx.con is None:
+        return None
+    available = _pro_table_columns(ctx)
+    wanted = tuple(col for col in columns if col in available)
+    if not wanted:
+        return None
+
+    def _fetch():
+        select_sql = ", ".join(wanted)
+        cur = ctx.con.execute(
+            f"""
+            SELECT {select_sql}
+            FROM stock_stk_factor_pro
+            WHERE ts_code = ? AND trade_date = ?
+            LIMIT 1
+            """,
+            [ts_code, as_of],
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        return dict(zip(wanted, row))
+
+    return ctx.cached(("pro_columns_row", ts_code, as_of, wanted), _fetch)
+
+
+def _pro_columns_panel(
+    spec: FactorSpec,
+    column_expr: str,
+    required_columns: Sequence[str],
+) -> Callable[[FactorContext, Sequence[dt.date], Sequence[str]], pl.DataFrame]:
+    """Panel over precomputed columns, returning empty when the schema lacks them."""
+
+    def _runner(
+        ctx: FactorContext,
+        dates: Sequence[dt.date],
+        universe: Sequence[str],
+    ) -> pl.DataFrame:
+        if ctx.con is None or not dates or not universe:
+            return empty_factor_panel()
+        available = _pro_table_columns(ctx)
+        if any(col not in available for col in required_columns):
+            return empty_factor_panel()
+        date_list = sorted(set(dates))
+        sym_list = sorted(set(universe))
+        date_ph = ",".join("?" for _ in date_list)
+        sym_ph = ",".join("?" for _ in sym_list)
+        sql = f"""
+            SELECT
+                ts_code,
+                trade_date,
+                CAST({column_expr} AS DOUBLE) AS value
+            FROM stock_stk_factor_pro
+            WHERE trade_date IN ({date_ph})
+              AND ts_code IN ({sym_ph})
+        """
+        cur = ctx.con.execute(sql, [*date_list, *sym_list])
+        rows = cur.fetchall()
+        if not rows:
+            return empty_factor_panel()
+        records = []
+        for code, day, val in rows:
+            num = _parse_float(val)
+            records.append(
+                {
+                    "ts_code": str(code),
+                    "trade_date": day,
+                    "available_on": day,
+                    "factor_id": spec.factor_id,
+                    "factor_version": spec.version,
+                    "value": num,
+                    "label": None,
+                    "status": "ok" if num is not None else "missing",
+                }
+            )
+        return pl.DataFrame(records, schema=FACTOR_PANEL_SCHEMA)
+
+    return _runner
+
+
+def _pro_columns_field_point(
+    spec: FactorSpec, column: str
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    """Point lookup of a single precomputed column, schema-safe."""
+
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        row = _pro_columns_row(ctx, ts_code, as_of, (column,))
+        val = _parse_float(row.get(column)) if row else None
+        if val is None:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=val,
+            source_refs=(f"stock_stk_factor_pro:{column}",),
+            inputs={column: val},
+        )
+
+    return _compute
+
+
+def _boll_pos_point(
+    spec: FactorSpec,
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    """Bollinger band position: 0=lower, 0.5=middle, 1.0=upper."""
+
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        row = _pro_columns_row(
+            ctx, ts_code, as_of, ("close_qfq", "boll_lower_qfq", "boll_upper_qfq")
+        )
+        if not row:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        close = _parse_float(row.get("close_qfq"))
+        lower = _parse_float(row.get("boll_lower_qfq"))
+        upper = _parse_float(row.get("boll_upper_qfq"))
+        if close is None or lower is None or upper is None or upper <= lower:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        pos = (close - lower) / (upper - lower)
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=round(pos, 6),
+            source_refs=(
+                "stock_stk_factor_pro:close_qfq",
+                "stock_stk_factor_pro:boll_lower_qfq",
+                "stock_stk_factor_pro:boll_upper_qfq",
+            ),
+            inputs={"close_qfq": close, "boll_lower_qfq": lower, "boll_upper_qfq": upper},
+        )
+
+    return _compute
+
+
+def _atr_pct_point(
+    spec: FactorSpec,
+) -> Callable[[FactorContext, str, dt.date], FactorObservation]:
+    """Relative volatility: ATR / close."""
+
+    def _compute(ctx: FactorContext, ts_code: str, as_of: dt.date) -> FactorObservation:
+        factor = _EvidenceOrComputeFactor(spec)
+        row = _pro_columns_row(ctx, ts_code, as_of, ("atr_qfq", "close_qfq"))
+        if not row:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        atr = _parse_float(row.get("atr_qfq"))
+        close = _parse_float(row.get("close_qfq"))
+        if atr is None or close is None or close <= 0:
+            return factor.make_observation(ts_code=ts_code, trade_date=as_of, status="missing")
+        return factor.make_observation(
+            ts_code=ts_code,
+            trade_date=as_of,
+            value=round(atr / close, 6),
+            source_refs=("stock_stk_factor_pro:atr_qfq", "stock_stk_factor_pro:close_qfq"),
+            inputs={"atr_qfq": atr, "close_qfq": close},
+        )
+
+    return _compute
+
+
 def _cycle_field_point(
     spec: FactorSpec,
     extractor: Callable[[sentiment_cycle.MarketCycle], tuple[float | None, str | None]],
@@ -549,6 +735,168 @@ def build_default_registry() -> FactorRegistry:
             vol_ratio_spec,
             compute_from_ctx=_pro_field_point(vol_ratio_spec, "volume_ratio"),
             panel_sql=_pro_column_panel(vol_ratio_spec, "volume_ratio"),
+        )
+    )
+
+    # ── Semantic Technical Indicators (candidate) ──
+    # High-interpretability precomputed indicators for A-share reflection / screening.
+    # Registered as candidates so evolution experiments must promote them explicitly.
+    for fid, name, column, unit, direction, desc in (
+        (
+            "bias_6",
+            "6日乖离率",
+            "bias1_qfq",
+            "pct",
+            "regime",
+            "收盘价相对6日均线的乖离率，衡量短线超买/超卖与追高风险。",
+        ),
+        (
+            "bias_12",
+            "12日乖离率",
+            "bias2_qfq",
+            "pct",
+            "regime",
+            "收盘价相对12日均线的乖离率，衡量中期偏离与均值回归空间。",
+        ),
+        (
+            "macd_hist",
+            "MACD柱状线",
+            "macd_qfq",
+            "ratio",
+            "higher_better",
+            "MACD 柱状线（DIF-DEA），正值走强、负值走弱，衡量动能方向。",
+        ),
+        (
+            "rsi_6",
+            "6日相对强弱指标",
+            "rsi_qfq_6",
+            "pct",
+            "regime",
+            "RSI(6) 短线相对强弱，超买（>80）与超卖（<20）区间提示反转风险。",
+        ),
+        (
+            "rsi_12",
+            "12日相对强弱指标",
+            "rsi_qfq_12",
+            "pct",
+            "regime",
+            "RSI(12) 中期相对强弱，用于确认超买超卖与动能强弱。",
+        ),
+        (
+            "kdj_j",
+            "KDJ-J值",
+            "kdj_qfq",
+            "pct",
+            "regime",
+            "KDJ 的 J 值，超买超卖灵敏度高，用于识别短线极值与拐点。",
+        ),
+        (
+            "dmi_adx",
+            "趋向指标ADX",
+            "dmi_adx_qfq",
+            "pct",
+            "higher_better",
+            "ADX 衡量趋势强度，数值越高代表单边趋势越明确。",
+        ),
+        (
+            "mfi_14",
+            "资金流量指标MFI",
+            "mfi_qfq",
+            "pct",
+            "regime",
+            "MFI 结合价格与成交量衡量资金流入强度与超买超卖。",
+        ),
+        (
+            "vr_26",
+            "成交量比率VR",
+            "vr_qfq",
+            "pct",
+            "regime",
+            "VR 衡量26日量能强弱，反映资金参与度与量价配合。",
+        ),
+        (
+            "updays",
+            "连涨天数",
+            "updays",
+            "days",
+            "regime",
+            "连续上涨天数，衡量短线强度与过热风险。",
+        ),
+        (
+            "topdays",
+            "高位持续天数",
+            "topdays",
+            "days",
+            "regime",
+            "创近期新高后的持续天数，衡量高位强势与见顶风险。",
+        ),
+    ):
+        spec = FactorSpec(
+            factor_id=fid,
+            name=name,
+            category="price_volume",
+            status="candidate",
+            unit=unit,
+            direction=direction,
+            as_of_rule=f"trade_date <= as_of (stock_stk_factor_pro.{column})",
+            description=desc,
+            evidence_fields=(fid, column),
+        )
+        reg.register(
+            _EvidenceOrComputeFactor(
+                spec,
+                compute_from_ctx=_pro_columns_field_point(spec, column),
+                panel_sql=_pro_columns_panel(spec, column, (column,)),
+            )
+        )
+
+    boll_pos_spec = FactorSpec(
+        factor_id="boll_pos",
+        name="布林带位置",
+        category="price_volume",
+        status="candidate",
+        unit="ratio",
+        direction="regime",
+        as_of_rule=(
+            "trade_date <= as_of ((close_qfq - boll_lower_qfq) / (boll_upper_qfq - boll_lower_qfq))"
+        ),
+        description="收盘价在布林带中的相对位置：0=下轨，0.5=中轨，1.0=上轨。",
+        evidence_fields=("boll_pos", "close_qfq", "boll_lower_qfq", "boll_upper_qfq"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            boll_pos_spec,
+            compute_from_ctx=_boll_pos_point(boll_pos_spec),
+            panel_sql=_pro_columns_panel(
+                boll_pos_spec,
+                "CASE WHEN boll_upper_qfq > boll_lower_qfq "
+                "THEN (close_qfq - boll_lower_qfq) / (boll_upper_qfq - boll_lower_qfq) "
+                "ELSE NULL END",
+                ("close_qfq", "boll_lower_qfq", "boll_upper_qfq"),
+            ),
+        )
+    )
+
+    atr_pct_spec = FactorSpec(
+        factor_id="atr_pct",
+        name="相对波动率ATR%",
+        category="price_volume",
+        status="candidate",
+        unit="ratio",
+        direction="lower_better",
+        as_of_rule="trade_date <= as_of (atr_qfq / close_qfq)",
+        description="日均真实波幅占股价比例（ATR/收盘价），衡量个股相对波动风险。",
+        evidence_fields=("atr_pct", "atr_qfq", "close_qfq"),
+    )
+    reg.register(
+        _EvidenceOrComputeFactor(
+            atr_pct_spec,
+            compute_from_ctx=_atr_pct_point(atr_pct_spec),
+            panel_sql=_pro_columns_panel(
+                atr_pct_spec,
+                "CASE WHEN close_qfq > 0 THEN atr_qfq / close_qfq ELSE NULL END",
+                ("atr_qfq", "close_qfq"),
+            ),
         )
     )
 

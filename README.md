@@ -32,14 +32,13 @@ quant-research/
 uv sync
 export QR_MODEL=<openai-compatible-model>
 scratch=$(mktemp -d)
-qr() { PYTHONPATH=src .venv/bin/python -m qr.cli "$@"; }
-qr investors
-qr run-harness --date 2026-11-27 --investor buffett --state-db "$scratch/state.sqlite3" --dry-run
+uv run qr investors
+uv run qr run-harness --date 2026-11-27 --investor buffett --state-db "$scratch/state.sqlite3" --dry-run
 ```
 
 模型使用 `OPENAI_API_KEY` 和可选的 `OPENAI_BASE_URL`，也支持 `~/.hermes/config.yaml` 中的 OpenAI-compatible `opencode-console` 配置。未显式设置 `QR_MODEL`/`OPENAI_MODEL` 时优先采用 Hermes 默认模型与凭据；其他工具导出的 `OPENAI_*` 变量不会与 Hermes 模型混用。行情使用 stock-cache，基本面、舆情和宏观新闻使用 `TUSHARE_TOKEN`。`--dry-run` 在临时副本上运行，仍会调用所配置的数据接口与模型。
 
-运行支持 `--mode daily|review`、可重复的 `--investor`、`--format json` 和 `--max-model-calls`。未指定时，daily 运行按 `max(200, 30 + 8 × top_n × 投资人数)` 自动设置模型调用上限，review 运行最低为 200 次；`--max-model-calls` 可显式覆盖。模拟盘出入金、成交及估值通过宿主 `qr ledger` 命令记录。现有旧版本 SQLite 文件原样保留，新版本请指向新的 `--state-db` 路径。
+运行支持 `--mode daily|premarket|review`、可重复的 `--investor`、`--format json` 和 `--max-model-calls`。未指定时，daily 运行按 `max(200, 30 + 8 × top_n × 投资人数)` 自动设置模型调用上限，review 运行最低为 200 次；`--max-model-calls` 可显式覆盖。模拟盘出入金、成交及估值通过宿主 `qr ledger` 命令记录。现有旧版本 SQLite 文件原样保留，新版本请指向新的 `--state-db` 路径。
 
 ## 文档导航
 

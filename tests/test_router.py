@@ -124,14 +124,23 @@ def test_read_only_missing_database_does_not_create_file(tmp_path):
     assert not path.exists()
 
 
-def test_health_requires_21_paper_snapshots_and_ignores_backtest_and_future():
+def test_default_review_policy_matches_two_week_window_and_cooldown():
+    policy = ReviewPolicy()
+
+    assert policy.window_size == 10
+    assert policy.max_window_days == 30
+    assert policy.cooldown_days == 14
+
+
+def test_health_requires_11_paper_snapshots_and_ignores_backtest_and_future():
     d = definition()
     paper = losing_snapshots()
     extra = [snapshot(nav=2, source="backtest"), snapshot(DAY + dt.timedelta(days=1), 0.1)]
-    health = evaluate_health(d, paper + extra, DAY)
+    assert evaluate_health(d, paper[-10:], DAY).state == "insufficient_data"
+    health = evaluate_health(d, paper[-11:] + extra, DAY)
     assert health.state == "needs_review"
     assert health.window is not None
-    assert health.window.intervals == 20
+    assert health.window.intervals == 10
     assert health.window.total_return < 0
 
 
@@ -204,7 +213,8 @@ def test_health_requires_snapshot_on_report_date_and_nonzero_start():
         evaluate_health(definition(), losing_snapshots(previous), DAY).state == "insufficient_data"
     )
     rows = losing_snapshots()
-    rows[0] = snapshot(rows[0].trade_date, 0)
+    start_index = -(ReviewPolicy().window_size + 1)
+    rows[start_index] = snapshot(rows[start_index].trade_date, 0)
     assert evaluate_health(definition(), rows, DAY).state == "insufficient_data"
 
 
@@ -250,11 +260,14 @@ def test_cooldown_open_requests_and_version_change_are_independent(tmp_path):
         version2 = InvestorDefinition.model_validate(d.model_dump() | {"strategy_version": "2"})
         assert build_report(run(next_day), [version2], store).investors[0].requests == ()
         # 冷却期届满后，新的低收益窗口可以再次提问。
-        later = next_day + dt.timedelta(days=20)
+        before_expiry = next_day + dt.timedelta(days=13)
         store.import_snapshots(
-            [snapshot(later - dt.timedelta(days=i), 0.8 + i * 0.01) for i in range(3)]
+            [snapshot(before_expiry - dt.timedelta(days=i), 0.8 + i * 0.01) for i in (2, 1, 0)]
         )
-        assert len(build_report(run(later), [d], store).investors[0].requests) == 2
+        assert len(build_report(run(before_expiry), [d], store).investors[0].requests) == 1
+        cooldown_expiry = next_day + dt.timedelta(days=14)
+        store.import_snapshots([snapshot(cooldown_expiry, 0.79)])
+        assert len(build_report(run(cooldown_expiry), [d], store).investors[0].requests) == 2
 
 
 def test_wrong_proposal_identity_or_date_is_rejected(tmp_path):
