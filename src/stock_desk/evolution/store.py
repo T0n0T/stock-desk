@@ -186,6 +186,14 @@ class EvolutionStore:
                 raise ValueError("unsupported evolution schema version")
             if not read_only and "evolution_metadata" in tables:
                 self.con.executescript("BEGIN IMMEDIATE;" + EVOLUTION_SCHEMA + "COMMIT;")
+            if not read_only:
+                tables = {
+                    row[0]
+                    for row in self.con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+            self._tables: frozenset[str] = frozenset() if self._missing else frozenset(tables)
         except (ValueError, sqlite3.Error):
             self.con.close()
             raise
@@ -199,6 +207,9 @@ class EvolutionStore:
     def _writable(self) -> None:
         if self.read_only:
             raise ValueError("read-only evolution store")
+
+    def _has_table(self, table: str) -> bool:
+        return not self._missing and table in self._tables
 
     @contextmanager
     def transaction(self, *, write: bool = True):
@@ -392,7 +403,7 @@ class EvolutionStore:
         investor: str | None = None,
         as_of: dt.date | None = None,
     ) -> tuple[EvolutionAdvisory, ...]:
-        if self._missing:
+        if not self._has_table("evolution_advisories"):
             return ()
         clauses: list[str] = []
         params: list[str] = []
@@ -449,7 +460,7 @@ class EvolutionStore:
     def get_probation(
         self, probation_id: str, *, as_of: dt.date | None = None
     ) -> ProbationRecord | None:
-        if self._missing:
+        if not self._has_table("evolution_probations"):
             return None
         query = "SELECT payload FROM evolution_probations WHERE id = ?"
         params: list[str] = [probation_id]
@@ -462,7 +473,7 @@ class EvolutionStore:
     def get_probation_by_experiment(
         self, experiment_id: str, *, as_of: dt.date | None = None
     ) -> ProbationRecord | None:
-        if self._missing:
+        if not self._has_table("evolution_probations"):
             return None
         query = "SELECT payload FROM evolution_probations WHERE experiment_id = ?"
         params: list[str] = [experiment_id]
@@ -479,7 +490,7 @@ class EvolutionStore:
         request_id: str | None = None,
         as_of: dt.date | None = None,
     ) -> tuple[ProbationRecord, ...]:
-        if self._missing:
+        if not self._has_table("evolution_probations"):
             return ()
         clauses: list[str] = []
         params: list[str] = []
@@ -526,7 +537,7 @@ class EvolutionStore:
     def list_probation_events(
         self, probation_id: str, *, as_of: dt.date | None = None
     ) -> tuple[ProbationStatusEvent, ...]:
-        if self._missing:
+        if not self._has_table("evolution_probation_events"):
             return ()
         clauses = ["probation_id = ?"]
         params: list[str] = [probation_id]
@@ -544,7 +555,7 @@ class EvolutionStore:
     def latest_probation_status(
         self, probation_id: str, *, as_of: dt.date | None = None
     ) -> str | None:
-        if self._missing:
+        if not self._has_table("evolution_probation_events"):
             return None
         clauses = ["probation_id = ?"]
         params: list[str] = [probation_id]
@@ -593,7 +604,7 @@ class EvolutionStore:
     def list_probation_observations(
         self, probation_id: str, *, as_of: dt.date | None = None
     ) -> tuple[ProbationObservation, ...]:
-        if self._missing:
+        if not self._has_table("evolution_probation_observations"):
             return ()
         clauses = ["probation_id = ?"]
         params: list[str] = [probation_id]
@@ -639,7 +650,7 @@ class EvolutionStore:
     def list_probation_settlements(
         self, probation_id: str, *, as_of: dt.date | None = None
     ) -> tuple[ProbationSettlement, ...]:
-        if self._missing:
+        if not self._has_table("evolution_probation_settlements"):
             return ()
         clauses = ["probation_id = ?"]
         params: list[str] = [probation_id]

@@ -521,6 +521,18 @@ def test_evolution_store_upgrades_v1_database(tmp_path):
                 exp.model_dump_json(),
             ),
         )
+    with EvolutionStore(db, read_only=True) as ro_store:
+        assert ro_store.list_hypotheses() == (hyp,)
+        assert ro_store.list_experiments() == (exp,)
+        assert ro_store.list_advisories() == ()
+        assert ro_store.get_probation("prob_v1") is None
+        assert ro_store.get_probation_by_experiment("exp_v1") is None
+        assert ro_store.list_probations() == ()
+        assert ro_store.list_probation_events("prob_v1") == ()
+        assert ro_store.latest_probation_status("prob_v1") is None
+        assert ro_store.list_probation_observations("prob_v1") == ()
+        assert ro_store.list_probation_settlements("prob_v1") == ()
+
     with EvolutionStore(db) as store:
         tables = {
             row[0] for row in store.con.execute("SELECT name FROM sqlite_master WHERE type='table'")
