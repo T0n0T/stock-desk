@@ -375,7 +375,13 @@ def test_evolution_store_advisory_probation_as_of_and_immutability(tmp_path):
             store.save_probation_settlement(stl.model_copy(update={"note": "changed"}))
 
         assert store.get_probation("prob_s1") == prob
+        assert store.get_probation("prob_s1", as_of=dt.date(2026, 11, 24)) is None
+        assert store.get_probation("prob_s1", as_of=dt.date(2026, 11, 25)) == prob
+        assert store.get_probation("prob_s1", as_of=dt.date(2026, 11, 26)) == prob
         assert store.get_probation_by_experiment("exp_s1") == prob
+        assert store.get_probation_by_experiment("exp_s1", as_of=dt.date(2026, 11, 24)) is None
+        assert store.get_probation_by_experiment("exp_s1", as_of=dt.date(2026, 11, 25)) == prob
+        assert store.get_probation_by_experiment("exp_s1", as_of=dt.date(2026, 11, 26)) == prob
         assert store.list_advisories(request_id="req_s1") == (adv,)
         assert store.list_probations(request_id="req_s1") == (prob,)
         assert store.list_probation_events("prob_s1") == (ev1, ev2)
@@ -431,6 +437,37 @@ def test_evolution_store_advisory_probation_as_of_and_immutability(tmp_path):
 
 def test_evolution_store_upgrades_v1_database(tmp_path):
     db = tmp_path / "legacy-evolution.sqlite3"
+    scope = _scope("buffett")
+    window = PerformanceWindow(
+        start_date=dt.date(2026, 10, 1),
+        end_date=dt.date(2026, 11, 20),
+        intervals=2,
+        total_return=-0.03,
+        source_refs=("p:1", "p:2", "p:3"),
+    )
+    hyp = EvolutionHypothesis(
+        hypothesis_id="hyp_v1",
+        request_id="req_v1",
+        scope=scope,
+        created_on=dt.date(2026, 11, 25),
+        kind="factor_screen",
+        summary="legacy hypothesis",
+        rationale="legacy rationale",
+        source_window=window,
+    )
+    exp = EvolutionExperiment(
+        experiment_id="exp_v1",
+        hypothesis_id="hyp_v1",
+        request_id="req_v1",
+        scope=scope,
+        evaluated_on=dt.date(2026, 11, 25),
+        train_start=dt.date(2026, 8, 1),
+        train_end=dt.date(2026, 10, 1),
+        oos_start=dt.date(2026, 10, 2),
+        oos_end=dt.date(2026, 11, 24),
+        verdict="pass",
+        summary="legacy experiment",
+    )
     with sqlite3.connect(db) as con:
         con.executescript(
             """
@@ -453,6 +490,37 @@ def test_evolution_store_upgrades_v1_database(tmp_path):
             );
             """
         )
+        con.execute(
+            "INSERT INTO evolution_hypotheses "
+            "(id, request_id, investor, account, version, created_on, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                hyp.hypothesis_id,
+                hyp.request_id,
+                hyp.scope.investor,
+                hyp.scope.account_id,
+                hyp.scope.strategy_version,
+                hyp.created_on.isoformat(),
+                hyp.model_dump_json(),
+            ),
+        )
+        con.execute(
+            "INSERT INTO evolution_experiments "
+            "(id, hypothesis_id, request_id, investor, account, version, "
+            "evaluated_on, verdict, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                exp.experiment_id,
+                exp.hypothesis_id,
+                exp.request_id,
+                exp.scope.investor,
+                exp.scope.account_id,
+                exp.scope.strategy_version,
+                exp.evaluated_on.isoformat(),
+                exp.verdict,
+                exp.model_dump_json(),
+            ),
+        )
     with EvolutionStore(db) as store:
         tables = {
             row[0] for row in store.con.execute("SELECT name FROM sqlite_master WHERE type='table'")
@@ -464,3 +532,6 @@ def test_evolution_store_upgrades_v1_database(tmp_path):
             "evolution_probation_events",
             "evolution_probation_settlements",
         } <= tables
+        assert store.con.execute("SELECT version FROM evolution_metadata").fetchone()[0] == 1
+        assert store.list_hypotheses() == (hyp,)
+        assert store.list_experiments() == (exp,)
