@@ -7,12 +7,22 @@ and never disturb `data/router_state.sqlite3` schema v4.
 
 from __future__ import annotations
 
+import datetime as dt
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Self
 
-from stock_desk.evolution.models import ApprovalDecision, EvolutionExperiment, EvolutionHypothesis
+from stock_desk.evolution.models import (
+    ApprovalDecision,
+    EvolutionAdvisory,
+    EvolutionExperiment,
+    EvolutionHypothesis,
+    ProbationObservation,
+    ProbationRecord,
+    ProbationSettlement,
+    ProbationStatusEvent,
+)
 
 EVOLUTION_SCHEMA_VERSION = 1
 
@@ -56,9 +66,70 @@ CREATE TABLE IF NOT EXISTS evolution_approvals (
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS evo_app_exp ON evolution_approvals (experiment_id, decided_on);
+
+CREATE TABLE IF NOT EXISTS evolution_advisories (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    investor TEXT NOT NULL,
+    account TEXT NOT NULL,
+    version TEXT NOT NULL,
+    created_on TEXT NOT NULL,
+    recommended_action TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evo_adv_req ON evolution_advisories (request_id, investor, created_on);
+
+CREATE TABLE IF NOT EXISTS evolution_probations (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL UNIQUE REFERENCES evolution_experiments(id),
+    request_id TEXT NOT NULL,
+    investor TEXT NOT NULL,
+    account TEXT NOT NULL,
+    version TEXT NOT NULL,
+    started_on TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evo_prob_scope ON evolution_probations (investor, started_on);
+
+CREATE TABLE IF NOT EXISTS evolution_probation_observations (
+    id TEXT PRIMARY KEY,
+    probation_id TEXT NOT NULL REFERENCES evolution_probations(id),
+    trade_date TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    UNIQUE(probation_id, trade_date)
+);
+
+CREATE TABLE IF NOT EXISTS evolution_probation_events (
+    id TEXT PRIMARY KEY,
+    probation_id TEXT NOT NULL REFERENCES evolution_probations(id),
+    event_date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evo_prob_event ON evolution_probation_events (probation_id, event_date);
+
+CREATE TABLE IF NOT EXISTS evolution_probation_settlements (
+    probation_id TEXT NOT NULL REFERENCES evolution_probations(id),
+    source_trade_date TEXT NOT NULL,
+    ts_code TEXT NOT NULL,
+    horizon_days INTEGER NOT NULL,
+    settled_on TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (probation_id, source_trade_date, ts_code, horizon_days)
+);
+CREATE INDEX IF NOT EXISTS evo_prob_settle ON evolution_probation_settlements (probation_id, settled_on);
 """
 
-for _tbl in ("evolution_hypotheses", "evolution_experiments", "evolution_approvals"):
+for _tbl in (
+    "evolution_hypotheses",
+    "evolution_experiments",
+    "evolution_approvals",
+    "evolution_advisories",
+    "evolution_probations",
+    "evolution_probation_observations",
+    "evolution_probation_events",
+    "evolution_probation_settlements",
+):
     for _op in ("UPDATE", "DELETE"):
         EVOLUTION_SCHEMA += f"""
 CREATE TRIGGER IF NOT EXISTS {_tbl}_no_{_op.lower()}
@@ -73,17 +144,32 @@ DEFAULT_EVOLUTION_DB = Path(__file__).resolve().parents[3] / "data/evolution_sta
 class EvolutionStore:
     """Append-only SQLite store for post-reflection evolution artifacts."""
 
-    def __init__(self, path: Path = DEFAULT_EVOLUTION_DB, *, read_only: bool = False) -> None:
+    def __init__(
+        self,
+        path: Path = DEFAULT_EVOLUTION_DB,
+        *,
+        read_only: bool = False,
+        threaded: bool = False,
+    ) -> None:
         self.path = Path(path)
         self.read_only = read_only
         self._missing = read_only and not self.path.exists()
         if read_only and not self._missing:
-            self.con = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
+            self.con = sqlite3.connect(
+                self.path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                check_same_thread=not threaded,
+            )
         else:
             if not read_only:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.con = sqlite3.connect(":memory:" if read_only else str(self.path))
+            self.con = sqlite3.connect(
+                ":memory:" if read_only else str(self.path),
+                check_same_thread=not threaded,
+            )
         try:
+            self.con.execute("PRAGMA foreign_keys=ON")
+            self.con.execute("PRAGMA recursive_triggers=ON")
             tables = {
                 row[0]
                 for row in self.con.execute(
@@ -98,7 +184,8 @@ class EvolutionStore:
                 self.con.executescript("BEGIN IMMEDIATE;" + EVOLUTION_SCHEMA + "COMMIT;")
             elif not self._missing and tables:
                 raise ValueError("unsupported evolution schema version")
-            self.con.execute("PRAGMA foreign_keys=ON")
+            if not read_only and "evolution_metadata" in tables:
+                self.con.executescript("BEGIN IMMEDIATE;" + EVOLUTION_SCHEMA + "COMMIT;")
         except (ValueError, sqlite3.Error):
             self.con.close()
             raise
@@ -233,6 +320,9 @@ class EvolutionStore:
         investor: str | None = None,
         hypothesis_id: str | None = None,
         verdict: str | None = None,
+        request_id: str | None = None,
+        stage: str | None = None,
+        as_of: dt.date | None = None,
     ) -> tuple[EvolutionExperiment, ...]:
         if self._missing:
             return ()
@@ -247,12 +337,322 @@ class EvolutionStore:
         if verdict:
             clauses.append("verdict = ?")
             params.append(verdict)
+        if request_id:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if stage:
+            clauses.append("COALESCE(json_extract(payload, '$.stage'), 'holdout') = ?")
+            params.append(stage)
+        if as_of:
+            clauses.append("evaluated_on <= ?")
+            params.append(as_of.isoformat())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.con.execute(
             f"SELECT payload FROM evolution_experiments {where} ORDER BY evaluated_on, id",
             params,
         ).fetchall()
         return tuple(EvolutionExperiment.model_validate_json(r[0]) for r in rows)
+
+    # ── Advisories and probation ──
+
+    def save_advisory(self, advisory: EvolutionAdvisory) -> EvolutionAdvisory:
+        self._writable()
+        payload = advisory.model_dump_json()
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM evolution_advisories WHERE id = ?",
+                (advisory.advisory_id,),
+            ).fetchone()
+            if row is not None:
+                existing = EvolutionAdvisory.model_validate_json(row[0])
+                if existing != advisory:
+                    raise ValueError(f"advisory conflict: {advisory.advisory_id}")
+                return existing
+            self.con.execute(
+                "INSERT INTO evolution_advisories "
+                "(id, request_id, investor, account, version, created_on, recommended_action, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    advisory.advisory_id,
+                    advisory.request_id,
+                    advisory.scope.investor,
+                    advisory.scope.account_id,
+                    advisory.scope.strategy_version,
+                    advisory.created_on.isoformat(),
+                    advisory.recommended_action,
+                    payload,
+                ),
+            )
+        return advisory
+
+    def list_advisories(
+        self,
+        *,
+        request_id: str | None = None,
+        investor: str | None = None,
+        as_of: dt.date | None = None,
+    ) -> tuple[EvolutionAdvisory, ...]:
+        if self._missing:
+            return ()
+        clauses: list[str] = []
+        params: list[str] = []
+        if request_id:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if investor:
+            clauses.append("investor = ?")
+            params.append(investor)
+        if as_of:
+            clauses.append("created_on <= ?")
+            params.append(as_of.isoformat())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.con.execute(
+            f"SELECT payload FROM evolution_advisories {where} ORDER BY created_on, id", params
+        ).fetchall()
+        return tuple(EvolutionAdvisory.model_validate_json(row[0]) for row in rows)
+
+    def save_probation(self, probation: ProbationRecord) -> ProbationRecord:
+        self._writable()
+        payload = probation.model_dump_json()
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM evolution_probations WHERE id = ?",
+                (probation.probation_id,),
+            ).fetchone()
+            if row is None:
+                row = self.con.execute(
+                    "SELECT payload FROM evolution_probations WHERE experiment_id = ?",
+                    (probation.experiment_id,),
+                ).fetchone()
+            if row is not None:
+                existing = ProbationRecord.model_validate_json(row[0])
+                if existing != probation:
+                    raise ValueError(f"probation conflict: {probation.probation_id}")
+                return existing
+            self.con.execute(
+                "INSERT INTO evolution_probations "
+                "(id, experiment_id, request_id, investor, account, version, started_on, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    probation.probation_id,
+                    probation.experiment_id,
+                    probation.request_id,
+                    probation.scope.investor,
+                    probation.scope.account_id,
+                    probation.scope.strategy_version,
+                    probation.started_on.isoformat(),
+                    payload,
+                ),
+            )
+        return probation
+
+    def get_probation(
+        self, probation_id: str, *, as_of: dt.date | None = None
+    ) -> ProbationRecord | None:
+        if self._missing:
+            return None
+        query = "SELECT payload FROM evolution_probations WHERE id = ?"
+        params: list[str] = [probation_id]
+        if as_of:
+            query += " AND started_on <= ?"
+            params.append(as_of.isoformat())
+        row = self.con.execute(query, params).fetchone()
+        return ProbationRecord.model_validate_json(row[0]) if row else None
+
+    def get_probation_by_experiment(
+        self, experiment_id: str, *, as_of: dt.date | None = None
+    ) -> ProbationRecord | None:
+        if self._missing:
+            return None
+        query = "SELECT payload FROM evolution_probations WHERE experiment_id = ?"
+        params: list[str] = [experiment_id]
+        if as_of:
+            query += " AND started_on <= ?"
+            params.append(as_of.isoformat())
+        row = self.con.execute(query, params).fetchone()
+        return ProbationRecord.model_validate_json(row[0]) if row else None
+
+    def list_probations(
+        self,
+        *,
+        investor: str | None = None,
+        request_id: str | None = None,
+        as_of: dt.date | None = None,
+    ) -> tuple[ProbationRecord, ...]:
+        if self._missing:
+            return ()
+        clauses: list[str] = []
+        params: list[str] = []
+        if investor:
+            clauses.append("investor = ?")
+            params.append(investor)
+        if request_id:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if as_of:
+            clauses.append("started_on <= ?")
+            params.append(as_of.isoformat())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.con.execute(
+            f"SELECT payload FROM evolution_probations {where} ORDER BY started_on, id", params
+        ).fetchall()
+        return tuple(ProbationRecord.model_validate_json(row[0]) for row in rows)
+
+    def save_probation_event(self, event: ProbationStatusEvent) -> ProbationStatusEvent:
+        self._writable()
+        payload = event.model_dump_json()
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM evolution_probation_events WHERE id = ?", (event.event_id,)
+            ).fetchone()
+            if row is not None:
+                existing = ProbationStatusEvent.model_validate_json(row[0])
+                if existing != event:
+                    raise ValueError(f"event conflict: {event.event_id}")
+                return existing
+            self.con.execute(
+                "INSERT INTO evolution_probation_events "
+                "(id, probation_id, event_date, status, payload) VALUES (?, ?, ?, ?, ?)",
+                (
+                    event.event_id,
+                    event.probation_id,
+                    event.event_date.isoformat(),
+                    event.status,
+                    payload,
+                ),
+            )
+        return event
+
+    def list_probation_events(
+        self, probation_id: str, *, as_of: dt.date | None = None
+    ) -> tuple[ProbationStatusEvent, ...]:
+        if self._missing:
+            return ()
+        clauses = ["probation_id = ?"]
+        params: list[str] = [probation_id]
+        if as_of:
+            clauses.append("event_date <= ?")
+            params.append(as_of.isoformat())
+        rows = self.con.execute(
+            "SELECT payload FROM evolution_probation_events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY event_date, rowid",
+            params,
+        ).fetchall()
+        return tuple(ProbationStatusEvent.model_validate_json(row[0]) for row in rows)
+
+    def latest_probation_status(
+        self, probation_id: str, *, as_of: dt.date | None = None
+    ) -> str | None:
+        if self._missing:
+            return None
+        clauses = ["probation_id = ?"]
+        params: list[str] = [probation_id]
+        if as_of:
+            clauses.append("event_date <= ?")
+            params.append(as_of.isoformat())
+        row = self.con.execute(
+            "SELECT status FROM evolution_probation_events WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY event_date DESC, rowid DESC LIMIT 1",
+            params,
+        ).fetchone()
+        return row[0] if row else None
+
+    def save_probation_observation(self, observation: ProbationObservation) -> ProbationObservation:
+        self._writable()
+        payload = observation.model_dump_json()
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM evolution_probation_observations WHERE id = ?",
+                (observation.observation_id,),
+            ).fetchone()
+            if row is None:
+                row = self.con.execute(
+                    "SELECT payload FROM evolution_probation_observations "
+                    "WHERE probation_id = ? AND trade_date = ?",
+                    (observation.probation_id, observation.trade_date.isoformat()),
+                ).fetchone()
+            if row is not None:
+                existing = ProbationObservation.model_validate_json(row[0])
+                if existing != observation:
+                    raise ValueError(f"observation conflict: {observation.observation_id}")
+                return existing
+            self.con.execute(
+                "INSERT INTO evolution_probation_observations "
+                "(id, probation_id, trade_date, payload) VALUES (?, ?, ?, ?)",
+                (
+                    observation.observation_id,
+                    observation.probation_id,
+                    observation.trade_date.isoformat(),
+                    payload,
+                ),
+            )
+        return observation
+
+    def list_probation_observations(
+        self, probation_id: str, *, as_of: dt.date | None = None
+    ) -> tuple[ProbationObservation, ...]:
+        if self._missing:
+            return ()
+        clauses = ["probation_id = ?"]
+        params: list[str] = [probation_id]
+        if as_of:
+            clauses.append("trade_date <= ?")
+            params.append(as_of.isoformat())
+        rows = self.con.execute(
+            "SELECT payload FROM evolution_probation_observations WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY trade_date, rowid",
+            params,
+        ).fetchall()
+        return tuple(ProbationObservation.model_validate_json(row[0]) for row in rows)
+
+    def save_probation_settlement(self, settlement: ProbationSettlement) -> ProbationSettlement:
+        self._writable()
+        payload = settlement.model_dump_json()
+        key = (
+            settlement.probation_id,
+            settlement.source_trade_date.isoformat(),
+            settlement.ts_code,
+            settlement.horizon_days,
+        )
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT payload FROM evolution_probation_settlements "
+                "WHERE probation_id = ? AND source_trade_date = ? AND ts_code = ? AND horizon_days = ?",
+                key,
+            ).fetchone()
+            if row is not None:
+                existing = ProbationSettlement.model_validate_json(row[0])
+                if existing != settlement:
+                    raise ValueError(f"settlement conflict: {key}")
+                return existing
+            self.con.execute(
+                "INSERT INTO evolution_probation_settlements "
+                "(probation_id, source_trade_date, ts_code, horizon_days, settled_on, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (*key, settlement.settled_on.isoformat(), payload),
+            )
+        return settlement
+
+    def list_probation_settlements(
+        self, probation_id: str, *, as_of: dt.date | None = None
+    ) -> tuple[ProbationSettlement, ...]:
+        if self._missing:
+            return ()
+        clauses = ["probation_id = ?"]
+        params: list[str] = [probation_id]
+        if as_of:
+            clauses.append("settled_on <= ?")
+            params.append(as_of.isoformat())
+        rows = self.con.execute(
+            "SELECT payload FROM evolution_probation_settlements WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY settled_on, source_trade_date, ts_code, horizon_days",
+            params,
+        ).fetchall()
+        return tuple(ProbationSettlement.model_validate_json(row[0]) for row in rows)
 
     # ── Approvals ──
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
 
 import pytest
 from pydantic import ValidationError
@@ -13,6 +14,7 @@ from stock_desk.evolution.models import (
     CounterfactualDiff,
     EvolutionAdvisory,
     EvolutionExperiment,
+    EvolutionHypothesis,
     ExpressionFactorDraft,
     FactorExplanation,
     ProbationObservation,
@@ -21,7 +23,9 @@ from stock_desk.evolution.models import (
     ProbationStatusEvent,
     default_probation_days,
 )
+from stock_desk.evolution.store import EvolutionStore
 from stock_desk.investor.models import InvestorScope
+from stock_desk.router.models import PerformanceWindow
 
 
 def _scope(investor: str = "buffett") -> InvestorScope:
@@ -257,3 +261,206 @@ def test_attempt_stats_accepts_nonnegative_counts():
 
     with pytest.raises(ValidationError):
         AttemptStats(total_experiments=-1, val_passed=0, holdout_passed=0)
+
+
+def test_evolution_store_advisory_probation_as_of_and_immutability(tmp_path):
+    db = tmp_path / "evolution.sqlite3"
+    scope = _scope("buffett")
+    window = PerformanceWindow(
+        start_date=dt.date(2026, 10, 1),
+        end_date=dt.date(2026, 11, 20),
+        intervals=2,
+        total_return=-0.03,
+        source_refs=("p:1", "p:2", "p:3"),
+    )
+    hyp = EvolutionHypothesis(
+        hypothesis_id="hyp_s1",
+        request_id="req_s1",
+        scope=scope,
+        created_on=dt.date(2026, 11, 25),
+        kind="factor_screen",
+        summary="test",
+        rationale="test",
+        source_window=window,
+    )
+    exp = EvolutionExperiment(
+        experiment_id="exp_s1",
+        hypothesis_id="hyp_s1",
+        request_id="req_s1",
+        scope=scope,
+        evaluated_on=dt.date(2026, 11, 25),
+        train_start=dt.date(2026, 8, 1),
+        train_end=dt.date(2026, 10, 1),
+        oos_start=dt.date(2026, 10, 2),
+        oos_end=dt.date(2026, 11, 24),
+        verdict="pass",
+        summary="passed",
+    )
+    adv = EvolutionAdvisory(
+        advisory_id="adv_s1",
+        request_id="req_s1",
+        hypothesis_id="hyp_s1",
+        experiment_id="exp_s1",
+        scope=scope,
+        created_on=dt.date(2026, 11, 25),
+        style_fit_note="价投短期逆风提醒",
+        attempt_stats=AttemptStats(total_experiments=3, val_passed=1, holdout_passed=1),
+        recommended_action="observe",
+        summary="enter probation",
+    )
+    prob = ProbationRecord(
+        probation_id="prob_s1",
+        experiment_id="exp_s1",
+        hypothesis_id="hyp_s1",
+        advisory_id="adv_s1",
+        request_id="req_s1",
+        scope=scope,
+        started_on=dt.date(2026, 11, 25),
+        target_trading_days=20,
+    )
+    ev1 = ProbationStatusEvent(
+        event_id="pev_1",
+        probation_id="prob_s1",
+        event_date=dt.date(2026, 11, 25),
+        status="observing",
+        reason="started",
+    )
+    ev2 = ProbationStatusEvent(
+        event_id="pev_2",
+        probation_id="prob_s1",
+        event_date=dt.date(2026, 12, 2),
+        status="ready_for_decision",
+        reason="completed",
+    )
+    obs = ProbationObservation(
+        observation_id="pobs_1",
+        probation_id="prob_s1",
+        trade_date=dt.date(2026, 11, 26),
+        evaluated_codes=("600519.SH",),
+    )
+    stl = ProbationSettlement(
+        probation_id="prob_s1",
+        source_trade_date=dt.date(2026, 11, 26),
+        ts_code="600519.SH",
+        horizon_days=5,
+        settled_on=dt.date(2026, 12, 3),
+        realized_return_delta=0.031,
+        note="settled",
+    )
+
+    with EvolutionStore(db, threaded=True) as store:
+        store.save_hypothesis(hyp)
+        store.save_experiment(exp)
+        assert store.save_advisory(adv) == adv
+        assert store.save_advisory(adv) == adv
+        assert store.save_probation(prob) == prob
+        assert store.save_probation(prob) == prob
+        assert store.save_probation_event(ev1) == ev1
+        assert store.save_probation_event(ev1) == ev1
+        assert store.save_probation_event(ev2) == ev2
+        assert store.save_probation_observation(obs) == obs
+        assert store.save_probation_observation(obs) == obs
+        assert store.save_probation_settlement(stl) == stl
+        assert store.save_probation_settlement(stl) == stl
+
+        with pytest.raises(ValueError, match="advisory conflict"):
+            store.save_advisory(adv.model_copy(update={"summary": "changed"}))
+        with pytest.raises(ValueError, match="probation conflict"):
+            store.save_probation(prob.model_copy(update={"target_trading_days": 10}))
+        with pytest.raises(ValueError, match="event conflict"):
+            store.save_probation_event(ev1.model_copy(update={"reason": "changed"}))
+        with pytest.raises(ValueError, match="observation conflict"):
+            store.save_probation_observation(obs.model_copy(update={"notes": ("changed",)}))
+        with pytest.raises(ValueError, match="settlement conflict"):
+            store.save_probation_settlement(stl.model_copy(update={"note": "changed"}))
+
+        assert store.get_probation("prob_s1") == prob
+        assert store.get_probation_by_experiment("exp_s1") == prob
+        assert store.list_advisories(request_id="req_s1") == (adv,)
+        assert store.list_probations(request_id="req_s1") == (prob,)
+        assert store.list_probation_events("prob_s1") == (ev1, ev2)
+        assert store.list_probation_events("prob_s1", as_of=dt.date(2026, 11, 30)) == (ev1,)
+        assert store.list_probation_observations("prob_s1") == (obs,)
+        assert store.list_probation_settlements("prob_s1") == (stl,)
+        assert store.latest_probation_status("prob_s1", as_of=dt.date(2026, 11, 30)) == "observing"
+        assert (
+            store.latest_probation_status("prob_s1", as_of=dt.date(2026, 12, 2))
+            == "ready_for_decision"
+        )
+        assert store.list_probation_settlements("prob_s1", as_of=dt.date(2026, 12, 2)) == ()
+        assert len(store.list_probation_settlements("prob_s1", as_of=dt.date(2026, 12, 3))) == 1
+        assert store.list_advisories(investor="buffett", as_of=dt.date(2026, 11, 24)) == ()
+        assert len(store.list_advisories(investor="buffett", as_of=dt.date(2026, 11, 25))) == 1
+        assert store.list_probations(investor="buffett", as_of=dt.date(2026, 11, 24)) == ()
+        assert len(store.list_probations(investor="buffett", as_of=dt.date(2026, 11, 25))) == 1
+        assert store.list_probation_observations("prob_s1", as_of=dt.date(2026, 11, 25)) == ()
+        assert len(store.list_probation_observations("prob_s1", as_of=dt.date(2026, 11, 26))) == 1
+        assert (
+            len(
+                store.list_experiments(
+                    request_id="req_s1", stage="holdout", as_of=dt.date(2026, 11, 25)
+                )
+            )
+            == 1
+        )
+        assert store.list_experiments(request_id="req_s1", as_of=dt.date(2026, 11, 24)) == ()
+
+        same_day = ProbationStatusEvent(
+            event_id="pev_same_day",
+            probation_id="prob_s1",
+            event_date=dt.date(2026, 12, 2),
+            status="closed",
+            reason="tie-break",
+            decision_id="decision_s1",
+        )
+        assert store.save_probation_event(same_day) == same_day
+        assert store.latest_probation_status("prob_s1", as_of=dt.date(2026, 12, 2)) == "closed"
+
+        for table in (
+            "evolution_advisories",
+            "evolution_probations",
+            "evolution_probation_observations",
+            "evolution_probation_events",
+            "evolution_probation_settlements",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                store.con.execute(f"UPDATE {table} SET payload = payload")
+            with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+                store.con.execute(f"DELETE FROM {table}")
+
+
+def test_evolution_store_upgrades_v1_database(tmp_path):
+    db = tmp_path / "legacy-evolution.sqlite3"
+    with sqlite3.connect(db) as con:
+        con.executescript(
+            """
+            CREATE TABLE evolution_metadata (version INTEGER NOT NULL);
+            INSERT INTO evolution_metadata VALUES (1);
+            CREATE TABLE evolution_hypotheses (
+                id TEXT PRIMARY KEY, request_id TEXT NOT NULL, investor TEXT NOT NULL,
+                account TEXT NOT NULL, version TEXT NOT NULL, created_on TEXT NOT NULL,
+                payload TEXT NOT NULL
+            );
+            CREATE TABLE evolution_experiments (
+                id TEXT PRIMARY KEY, hypothesis_id TEXT NOT NULL, request_id TEXT NOT NULL,
+                investor TEXT NOT NULL, account TEXT NOT NULL, version TEXT NOT NULL,
+                evaluated_on TEXT NOT NULL, verdict TEXT NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE evolution_approvals (
+                id TEXT PRIMARY KEY, experiment_id TEXT NOT NULL, hypothesis_id TEXT NOT NULL,
+                request_id TEXT NOT NULL, investor TEXT NOT NULL, decided_on TEXT NOT NULL,
+                action TEXT NOT NULL, payload TEXT NOT NULL
+            );
+            """
+        )
+    with EvolutionStore(db) as store:
+        tables = {
+            row[0] for row in store.con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert {
+            "evolution_advisories",
+            "evolution_probations",
+            "evolution_probation_observations",
+            "evolution_probation_events",
+            "evolution_probation_settlements",
+        } <= tables
