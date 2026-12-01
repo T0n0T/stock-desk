@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
+from types import SimpleNamespace
 
 import duckdb
 import polars as pl
 import pytest
+from pydantic import ValidationError
 from test_evolution import _sample_request, _synthetic_panels
 
 from stock_desk.evolution.models import (
+    BacktestComparison,
     EvolutionGate,
     ExpressionFactorDraft,
     ProbationRecord,
     ProbationStatusEvent,
 )
 from stock_desk.evolution.service import EvolutionService
-from stock_desk.evolution.splits import load_price_panel, resolve_three_way_split
+from stock_desk.evolution.splits import EvolutionSplit, load_price_panel, resolve_three_way_split
 from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors.models import StrategyFactorBinding
 
@@ -125,6 +128,11 @@ def test_resolve_three_way_split_non_overlapping_and_locked_universe(tmp_path):
         for size in ("train_days", "val_days", "min_holdout_days", "max_universe"):
             with pytest.raises(ValueError, match=size):
                 resolve_three_way_split(con, **(split_args | {size: 0}))
+        for bad_intervals in (None, 0, -2, True, "10"):
+            with pytest.raises(ValueError, match="window.intervals"):
+                resolve_three_way_split(
+                    con, **(split_args | {"window": SimpleNamespace(intervals=bad_intervals)})
+                )
 
         schema = {"ts_code": pl.Utf8, "trade_date": pl.Date, "close": pl.Float64}
         panel = load_price_panel(con, split.holdout_start, split.holdout_end, split.universe)
@@ -136,6 +144,48 @@ def test_resolve_three_way_split_non_overlapping_and_locked_universe(tmp_path):
         empty = load_price_panel(con, split.train_start, split.holdout_end, ())
         assert empty.schema == schema
         assert empty.is_empty()
+
+
+def test_evolution_split_model_validates_dates_and_universe():
+    days = tuple(dt.date(2026, 7, day) for day in range(1, 7))
+    base = {
+        "train_start": days[0],
+        "train_end": days[1],
+        "val_start": days[2],
+        "val_end": days[3],
+        "holdout_start": days[4],
+        "holdout_end": days[5],
+        "all_dates": days,
+        "universe": ("000001.SZ",),
+    }
+    assert EvolutionSplit(**base).universe == ("000001.SZ",)
+
+    # Unordered or duplicate all_dates
+    with pytest.raises(ValidationError, match="ordered and unique"):
+        EvolutionSplit(**(base | {"all_dates": (days[0], days[2], days[1], days[3], days[4], days[5])}))
+    with pytest.raises(ValidationError, match="ordered and unique"):
+        EvolutionSplit(**(base | {"all_dates": (days[0], days[0], days[1], days[2], days[3], days[4], days[5])}))
+
+    # Unrelated dates / mismatched endpoints / missing interior endpoint / gap dates
+    with pytest.raises(ValidationError, match="endpoints must match"):
+        EvolutionSplit(**(base | {"all_dates": (dt.date(2026, 6, 30), *days)}))
+    with pytest.raises(ValidationError, match="present in all_dates"):
+        EvolutionSplit(**(base | {"all_dates": (days[0], days[1], days[2], days[4], days[5])}))
+    with pytest.raises(ValidationError, match="outside the split windows"):
+        EvolutionSplit(
+            **(
+                base
+                | {
+                    "val_start": days[3],
+                    "val_end": days[3],
+                    "all_dates": days,
+                }
+            )
+        )
+
+    # Blank / whitespace-only universe entry
+    with pytest.raises(ValidationError):
+        EvolutionSplit(**(base | {"universe": ("   ",)}))
 
 
 @pytest.fixture
@@ -206,10 +256,26 @@ def test_evaluate_hypothesis_persists_stage_and_lineage_in_experiment_identity(
         ("iteration", 1),
         ("parent_experiment_id", None),
         ("expression_specs", (draft.model_copy(update={"expression": "close_qfq"}),)),
+        (
+            "backtest_comparison",
+            BacktestComparison(baseline_total_return=0.05, candidate_total_return=0.08),
+        ),
     ):
         variant = service.evaluate_hypothesis(**evaluation_args, **(metadata | {field: value}))
         experiment_ids.add(variant.experiment_id)
-    assert len(experiment_ids) == 5
+    second_bt = service.evaluate_hypothesis(
+        **evaluation_args,
+        **(
+            metadata
+            | {
+                "backtest_comparison": BacktestComparison(
+                    baseline_total_return=0.05, candidate_total_return=0.09
+                )
+            }
+        ),
+    )
+    experiment_ids.add(second_bt.experiment_id)
+    assert len(experiment_ids) == 7
 
 
 def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
@@ -236,7 +302,16 @@ def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
             reason="Start the forward observation.",
         )
     )
-    decided_on = dt.date(2026, 11, 21)
+    store.save_probation_event(
+        ProbationStatusEvent(
+            event_id="ready_1",
+            probation_id=probation.probation_id,
+            event_date=dt.date(2026, 11, 21),
+            status="ready_for_decision",
+            reason="Probation window completed.",
+        )
+    )
+    decided_on = dt.date(2026, 11, 22)
     decision_args = {
         "decided_on": decided_on,
         "reviewer": "independent-reviewer",
@@ -244,6 +319,14 @@ def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
         "rationale": "The candidate passed the holdout review.",
         "new_strategy_version": "2",
     }
+
+    with pytest.raises(ValueError, match="latest probation status event date"):
+        service.decide_promotion(
+            experiment.experiment_id,
+            **(decision_args | {"decided_on": probation.started_on}),
+        )
+    assert store.list_approvals(experiment_id=experiment.experiment_id) == ()
+    assert store.latest_probation_status(probation.probation_id) == "ready_for_decision"
 
     store.con.execute(
         """
@@ -256,14 +339,14 @@ def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
     with pytest.raises(sqlite3.IntegrityError, match="test close failure"):
         service.decide_promotion(experiment.experiment_id, **decision_args)
     assert store.list_approvals(experiment_id=experiment.experiment_id) == ()
-    assert store.latest_probation_status(probation.probation_id) == "observing"
+    assert store.latest_probation_status(probation.probation_id) == "ready_for_decision"
     store.con.execute("DROP TRIGGER fail_probation_close")
 
     decision = service.decide_promotion(experiment.experiment_id, **decision_args)
     assert store.list_approvals(experiment_id=experiment.experiment_id) == (decision,)
     assert store.latest_probation_status(probation.probation_id, as_of=decided_on) == "closed"
-    assert store.latest_probation_status(probation.probation_id, as_of=probation.started_on) == (
-        "observing"
+    assert store.latest_probation_status(probation.probation_id, as_of=dt.date(2026, 11, 21)) == (
+        "ready_for_decision"
     )
     events = store.list_probation_events(probation.probation_id)
     assert events[-1].decision_id == decision.decision_id
@@ -271,10 +354,31 @@ def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
 
     assert service.decide_promotion(experiment.experiment_id, **decision_args) == decision
     later_decision = service.decide_promotion(
-        experiment.experiment_id, **(decision_args | {"decided_on": dt.date(2026, 11, 22)})
+        experiment.experiment_id, **(decision_args | {"decided_on": dt.date(2026, 11, 23)})
     )
     assert later_decision.decision_id != decision.decision_id
     assert store.list_probation_events(probation.probation_id) == events
+
+    # Decision earlier than probation.started_on is also rejected
+    delayed_exp = service.evaluate_hypothesis(**evaluation_args, stage="holdout", iteration=3)
+    store.save_probation(
+        ProbationRecord(
+            probation_id="probation_delayed",
+            experiment_id=delayed_exp.experiment_id,
+            hypothesis_id=delayed_exp.hypothesis_id,
+            advisory_id="advisory_delayed",
+            request_id=delayed_exp.request_id,
+            scope=delayed_exp.scope,
+            started_on=dt.date(2026, 11, 25),
+            target_trading_days=10,
+        )
+    )
+    with pytest.raises(ValueError, match="probation start date"):
+        service.decide_promotion(
+            delayed_exp.experiment_id,
+            **(decision_args | {"decided_on": dt.date(2026, 11, 24)}),
+        )
+    assert store.list_approvals(experiment_id=delayed_exp.experiment_id) == ()
 
     untracked = service.evaluate_hypothesis(**evaluation_args)
     untracked_decision = service.decide_promotion(untracked.experiment_id, **decision_args)

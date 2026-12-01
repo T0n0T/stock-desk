@@ -260,6 +260,11 @@ class EvolutionService:
                 "oos": [oos_start.isoformat(), oos_end.isoformat()],
                 "gate": resolved_gate.model_dump(mode="json"),
                 "factors": [[binding.factor_id, binding.factor_version] for binding in bindings],
+                "backtest_comparison": (
+                    backtest_comparison.model_dump(mode="json")
+                    if backtest_comparison is not None
+                    else None
+                ),
                 "verdict": verdict,
                 "stage": stage,
                 "iteration": iteration,
@@ -338,12 +343,21 @@ class EvolutionService:
             new_strategy_version=new_strategy_version,
         )
         with self.store.transaction():
-            decision = self.store.save_approval(decision)
             probation = self.store.get_probation_by_experiment(experiment_id)
-            if (
-                probation is not None
-                and self.store.latest_probation_status(probation.probation_id) != "closed"
-            ):
+            should_close = False
+            if probation is not None:
+                events = self.store.list_probation_events(probation.probation_id)
+                latest_status = events[-1].status if events else None
+                if latest_status != "closed":
+                    if decided_on < probation.started_on:
+                        raise ValueError("approval decision cannot precede probation start date")
+                    if events and decided_on < events[-1].event_date:
+                        raise ValueError(
+                            "approval decision cannot precede latest probation status event date"
+                        )
+                    should_close = True
+            decision = self.store.save_approval(decision)
+            if should_close and probation is not None:
                 self.store.save_probation_event(
                     ProbationStatusEvent(
                         event_id=evolution_id(

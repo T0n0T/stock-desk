@@ -9,7 +9,8 @@ import duckdb
 import polars as pl
 from pydantic import model_validator
 
-from stock_desk.evolution.models import EvolutionModel
+from stock_desk.evolution.models import EvolutionModel, Text
+from stock_desk.router.models import PerformanceWindow
 
 
 class EvolutionSplit(EvolutionModel):
@@ -22,7 +23,7 @@ class EvolutionSplit(EvolutionModel):
     holdout_start: dt.date
     holdout_end: dt.date
     all_dates: tuple[dt.date, ...]
-    universe: tuple[str, ...]
+    universe: tuple[Text, ...]
 
     @model_validator(mode="after")
     def _validate_order_and_contents(self) -> EvolutionSplit:
@@ -37,6 +38,26 @@ class EvolutionSplit(EvolutionModel):
             raise ValueError("split windows must be strictly ordered and non-overlapping")
         if not self.all_dates:
             raise ValueError("all_dates must be non-empty")
+        if any(a >= b for a, b in zip(self.all_dates, self.all_dates[1:], strict=False)):
+            raise ValueError("all_dates must be strictly ordered and unique")
+        if self.all_dates[0] != self.train_start or self.all_dates[-1] != self.holdout_end:
+            raise ValueError("all_dates endpoints must match train_start and holdout_end")
+        date_set = set(self.all_dates)
+        endpoints = (
+            self.train_start,
+            self.train_end,
+            self.val_start,
+            self.val_end,
+            self.holdout_start,
+            self.holdout_end,
+        )
+        if any(endpoint not in date_set for endpoint in endpoints):
+            raise ValueError("all window endpoints must be present in all_dates")
+        if any(
+            (self.train_end < day < self.val_start) or (self.val_end < day < self.holdout_start)
+            for day in self.all_dates
+        ):
+            raise ValueError("all_dates cannot contain dates outside the split windows")
         if not self.universe:
             raise ValueError("universe must be non-empty")
         return self
@@ -46,7 +67,7 @@ def resolve_three_way_split(
     con: duckdb.DuckDBPyConnection,
     *,
     as_of: dt.date,
-    window,
+    window: PerformanceWindow,
     pool_codes: Sequence[str] = (),
     train_days: int = 60,
     val_days: int = 20,
@@ -63,7 +84,10 @@ def resolve_three_way_split(
         if value < 1:
             raise ValueError(f"{name} must be >= 1")
 
-    holdout_days = max(getattr(window, "intervals", min_holdout_days), min_holdout_days)
+    raw_intervals = getattr(window, "intervals", None)
+    if isinstance(raw_intervals, bool) or not isinstance(raw_intervals, int) or raw_intervals < 1:
+        raise ValueError("window.intervals must be a positive integer")
+    holdout_days = max(raw_intervals, min_holdout_days)
     needed = train_days + val_days + holdout_days
     rows = con.execute(
         "SELECT DISTINCT trade_date FROM stock_stk_factor_pro "
