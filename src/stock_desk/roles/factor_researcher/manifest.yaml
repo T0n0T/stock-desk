@@ -1,0 +1,4 @@
+name: factor_researcher
+kind: evolution
+display_name: 因子进化研究员
+description: 基于复盘提案在受控预算内探索可解释因子组合，提交锁定样本外终审并输出解释建议。

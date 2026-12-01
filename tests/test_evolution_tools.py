@@ -16,13 +16,17 @@ from stock_desk.evolution.models import (
     BacktestComparison,
     EvolutionGate,
     ExpressionFactorDraft,
+    FactorExplanation,
     ProbationRecord,
     ProbationStatusEvent,
 )
 from stock_desk.evolution.service import EvolutionService
 from stock_desk.evolution.splits import EvolutionSplit, load_price_panel, resolve_three_way_split
 from stock_desk.evolution.store import EvolutionStore
-from stock_desk.factors.models import StrategyFactorBinding
+from stock_desk.factors.builtin import DEFAULT_REGISTRY
+from stock_desk.factors.models import FactorContext, StrategyFactorBinding
+from stock_desk.roles.loader import load_roles
+from stock_desk.tools.evolution_tools import evolution_tools
 
 
 def _make_duckdb(
@@ -162,9 +166,16 @@ def test_evolution_split_model_validates_dates_and_universe():
 
     # Unordered or duplicate all_dates
     with pytest.raises(ValidationError, match="ordered and unique"):
-        EvolutionSplit(**(base | {"all_dates": (days[0], days[2], days[1], days[3], days[4], days[5])}))
+        EvolutionSplit(
+            **(base | {"all_dates": (days[0], days[2], days[1], days[3], days[4], days[5])})
+        )
     with pytest.raises(ValidationError, match="ordered and unique"):
-        EvolutionSplit(**(base | {"all_dates": (days[0], days[0], days[1], days[2], days[3], days[4], days[5])}))
+        EvolutionSplit(
+            **(
+                base
+                | {"all_dates": (days[0], days[0], days[1], days[2], days[3], days[4], days[5])}
+            )
+        )
 
     # Unrelated dates / mismatched endpoints / missing interior endpoint / gap dates
     with pytest.raises(ValidationError, match="endpoints must match"):
@@ -384,3 +395,271 @@ def test_decide_promotion_auto_closes_active_probation(evolution_evaluation):
     untracked_decision = service.decide_promotion(untracked.experiment_id, **decision_args)
     assert store.list_approvals(experiment_id=untracked.experiment_id) == (untracked_decision,)
     assert store.get_probation_by_experiment(untracked.experiment_id) is None
+
+
+@pytest.fixture
+def evolution_tool_session(tmp_path):
+    from stock_desk.tools.evolution_tools import EvolutionToolSession
+
+    con, dates = _make_duckdb(tmp_path / "prices.duckdb", n_days=130)
+    selected_dates = tuple(dates[-9:])
+    split = EvolutionSplit(
+        train_start=selected_dates[0],
+        train_end=selected_dates[2],
+        val_start=selected_dates[3],
+        val_end=selected_dates[5],
+        holdout_start=selected_dates[6],
+        holdout_end=selected_dates[8],
+        all_dates=selected_dates,
+        universe=tuple(f"00000{i}.SZ" for i in range(1, 7)),
+    )
+    request = _sample_request()
+    gate = EvolutionGate(
+        min_sample_dates=1,
+        min_coverage_ratio=0.0,
+        min_abs_oos_ic=0.0,
+        primary_horizon_days=1,
+    )
+    store = EvolutionStore(tmp_path / "evolution.sqlite3")
+    session = EvolutionToolSession(
+        request=request,
+        as_of=dates[-1],
+        split=split,
+        evolution_store=store,
+        duckdb_con=con,
+        current_factors=(
+            StrategyFactorBinding(
+                factor_id="bias_6",
+                factor_version="1",
+                role="weighted_score",
+                interpretation="Current baseline factor.",
+            ),
+        ),
+        gate=gate,
+        price_panel=load_price_panel(con, split.train_start, split.holdout_end, split.universe),
+        factor_context=FactorContext(con=con),
+    )
+    yield session
+    store.con.close()
+    con.close()
+
+
+def test_factor_researcher_role_loads():
+    roles = load_roles()
+    assert "factor_researcher" in roles
+    assert roles["factor_researcher"].kind == "evolution"
+    assert roles["factor_researcher"].soul.strip()
+    assert roles["factor_researcher"].skill.strip()
+
+
+def test_evolution_tools_budget_holdout_lock_and_probation_enrollment(
+    evolution_tool_session,
+):
+    session = evolution_tool_session
+    tools = evolution_tools(session)
+    assert tuple(tool.__name__ for tool in tools) == (
+        "review_context",
+        "list_available_factors",
+        "run_explore_experiment",
+        "submit_for_holdout",
+        "record_no_viable_candidate",
+    )
+
+    tool_map = {tool.__name__: tool for tool in tools}
+    context = tool_map["review_context"]()
+    assert {
+        "request_id",
+        "scope",
+        "proposal",
+        "current_factors",
+        "train_start",
+        "train_end",
+        "val_start",
+        "val_end",
+        "universe_size",
+        "prior_experiments",
+    } <= set(context)
+    assert "holdout_start" not in context
+    assert "holdout_end" not in context
+    assert session.split.holdout_start.isoformat() not in str(context)
+    assert session.split.holdout_end.isoformat() not in str(context)
+
+    available = tool_map["list_available_factors"]()
+    assert "bias_6" in {spec["factor_id"] for spec in available["built_in_factors"]}
+    assert "close" in available["expression_columns"]
+    assert "Delay" in available["expression_operators"]
+
+    original_ids = {spec.qualified_id for spec in DEFAULT_REGISTRY.list_specs()}
+    first = tool_map["run_explore_experiment"](
+        kind="factor_binding_change",
+        summary="Test six-day bias as a ranking signal.",
+        rationale="The proposal asks whether short-term deviation predicts returns.",
+        candidate_factors=(
+            StrategyFactorBinding(
+                factor_id="bias_6",
+                factor_version="1",
+                role="weighted_score",
+                interpretation="Evaluate short-term price deviation.",
+            ),
+        ),
+    )
+    second = tool_map["run_explore_experiment"](
+        kind="factor_screen",
+        summary="Compare a smoothed price ratio.",
+        rationale="A smoothed price ratio may capture trend persistence.",
+        expressions=(
+            ExpressionFactorDraft(
+                factor_id="candidate_price_mean_ratio",
+                expression="close_qfq / Ts_Mean(close_qfq, 5)",
+                financial_hypothesis="Trend persistence may continue over short horizons.",
+            ),
+        ),
+        parent_experiment_id=first["experiment_id"],
+    )
+    assert first["stage"] == "explore"
+    assert first["iteration"] == 1
+    assert second["iteration"] == 2
+    assert second["parent_experiment_id"] == first["experiment_id"]
+    assert {spec.qualified_id for spec in DEFAULT_REGISTRY.list_specs()} == original_ids
+
+    result = tool_map["submit_for_holdout"](
+        experiment_id=second["experiment_id"],
+        factor_explanations=(
+            FactorExplanation(
+                factor_id="candidate_price_mean_ratio",
+                factor_version="1",
+                economic_rationale="Short-term trend persistence can support continuation.",
+                suitable_regime="Directional momentum phases.",
+                invalidation_conditions=("Range-bound mean reversion can reverse the signal.",),
+            ),
+        ),
+        style_fit_note="This is a short-term sentiment-style candidate.",
+        summary="The locked-period result is ready for forward observation.",
+    )
+    assert result["holdout_verdict"] == "pass"
+    holdout = session.evolution_store.get_experiment(result["experiment_id"])
+    assert holdout.expression_specs[0].factor_id == "candidate_price_mean_ratio"
+    assert result["attempt_stats"] == {
+        "schema_version": 1,
+        "total_experiments": 2,
+        "val_passed": sum(
+            experiment.verdict == "pass"
+            for experiment in session.evolution_store.list_experiments(
+                request_id=session.request.request_id, stage="explore"
+            )
+        ),
+        "holdout_passed": 1,
+    }
+    probation = session.evolution_store.get_probation(result["probation_id"])
+    assert probation.target_trading_days == 10
+    events = session.evolution_store.list_probation_events(probation.probation_id)
+    assert len(events) == 1
+    assert events[0].status == "observing"
+
+    with pytest.raises(ValueError, match="holdout already submitted"):
+        tool_map["submit_for_holdout"](
+            experiment_id=first["experiment_id"],
+            factor_explanations=(),
+            style_fit_note="duplicate",
+        )
+    with pytest.raises(ValueError, match="terminal"):
+        tool_map["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Late exploration.",
+            rationale="This should be blocked after holdout.",
+            candidate_factors=session.current_factors,
+        )
+    with pytest.raises(ValueError, match="terminal"):
+        tool_map["record_no_viable_candidate"](
+            style_fit_note="Late rejection.", summary="This should be blocked."
+        )
+
+
+def test_evolution_tools_enforce_experiment_and_round_budgets(evolution_tool_session):
+    session = evolution_tool_session
+    session.max_experiments = 1
+    tools = {tool.__name__: tool for tool in evolution_tools(session)}
+    first = tools["run_explore_experiment"](
+        kind="factor_screen",
+        summary="First bounded experiment.",
+        rationale="Check a built-in factor.",
+        candidate_factors=session.current_factors,
+    )
+    with pytest.raises(ValueError, match="max_experiments"):
+        tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Exceeds experiment budget.",
+            rationale="This should be blocked.",
+            candidate_factors=session.current_factors,
+        )
+
+    session.max_experiments = 6
+    session.max_rounds = 1
+    with pytest.raises(ValueError, match="max_rounds"):
+        tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Exceeds round budget.",
+            rationale="The parent is already round one.",
+            candidate_factors=session.current_factors,
+            parent_experiment_id=first["experiment_id"],
+        )
+
+
+def test_record_no_viable_candidate_saves_rejection_and_terminal_lock(evolution_tool_session):
+    session = evolution_tool_session
+    tools = {tool.__name__: tool for tool in evolution_tools(session)}
+    tools["run_explore_experiment"](
+        kind="factor_screen",
+        summary="A validation attempt.",
+        rationale="Check the baseline factor.",
+        candidate_factors=session.current_factors,
+    )
+    result = tools["record_no_viable_candidate"](
+        style_fit_note="No candidate fits this investor style.",
+        summary="The bounded search found no viable factor candidate.",
+    )
+    advisory = session.evolution_store.list_advisories(request_id=session.request.request_id)[0]
+    assert advisory.advisory_id == result["advisory_id"]
+    assert advisory.recommended_action == "reject"
+    assert advisory.attempt_stats.total_experiments == 1
+    assert advisory.attempt_stats.holdout_passed == 0
+    with pytest.raises(ValueError, match="terminal"):
+        tools["record_no_viable_candidate"](
+            style_fit_note="Duplicate.", summary="This is another terminal decision."
+        )
+    with pytest.raises(ValueError, match="terminal"):
+        tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Late exploration.",
+            rationale="The no-viable decision is terminal.",
+            candidate_factors=session.current_factors,
+        )
+
+
+def test_failed_holdout_advisory_does_not_enroll_probation(evolution_tool_session):
+    session = evolution_tool_session
+    session.gate = EvolutionGate(
+        min_sample_dates=1,
+        min_coverage_ratio=0.0,
+        min_abs_oos_ic=2.0,
+        primary_horizon_days=1,
+    )
+    tools = {tool.__name__: tool for tool in evolution_tools(session)}
+    explore = tools["run_explore_experiment"](
+        kind="factor_screen",
+        summary="Explore a factor under strict validation.",
+        rationale="The configured gate requires exceptionally high IC.",
+        candidate_factors=session.current_factors,
+    )
+    result = tools["submit_for_holdout"](
+        experiment_id=explore["experiment_id"],
+        factor_explanations=(),
+        style_fit_note="The factor does not clear the configured gate.",
+        recommended_action="observe",
+        summary="Do not advance this candidate.",
+    )
+    assert result["holdout_verdict"] != "pass"
+    assert result["probation_id"] is None
+    advisory = session.evolution_store.list_advisories(request_id=session.request.request_id)[0]
+    assert advisory.recommended_action == "reject"
+    assert session.evolution_store.list_probations(request_id=session.request.request_id) == ()

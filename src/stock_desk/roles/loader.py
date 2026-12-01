@@ -15,7 +15,7 @@ ROLE_DIR = Path(__file__).parent
 
 class Manifest(Frozen):
     name: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
-    kind: Literal["researcher", "investor", "router"]
+    kind: Literal["researcher", "investor", "router", "evolution"]
     display_name: str = Field(min_length=1)
     description: str = Field(min_length=1)
     policy_id: str | None = None
