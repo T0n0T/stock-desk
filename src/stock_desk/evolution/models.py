@@ -12,9 +12,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from stock_desk.contracts import Frozen
 from stock_desk.factors.evaluator import FactorEvalReport
@@ -39,7 +41,9 @@ ProbationStatus = Literal["observing", "flagged_degraded", "ready_for_decision",
 CounterfactualEffect = Literal["would_block", "would_highlight", "rank_shift", "aligned"]
 FactorBindingRole = Literal["hard_gate", "weighted_score", "context_filter", "reference"]
 
-DEFAULT_PROBATION_DAYS: dict[str, int] = {"buffett": 20, "yangjia": 10, "zuoshou": 10}
+DEFAULT_PROBATION_DAYS: Mapping[str, int] = MappingProxyType(
+    {"buffett": 20, "yangjia": 10, "zuoshou": 10}
+)
 
 
 def default_probation_days(investor: str) -> int:
@@ -146,7 +150,7 @@ class EvolutionExperiment(EvolutionModel):
     oos_start: dt.date
     oos_end: dt.date
     stage: ExperimentStage = "holdout"
-    iteration: int = Field(default=1, ge=1)
+    iteration: int = Field(default=1, ge=1, le=3)
     parent_experiment_id: Text | None = None
     expression_specs: tuple[ExpressionFactorDraft, ...] = ()
     gate: EvolutionGate = Field(default_factory=EvolutionGate)
@@ -270,9 +274,22 @@ class CounterfactualDiff(EvolutionModel):
     ts_code: Text
     baseline_action: Text
     candidate_effect: CounterfactualEffect
-    factor_values: dict[str, float | None] = Field(default_factory=dict)
+    factor_values: Mapping[Text, Number | None] = Field(
+        default_factory=lambda: MappingProxyType({})
+    )
     reason: Text
     horizon_days: int = Field(default=5, ge=1)
+
+    @field_validator("factor_values", mode="after")
+    @classmethod
+    def _freeze_factor_values(cls, value: Mapping[str, float | None]) -> Mapping[str, float | None]:
+        return MappingProxyType(dict(value))
+
+    @field_serializer("factor_values")
+    def _serialize_factor_values(
+        self, value: Mapping[str, float | None]
+    ) -> dict[str, float | None]:
+        return dict(value)
 
 
 class ProbationObservation(EvolutionModel):
@@ -301,6 +318,10 @@ class ProbationSettlement(EvolutionModel):
 
     @model_validator(mode="after")
     def _validate_settlement_date(self) -> ProbationSettlement:
-        if self.settled_on <= self.source_trade_date:
-            raise ValueError("settled_on must be after source_trade_date")
+        min_settled_on = self.source_trade_date + dt.timedelta(days=self.horizon_days)
+        if self.settled_on < min_settled_on:
+            raise ValueError(
+                f"settled_on must be at least {self.horizon_days} calendar days "
+                "after source_trade_date"
+            )
         return self
