@@ -168,8 +168,16 @@ class ProbationTracker:
         diffs: list[CounterfactualDiff] = []
         evaluated_codes: list[str] = []
         evaluated: dict[
-            str, tuple[tuple[FactorObservation | None, ...], dict[str, float | None]]
+            str,
+            tuple[
+                tuple[FactorObservation | None, ...],
+                dict[tuple[str, str], float | None],
+                dict[str, float | None],
+            ],
         ] = {}
+        id_counts: dict[str, int] = {}
+        for binding in bindings:
+            id_counts[binding.factor_id] = id_counts.get(binding.factor_id, 0) + 1
         context = FactorContext(con=duckdb_con)
         cross_sectional = self._evaluate_cross_sectional(
             registry, bindings, context, sorted_symbols, as_of, notes
@@ -188,30 +196,40 @@ class ProbationTracker:
             observations = self._evaluate_bindings(
                 registry, bindings, code_context, code, as_of, notes, cross_sectional
             )
-            factor_values = {
-                binding.factor_id: observation.value if observation is not None else None
+            binding_values = {
+                (binding.factor_id, binding.factor_version): (
+                    observation.value if observation is not None else None
+                )
                 for binding, observation in zip(bindings, observations, strict=True)
             }
-            evaluated[code] = (observations, factor_values)
+            factor_values = {
+                (
+                    f"{binding.factor_id}@{binding.factor_version}"
+                    if id_counts[binding.factor_id] > 1
+                    else binding.factor_id
+                ): (observation.value if observation is not None else None)
+                for binding, observation in zip(bindings, observations, strict=True)
+            }
+            evaluated[code] = (observations, binding_values, factor_values)
 
         bought_by_factor = {
-            binding.factor_id: tuple(
-                values.get(binding.factor_id)
-                for sym, (_, values) in evaluated.items()
+            (binding.factor_id, binding.factor_version): tuple(
+                binding_vals.get((binding.factor_id, binding.factor_version))
+                for sym, (_, binding_vals, _) in evaluated.items()
                 if sym in action_by_code
             )
             for binding in bindings
         }
         unbought_by_factor = {
-            binding.factor_id: tuple(
-                values.get(binding.factor_id)
-                for sym, (_, values) in evaluated.items()
+            (binding.factor_id, binding.factor_version): tuple(
+                binding_vals.get((binding.factor_id, binding.factor_version))
+                for sym, (_, binding_vals, _) in evaluated.items()
                 if sym not in action_by_code
             )
             for binding in bindings
         }
         for code in sorted_symbols:
-            observations, factor_values = evaluated[code]
+            observations, _, factor_values = evaluated[code]
             effect, reason = self._classify(
                 bindings,
                 observations,
@@ -257,14 +275,13 @@ class ProbationTracker:
             duckdb_con=duckdb_con,
         )
         settlements = self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
-        settled_trading_days = {
-            item.settled_on
-            for item in settlements
-            if self._is_trading_day(item.settled_on, duckdb_con)
-        }
+        trading_settlements = tuple(
+            item for item in settlements if self._is_trading_day(item.settled_on, duckdb_con)
+        )
+        settled_trading_days = {item.settled_on for item in trading_settlements}
         is_degraded = (
             len(settled_trading_days) >= self.min_degradation_settlements
-            and sum(item.realized_return_delta for item in settlements)
+            and sum(item.realized_return_delta for item in trading_settlements)
             <= self.degradation_threshold
         )
         if existing is None:
@@ -429,8 +446,8 @@ class ProbationTracker:
         observations: Sequence[FactorObservation | None],
         action: ActionAudit | None,
         registry: FactorRegistry,
-        bought_by_factor: Mapping[str, Sequence[float | None]],
-        unbought_by_factor: Mapping[str, Sequence[float | None]],
+        bought_by_factor: Mapping[tuple[str, str], Sequence[float | None]],
+        unbought_by_factor: Mapping[tuple[str, str], Sequence[float | None]],
     ) -> tuple[str, str]:
         filter_bindings = [
             (binding, observation)
@@ -467,8 +484,8 @@ class ProbationTracker:
                 binding,
                 observation,
                 action,
-                bought_by_factor.get(binding.factor_id, ()),
-                unbought_by_factor.get(binding.factor_id, ()),
+                bought_by_factor.get((binding.factor_id, binding.factor_version), ()),
+                unbought_by_factor.get((binding.factor_id, binding.factor_version), ()),
             )
             for binding, observation in ranked
         ):
@@ -590,21 +607,32 @@ class ProbationTracker:
                 key = (observation.trade_date, diff.ts_code, diff.horizon_days)
                 if key in settled_keys:
                     continue
-                if (
-                    len(later_dates) < diff.horizon_days
-                    or (as_of - observation.trade_date).days < diff.horizon_days
-                ):
+                if len(later_dates) < diff.horizon_days:
                     continue
                 source_price = self._finite_price(
                     price_lookup, diff.ts_code, observation.trade_date
                 )
-                current_price = self._finite_price(price_lookup, diff.ts_code, as_of)
-                if source_price is None or current_price is None:
+                if source_price is None:
                     notes.append(
                         f"price unavailable for {diff.ts_code} settlement from {observation.trade_date}"
                     )
                     continue
-                realized = (current_price - source_price) / source_price
+                settlement_date: dt.date | None = None
+                settlement_price: float | None = None
+                for candidate_date in later_dates[diff.horizon_days - 1 :]:
+                    if (candidate_date - observation.trade_date).days < diff.horizon_days:
+                        continue
+                    candidate_price = self._finite_price(price_lookup, diff.ts_code, candidate_date)
+                    if candidate_price is not None:
+                        settlement_date = candidate_date
+                        settlement_price = candidate_price
+                        break
+                if settlement_date is None or settlement_price is None:
+                    notes.append(
+                        f"price unavailable for {diff.ts_code} settlement from {observation.trade_date}"
+                    )
+                    continue
+                realized = (settlement_price - source_price) / source_price
                 delta = -realized if diff.candidate_effect == "would_block" else realized
                 self.store.save_probation_settlement(
                     ProbationSettlement(
@@ -612,7 +640,7 @@ class ProbationTracker:
                         source_trade_date=observation.trade_date,
                         ts_code=diff.ts_code,
                         horizon_days=diff.horizon_days,
-                        settled_on=as_of,
+                        settled_on=settlement_date,
                         realized_return_delta=delta,
                         note=f"{diff.candidate_effect} settlement",
                     )

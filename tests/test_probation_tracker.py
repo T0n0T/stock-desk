@@ -1027,3 +1027,257 @@ def test_observation_contract_projects_settlements_with_as_of_visibility(tmp_pat
         assert after[0].settled_return_delta == pytest.approx(0.04)
         assert after[0].counterfactual_diffs[0].settled_on == day3
         assert after[0].counterfactual_diffs[0].realized_return_delta == pytest.approx(0.04)
+
+
+def test_missed_settlement_run_prices_at_horizon_date(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    friday = dt.date(2026, 11, 27)
+    monday = dt.date(2026, 11, 30)
+    tuesday = dt.date(2026, 12, 1)
+    wednesday = dt.date(2026, 12, 2)
+    prices = {
+        (CODE, friday): 10.0,
+        (CODE, monday): 9.5,
+        (CODE, tuesday): 9.0,
+        (CODE, wednesday): 11.0,
+    }
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE stock_stk_factor_pro (ts_code VARCHAR, trade_date DATE, close DOUBLE)"
+        )
+        con.executemany(
+            "INSERT INTO stock_stk_factor_pro VALUES (?, ?, ?)",
+            [
+                (CODE, friday, 10.0),
+                (CODE, monday, 9.5),
+                (CODE, tuesday, 9.0),
+                (CODE, wednesday, 11.0),
+            ],
+        )
+        with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+            probation = _setup(store, target_days=5, bindings=(binding,))
+            tracker = ProbationTracker(store, settlement_horizon_days=2)
+            tracker.advance_day(
+                friday,
+                evidence_by_scope={probation.scope: {CODE: _evidence(friday, bias_6=12.0)}},
+                actions_by_scope={
+                    probation.scope: (_action(probation.scope, friday),),
+                },
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+                duckdb_con=con,
+            )
+            # Skip Monday and Tuesday runs; advance on Wednesday.
+            tracker.advance_day(
+                wednesday,
+                evidence_by_scope={probation.scope: {CODE: ()}},
+                actions_by_scope={probation.scope: ()},
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+                duckdb_con=con,
+            )
+            stls = store.list_probation_settlements(probation.probation_id, as_of=wednesday)
+            assert len(stls) == 1
+            assert stls[0].settled_on == tuesday
+            assert stls[0].realized_return_delta == pytest.approx(0.10)
+    finally:
+        con.close()
+
+
+def test_store_rejects_prepopulated_observation_settlements_and_strips_legacy_leak(tmp_path):
+    from stock_desk.evolution.models import CounterfactualDiff, ProbationObservation
+
+    day1 = dt.date(2026, 11, 26)
+    day3 = dt.date(2026, 12, 1)
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=5)
+        prepopulated_diff = CounterfactualDiff(
+            ts_code=CODE,
+            baseline_action="buy",
+            candidate_effect="would_block",
+            factor_values={"bias_6": 12.0},
+            reason="blocked",
+            horizon_days=2,
+            settled_on=day3,
+            realized_return_delta=0.05,
+        )
+        bad_obs_diff = ProbationObservation(
+            observation_id="pobs_bad_diff",
+            probation_id=probation.probation_id,
+            trade_date=day1,
+            evaluated_codes=(CODE,),
+            counterfactual_diffs=(prepopulated_diff,),
+        )
+        with pytest.raises(ValueError, match="pre-populated settlement fields"):
+            store.save_probation_observation(bad_obs_diff)
+
+        bad_obs_total = ProbationObservation(
+            observation_id="pobs_bad_total",
+            probation_id=probation.probation_id,
+            trade_date=day1,
+            evaluated_codes=(CODE,),
+            settled_return_delta=0.05,
+        )
+        with pytest.raises(ValueError, match="pre-populated settlement fields"):
+            store.save_probation_observation(bad_obs_total)
+
+        # Even if a legacy row contains pre-populated settlement fields, as_of query must not leak them.
+        legacy_obs = bad_obs_diff.model_copy(update={"settled_return_delta": 0.05})
+        store.con.execute(
+            "INSERT INTO evolution_probation_observations (id, probation_id, trade_date, payload) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                legacy_obs.observation_id,
+                legacy_obs.probation_id,
+                legacy_obs.trade_date.isoformat(),
+                legacy_obs.model_dump_json(),
+            ),
+        )
+        store.con.commit()
+        projected = store.list_probation_observations(probation.probation_id, as_of=day1)
+        assert len(projected) == 1
+        assert projected[0].settled_return_delta is None
+        assert projected[0].counterfactual_diffs[0].settled_on is None
+        assert projected[0].counterfactual_diffs[0].realized_return_delta is None
+
+
+def test_ranking_separates_multiple_versions_of_same_factor_id(tmp_path):
+    from stock_desk.factors.models import Factor, FactorContext, FactorObservation, FactorSpec
+    from stock_desk.factors.registry import FactorRegistry
+
+    class _StaticFactor(Factor):
+        def __init__(self, spec: FactorSpec, values: dict[str, float]) -> None:
+            super().__init__(spec)
+            self._values = values
+
+        def compute_point(
+            self, ctx: FactorContext, ts_code: str, as_of: dt.date
+        ) -> FactorObservation:
+            return self.make_observation(
+                ts_code=ts_code, trade_date=as_of, value=self._values.get(ts_code)
+            )
+
+    peer = "000002.SZ"
+    day = dt.date(2026, 11, 26)
+    reg = FactorRegistry()
+    reg.register(
+        _StaticFactor(
+            FactorSpec(
+                factor_id="custom_score",
+                version="1",
+                name="Custom Score v1",
+                category="price_volume",
+                direction="higher_better",
+                as_of_rule="static",
+                description="v1",
+            ),
+            {CODE: 2.0, peer: 1.0},
+        )
+    )
+    reg.register(
+        _StaticFactor(
+            FactorSpec(
+                factor_id="custom_score",
+                version="2",
+                name="Custom Score v2",
+                category="price_volume",
+                direction="higher_better",
+                as_of_rule="static",
+                description="v2",
+            ),
+            {CODE: 10.0, peer: 5.0},
+        )
+    )
+    b_v1 = StrategyFactorBinding(
+        factor_id="custom_score",
+        factor_version="1",
+        role="weighted_score",
+        interpretation="v1 score",
+    )
+    b_v2 = StrategyFactorBinding(
+        factor_id="custom_score",
+        factor_version="2",
+        role="weighted_score",
+        interpretation="v2 score",
+    )
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        prob_a = _setup(store, target_days=5, bindings=(b_v1, b_v2), probation_id="prob_v1_v2")
+        prob_b = _setup(store, target_days=5, bindings=(b_v2, b_v1), probation_id="prob_v2_v1")
+        tracker = ProbationTracker(store, registry=reg)
+        observations = tracker.advance_day(
+            day,
+            evidence_by_scope={prob_a.scope: {CODE: (), peer: ()}},
+            actions_by_scope={
+                prob_a.scope: (_action(prob_a.scope, day),),
+            },
+            nav_by_scope={prob_a.scope: 1.0},
+            price_lookup=lambda _c, _d: None,
+        )
+        by_id = {obs.probation_id: obs for obs in observations}
+        for pid in (prob_a.probation_id, prob_b.probation_id):
+            diffs = {d.ts_code: d for d in by_id[pid].counterfactual_diffs}
+            assert diffs[CODE].candidate_effect == "aligned"
+            assert diffs[peer].candidate_effect == "aligned"
+            assert diffs[CODE].factor_values == {"custom_score@1": 2.0, "custom_score@2": 10.0}
+
+
+def test_non_trading_day_settlement_excluded_from_degradation_sum(tmp_path):
+    from stock_desk.evolution.models import ProbationSettlement
+
+    binding = StrategyFactorBinding(
+        factor_id="bias_6", role="context_filter", interpretation="filter"
+    )
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=20, bindings=(binding,))
+        # Three valid trading-day settlements totaling +1.5%.
+        for src, settled in (
+            (dt.date(2026, 11, 25), dt.date(2026, 11, 26)),
+            (dt.date(2026, 11, 26), dt.date(2026, 11, 27)),
+            (dt.date(2026, 11, 27), dt.date(2026, 11, 30)),
+        ):
+            store.save_probation_settlement(
+                ProbationSettlement(
+                    probation_id=probation.probation_id,
+                    source_trade_date=src,
+                    ts_code=CODE,
+                    horizon_days=1,
+                    settled_on=settled,
+                    realized_return_delta=0.005,
+                    note="valid trading-day settlement",
+                )
+            )
+        # A Saturday settlement with -5% must not pollute the degradation sum.
+        store.save_probation_settlement(
+            ProbationSettlement(
+                probation_id=probation.probation_id,
+                source_trade_date=dt.date(2026, 11, 25),
+                ts_code="000002.SZ",
+                horizon_days=1,
+                settled_on=dt.date(2026, 11, 28),
+                realized_return_delta=-0.05,
+                note="saturday settlement",
+            )
+        )
+        tracker = ProbationTracker(
+            store,
+            settlement_horizon_days=1,
+            min_degradation_settlements=3,
+            degradation_threshold=-0.02,
+        )
+        obs = tracker.advance_day(
+            dt.date(2026, 12, 1),
+            evidence_by_scope={probation.scope: {CODE: ()}},
+            actions_by_scope={probation.scope: ()},
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _c, _d: None,
+        )[0]
+        assert obs.degradation_flag is False
+        assert (
+            store.latest_probation_status(probation.probation_id, as_of=dt.date(2026, 12, 1))
+            == "observing"
+        )

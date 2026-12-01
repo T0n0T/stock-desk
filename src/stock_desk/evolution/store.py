@@ -572,6 +572,14 @@ class EvolutionStore:
 
     def save_probation_observation(self, observation: ProbationObservation) -> ProbationObservation:
         self._writable()
+        if observation.settled_return_delta is not None or any(
+            diff.settled_on is not None or diff.realized_return_delta is not None
+            for diff in observation.counterfactual_diffs
+        ):
+            raise ValueError(
+                "probation observations cannot store pre-populated settlement fields; "
+                "record settlements via save_probation_settlement"
+            )
         payload = observation.model_dump_json()
         with self.transaction():
             row = self.con.execute(
@@ -624,13 +632,8 @@ class EvolutionStore:
             (item.source_trade_date, item.ts_code, item.horizon_days): item
             for item in self.list_probation_settlements(probation_id, as_of=as_of)
         }
-        if not settlements:
-            return tuple(observations)
         projected: list[ProbationObservation] = []
         for obs in observations:
-            if not obs.counterfactual_diffs:
-                projected.append(obs)
-                continue
             updated_diffs = []
             deltas: list[float] = []
             changed = False
@@ -647,14 +650,20 @@ class EvolutionStore:
                     )
                     deltas.append(float(stl.realized_return_delta))
                     changed = True
+                elif diff.settled_on is not None or diff.realized_return_delta is not None:
+                    updated_diffs.append(
+                        diff.model_copy(update={"settled_on": None, "realized_return_delta": None})
+                    )
+                    changed = True
                 else:
                     updated_diffs.append(diff)
-            if changed:
+            projected_delta = sum(deltas) if deltas else None
+            if changed or obs.settled_return_delta != projected_delta:
                 projected.append(
                     obs.model_copy(
                         update={
                             "counterfactual_diffs": tuple(updated_diffs),
-                            "settled_return_delta": sum(deltas),
+                            "settled_return_delta": projected_delta,
                         }
                     )
                 )
