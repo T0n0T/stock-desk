@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-from collections.abc import Callable, Mapping, Sequence
+from bisect import bisect_right
+from collections.abc import Callable, Collection, Mapping, Sequence
+from functools import lru_cache
+from pathlib import Path
 
 import duckdb
 
@@ -23,6 +26,43 @@ from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors import DEFAULT_REGISTRY, ExpressionFactor, FactorContext, FactorRegistry
 from stock_desk.factors.models import FactorObservation, StrategyFactorBinding
 from stock_desk.investor.models import ActionAudit, InvestorScope
+from stock_desk.research import stock_cache
+
+
+@lru_cache(maxsize=4)
+def _load_exchange_calendar(
+    db_path: str, mtime_ns: int
+) -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
+    del mtime_ns
+    try:
+        with stock_cache.connect(Path(db_path)) as con:
+            rows = con.execute(
+                "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date"
+            ).fetchall()
+    except (duckdb.Error, stock_cache.DataLayerError, OSError):
+        return frozenset(), ()
+    dates: list[dt.date] = []
+    for (value,) in rows:
+        day = (
+            value.date()
+            if isinstance(value, dt.datetime)
+            else value
+            if isinstance(value, dt.date)
+            else dt.date.fromisoformat(str(value)[:10])
+        )
+        if day.weekday() < 5:
+            dates.append(day)
+    unique_sorted = tuple(sorted(set(dates)))
+    return frozenset(unique_sorted), unique_sorted
+
+
+def _default_exchange_calendar() -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
+    path = stock_cache.DB_PATH
+    try:
+        stat = path.stat()
+    except OSError:
+        return frozenset(), ()
+    return _load_exchange_calendar(str(path), stat.st_mtime_ns)
 
 
 class ProbationTracker:
@@ -36,6 +76,7 @@ class ProbationTracker:
         degradation_threshold: float = -0.02,
         min_degradation_settlements: int = 3,
         registry: FactorRegistry | None = None,
+        trading_calendar: Collection[dt.date] | None = None,
     ) -> None:
         if settlement_horizon_days < 1:
             raise ValueError("settlement_horizon_days must be >= 1")
@@ -48,28 +89,39 @@ class ProbationTracker:
         self.degradation_threshold = float(degradation_threshold)
         self.min_degradation_settlements = min_degradation_settlements
         self.registry = registry or DEFAULT_REGISTRY
+        if trading_calendar is not None:
+            unique_sorted = tuple(sorted({day for day in trading_calendar if day.weekday() < 5}))
+            self._calendar_set: frozenset[dt.date] | None = frozenset(unique_sorted)
+            self._calendar_sorted: tuple[dt.date, ...] | None = unique_sorted
+        else:
+            self._calendar_set = None
+            self._calendar_sorted = None
 
-    @staticmethod
-    def _is_trading_day(as_of: dt.date, duckdb_con: duckdb.DuckDBPyConnection | None) -> bool:
+    def _resolve_calendar(self) -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
+        if self._calendar_set is not None and self._calendar_sorted is not None:
+            return self._calendar_set, self._calendar_sorted
+        return _default_exchange_calendar()
+
+    def _is_trading_day(self, as_of: dt.date, duckdb_con: duckdb.DuckDBPyConnection | None) -> bool:
         if as_of.weekday() >= 5:
             return False
-        if duckdb_con is None:
-            return True
-        try:
-            row = duckdb_con.execute(
-                "SELECT 1 FROM stock_stk_factor_pro WHERE trade_date = ? LIMIT 1",
-                [as_of],
-            ).fetchone()
-        except duckdb.Error:
-            return False
-        return row is not None
+        if duckdb_con is not None:
+            try:
+                row = duckdb_con.execute(
+                    "SELECT 1 FROM stock_stk_factor_pro WHERE trade_date = ? LIMIT 1",
+                    [as_of],
+                ).fetchone()
+            except duckdb.Error:
+                return False
+            return row is not None
+        cal_set, _ = self._resolve_calendar()
+        return as_of in cal_set
 
-    @staticmethod
     def _trading_dates_after(
+        self,
         start_exclusive: dt.date,
         end_inclusive: dt.date,
         *,
-        observations: Sequence[ProbationObservation],
         duckdb_con: duckdb.DuckDBPyConnection | None,
     ) -> list[dt.date]:
         if duckdb_con is not None:
@@ -93,14 +145,10 @@ class ProbationTracker:
                 if day.weekday() < 5:
                     dates.append(day)
             return dates
-        return sorted(
-            {
-                item.trade_date
-                for item in observations
-                if start_exclusive < item.trade_date <= end_inclusive
-                and item.trade_date.weekday() < 5
-            }
-        )
+        _, cal_sorted = self._resolve_calendar()
+        lo = bisect_right(cal_sorted, start_exclusive)
+        hi = bisect_right(cal_sorted, end_inclusive)
+        return list(cal_sorted[lo:hi])
 
     def advance_day(
         self,
@@ -598,7 +646,6 @@ class ProbationTracker:
             later_dates = self._trading_dates_after(
                 observation.trade_date,
                 as_of,
-                observations=observations,
                 duckdb_con=duckdb_con,
             )
             for diff in observation.counterfactual_diffs:

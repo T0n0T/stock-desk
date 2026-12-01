@@ -1281,3 +1281,100 @@ def test_non_trading_day_settlement_excluded_from_degradation_sum(tmp_path):
             store.latest_probation_status(probation.probation_id, as_of=dt.date(2026, 12, 1))
             == "observing"
         )
+
+
+def test_chinese_market_holiday_does_not_advance_or_settle_without_duckdb(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    sep30 = dt.date(2026, 9, 30)
+    oct01_holiday = dt.date(2026, 10, 1)  # Thursday, Chinese National Day holiday
+    oct08 = dt.date(2026, 10, 8)
+    oct09 = dt.date(2026, 10, 9)
+    prices = {
+        (CODE, sep30): 10.0,
+        (CODE, oct01_holiday): 9.0,
+        (CODE, oct08): 9.5,
+        (CODE, oct09): 9.2,
+    }
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        prob_one_day = _setup(
+            store,
+            target_days=1,
+            bindings=(binding,),
+            probation_id="prob_holiday_1d",
+            started_on=sep30,
+        )
+        tracker = ProbationTracker(store, settlement_horizon_days=2)
+        # Running on Thursday 2026-10-01 with duckdb_con=None must be a no-op.
+        assert (
+            tracker.advance_day(
+                oct01_holiday,
+                evidence_by_scope={
+                    prob_one_day.scope: {CODE: _evidence(oct01_holiday, bias_6=12.0)}
+                },
+                actions_by_scope={
+                    prob_one_day.scope: (_action(prob_one_day.scope, oct01_holiday),),
+                },
+                nav_by_scope={prob_one_day.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
+            == []
+        )
+        assert store.list_probation_observations(prob_one_day.probation_id) == ()
+        assert (
+            store.latest_probation_status(prob_one_day.probation_id, as_of=oct01_holiday)
+            == "observing"
+        )
+
+        # Settlement horizon skips National Day holidays: Sep 30 -> Oct 8 (T+1) -> Oct 9 (T+2).
+        prob_t2 = _setup(
+            store,
+            target_days=5,
+            bindings=(binding,),
+            probation_id="prob_holiday_t2",
+            started_on=sep30,
+        )
+        tracker.advance_day(
+            sep30,
+            evidence_by_scope={prob_t2.scope: {CODE: _evidence(sep30, bias_6=12.0)}},
+            actions_by_scope={
+                prob_t2.scope: (_action(prob_t2.scope, sep30),),
+            },
+            nav_by_scope={prob_t2.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        tracker.advance_day(
+            oct08,
+            evidence_by_scope={prob_t2.scope: {CODE: ()}},
+            actions_by_scope={prob_t2.scope: ()},
+            nav_by_scope={prob_t2.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        assert store.list_probation_settlements(prob_t2.probation_id, as_of=oct08) == ()
+        tracker.advance_day(
+            oct09,
+            evidence_by_scope={prob_t2.scope: {CODE: ()}},
+            actions_by_scope={prob_t2.scope: ()},
+            nav_by_scope={prob_t2.scope: 1.0},
+            price_lookup=lambda c, d: prices.get((c, d)),
+        )
+        stls = store.list_probation_settlements(prob_t2.probation_id, as_of=oct09)
+        assert len(stls) == 1
+        assert stls[0].settled_on == oct09
+        assert stls[0].realized_return_delta == pytest.approx(0.08)
+
+        # Empty authoritative calendar fails closed.
+        closed_tracker = ProbationTracker(store, trading_calendar=())
+        assert (
+            closed_tracker.advance_day(
+                oct09,
+                evidence_by_scope={prob_t2.scope: {CODE: ()}},
+                actions_by_scope={prob_t2.scope: ()},
+                nav_by_scope={prob_t2.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
+            == []
+        )
