@@ -8,9 +8,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from shlex import split
 from types import SimpleNamespace
+from uuid import uuid4
 
 import duckdb
+import polars as pl
 import pytest
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
 
 from stock_desk.cli import main as cli_main
 from stock_desk.contracts import AnalysisBrief, Budget, JobKind, JobStatus, RunReport
@@ -983,3 +987,422 @@ def test_harness_evolution_dry_run_leaves_source_databases_untouched(tmp_path, m
     assert evolution_db.read_bytes() == evolution_before
     with EvolutionStore(evolution_db, read_only=True) as evo:
         assert evo.list_advisories(request_id="req-harness") == ()
+
+
+def test_daily_harness_advances_only_selected_investor_probations(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=5)
+    roles = load_roles()
+    buffett_def = roles["buffett"].definition()
+    yangjia_def = roles["yangjia"].definition()
+    buffett_scope = InvestorScope(
+        investor=buffett_def.investor,
+        account_id=buffett_def.account_id,
+        strategy_version=buffett_def.strategy_version,
+    )
+    yangjia_scope = InvestorScope(
+        investor=yangjia_def.investor,
+        account_id=yangjia_def.account_id,
+        strategy_version=yangjia_def.strategy_version,
+    )
+    state_db = tmp_path / "state.sqlite3"
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with StateStore(state_db) as store:
+        store.import_snapshots(
+            [
+                PerformanceSnapshot(
+                    investor=yangjia_def.investor,
+                    account_id=yangjia_def.account_id,
+                    strategy_version=yangjia_def.strategy_version,
+                    trade_date=DAY,
+                    unit_nav=1.12,
+                    cash=100_000,
+                    equity=100_000,
+                    source="paper",
+                    source_ref="settle:yangjia",
+                )
+            ]
+        )
+    with EvolutionStore(evolution_db) as evo:
+        buffett_prob = _candidate(
+            evo, "b-sel", scope=buffett_scope, status="observing", created_on=START, target_days=2
+        )
+        yangjia_prob = _candidate(
+            evo, "y-unsel", scope=yangjia_scope, status="observing", created_on=START, target_days=1
+        )
+
+    runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert len(evo.list_probation_observations(buffett_prob.probation_id, as_of=DAY)) == 1
+        assert evo.list_probation_observations(yangjia_prob.probation_id, as_of=DAY) == ()
+        assert evo.latest_probation_status(yangjia_prob.probation_id, as_of=DAY) == "observing"
+
+
+def test_daily_harness_records_probation_error_when_calendar_table_missing(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch)
+    empty_db = tmp_path / "empty.duckdb"
+    duckdb.connect(str(empty_db)).close()
+
+    @contextmanager
+    def connect_empty(*_args, **_kwargs):
+        con = duckdb.connect(str(empty_db), read_only=True)
+        try:
+            yield con
+        finally:
+            con.close()
+
+    monkeypatch.setattr(stock_cache, "connect", connect_empty)
+    definition = load_roles()["buffett"].definition()
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db) as evo:
+        _candidate(evo, "missing-cal", scope=scope, status="observing", created_on=START)
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=tmp_path / "state.sqlite3",
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "degraded"
+    assert any(err.startswith("probation:") for err in report.source_run.errors)
+
+
+def test_harness_evolve_skips_requests_with_existing_advisory_across_dates_and_rejections(
+    tmp_path, monkeypatch
+):
+    compiled = _stub_harness_graphs(monkeypatch)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=15)
+    state_db = tmp_path / "state.sqlite3"
+    definition, _req1 = _seed_answered_request(state_db, request_id="req-defer")
+    _seed_answered_request(state_db, request_id="req-reject")
+    evolution_db = tmp_path / "evolution.sqlite3"
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    with EvolutionStore(evolution_db) as evo:
+        evo.save_advisory(
+            EvolutionAdvisory(
+                advisory_id="adv-existing-reject",
+                request_id="req-reject",
+                scope=scope,
+                created_on=START,
+                style_fit_note="无有效候选",
+                attempt_stats=AttemptStats(total_experiments=0, val_passed=0, holdout_passed=0),
+                recommended_action="reject",
+                summary="已人工拒绝，无需重复唤醒",
+            )
+        )
+
+    # Day 1: insufficient data -> records one defer advisory, does not wake researcher.
+    runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert len(evo.list_advisories(request_id="req-defer")) == 1
+
+    # Later date with still insufficient data -> does not append a second advisory.
+    next_day = DAY + dt.timedelta(days=1)
+    compiled.clear()
+    runner.run_harness(
+        next_day,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=next_day),
+        model=object(),
+        clock=lambda: dt.datetime(2026, 12, 2, 16, tzinfo=dt.UTC),
+        temporary_replay=True,
+    )
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert len(evo.list_advisories(request_id="req-defer")) == 1
+
+    # Once sufficient data is available -> still skips both req-defer and req-reject.
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    _install_market_cache(monkeypatch, full_dir, trading_days=100)
+    compiled.clear()
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert report.source_run.errors == ()
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+    assert all("阶段 evolve" not in item["instruction"] for item in compiled)
+
+
+def test_harness_evolve_locks_universe_from_investor_historical_pool_union(tmp_path, monkeypatch):
+    compiled = _stub_harness_graphs(monkeypatch)
+    cache_path = tmp_path / "pool_market.duckdb"
+    con = duckdb.connect(str(cache_path))
+    con.execute(
+        "CREATE TABLE stock_stk_factor_pro (trade_date DATE, ts_code VARCHAR, close_qfq DOUBLE)"
+    )
+    days = []
+    current = DAY
+    while len(days) < 100:
+        if current.weekday() < 5:
+            days.append(current)
+        current -= dt.timedelta(days=1)
+    days.reverse()
+    rows = [
+        (day, code, 10.0 + idx * 0.01)
+        for idx, day in enumerate(days)
+        for code in ("000001.SZ", "000002.SZ", "600000.SH")
+    ]
+    con.executemany("INSERT INTO stock_stk_factor_pro VALUES (?, ?, ?)", rows)
+    con.close()
+
+    @contextmanager
+    def connect_pool(*_args, **_kwargs):
+        c = duckdb.connect(str(cache_path), read_only=True)
+        try:
+            yield c
+        finally:
+            c.close()
+
+    monkeypatch.setattr(stock_cache, "connect", connect_pool)
+
+    captured_sessions = []
+    orig_session = runner.EvolutionToolSession
+
+    def capture_session(*args, **kwargs):
+        sess = orig_session(*args, **kwargs)
+        captured_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(runner, "EvolutionToolSession", capture_session)
+    monkeypatch.setattr(
+        runner,
+        "quality_screen_pool",
+        lambda con, day, top_n=10, fundamentals_fetcher=None: pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ" if day == days[10] else "000002.SZ"]
+                if day in {days[10], days[-5]}
+                else []
+            },
+            schema={"ts_code": pl.Utf8},
+        ),
+    )
+
+    state_db = tmp_path / "state.sqlite3"
+    _seed_answered_request(state_db)
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert len(captured_sessions) == 1
+    assert captured_sessions[0].split.universe == ("000001.SZ", "000002.SZ")
+    assert any(item["role"] == "factor_researcher" for item in compiled)
+
+
+def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
+    tmp_path, monkeypatch
+):
+    cache_path = tmp_path / "real_evo.duckdb"
+    con = duckdb.connect(str(cache_path))
+    con.execute(
+        "CREATE TABLE stock_stk_factor_pro "
+        "(trade_date DATE, ts_code VARCHAR, close_qfq DOUBLE, rsi_qfq_6 DOUBLE)"
+    )
+    days = []
+    current = DAY
+    while len(days) < 100:
+        if current.weekday() < 5:
+            days.append(current)
+        current -= dt.timedelta(days=1)
+    days.reverse()
+    codes = [f"00000{i}.SZ" for i in range(1, 6)]
+    rows = []
+    for d_idx, day in enumerate(days):
+        for s_idx, code in enumerate(codes):
+            # Higher rsi_6 -> stronger future return so rsi_6 passes Val and Holdout.
+            growth = 1.0 + 0.002 * (s_idx + 1)
+            close_qfq = 10.0 * (growth**d_idx)
+            rsi_6 = 30.0 + 10.0 * s_idx
+            rows.append((day, code, close_qfq, rsi_6))
+    con.executemany("INSERT INTO stock_stk_factor_pro VALUES (?, ?, ?, ?)", rows)
+    con.close()
+
+    @contextmanager
+    def connect_real(*_args, **_kwargs):
+        c = duckdb.connect(str(cache_path), read_only=True)
+        try:
+            yield c
+        finally:
+            c.close()
+
+    monkeypatch.setattr(stock_cache, "connect", connect_real)
+
+    def _tc(name, **args):
+        return AIMessage(
+            content="",
+            tool_calls=[{"id": f"call_{uuid4().hex[:8]}", "name": name, "args": args}],
+        )
+
+    class _Bound:
+        def __init__(self, tool_names, parent):
+            self.tool_names = tool_names
+            self.parent = parent
+
+        def invoke(self, messages, config=None):
+            return self.parent.reply(self.tool_names, messages)
+
+    class _RealEvolveModel(GenericFakeChatModel):
+        forbidden_rejected: bool = False
+        researcher_wakes: int = 0
+
+        def __init__(self):
+            super().__init__(messages=iter([]))
+
+        def bind_tools(self, tools, **kwargs):
+            names = {getattr(t, "name", getattr(t, "__name__", "")) for t in tools}
+            return _Bound(names, self)
+
+        def reply(self, tool_names, messages):
+            system = next((m.text for m in messages if m.type == "system"), "")
+            last = messages[-1]
+            if "report_summary" in tool_names:
+                if last.type == "tool":
+                    return AIMessage(content="router done")
+                if "阶段 evolve" in system:
+                    return _tc(
+                        "task",
+                        subagent_type="factor_researcher",
+                        description="执行受控因子进化探索并提交终审。",
+                    )
+                return _tc("report_summary")
+            if "run_explore_experiment" in tool_names:
+                if last.type == "human":
+                    self.researcher_wakes += 1
+                    return _tc("record_action", ts_code=codes[0], action="buy")
+                if last.type == "tool" and last.name == "record_action":
+                    if last.status == "error" and "unavailable" in last.text.lower():
+                        self.forbidden_rejected = True
+                    return _tc("review_context")
+                if last.type == "tool" and last.name == "review_context":
+                    return _tc(
+                        "run_explore_experiment",
+                        kind="factor_screen",
+                        summary="测试 rsi_6 候选因子",
+                        rationale="检验短线强弱分化",
+                        candidate_factors=[
+                            {
+                                "factor_id": "rsi_6",
+                                "factor_version": "1",
+                                "role": "context_filter",
+                                "interpretation": "短线强弱过滤",
+                            }
+                        ],
+                        expressions=[],
+                    )
+                if last.type == "tool" and last.name == "run_explore_experiment":
+                    exp_id = json.loads(last.text)["experiment_id"]
+                    return _tc(
+                        "submit_for_holdout",
+                        experiment_id=exp_id,
+                        factor_explanations=[
+                            {
+                                "factor_id": "rsi_6",
+                                "factor_version": "1",
+                                "economic_rationale": "短线动量强弱反映资金承接",
+                                "suitable_regime": "结构性轮动",
+                                "invalidation_conditions": ["极端流动性冲击"],
+                            }
+                        ],
+                        style_fit_note="仅作参考过滤，不替代估值锚",
+                        recommended_action="observe",
+                    )
+                return AIMessage(content="因子进化终审完成。")
+            return AIMessage(content="done")
+
+    state_db = tmp_path / "state.sqlite3"
+    _seed_answered_request(state_db)
+    evolution_db = tmp_path / "evolution.sqlite3"
+    model = _RealEvolveModel()
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=model,
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "done"
+    assert model.researcher_wakes == 1
+    assert model.forbidden_rejected is True
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        holdouts = evo.list_experiments(request_id="req-harness", stage="holdout")
+        advisories = evo.list_advisories(request_id="req-harness")
+        probations = evo.list_probations(as_of=DAY)
+    assert len(holdouts) == 1
+    assert holdouts[0].verdict == "pass"
+    assert len(advisories) == 1
+    assert advisories[0].recommended_action == "observe"
+    assert len(probations) == 1
+    assert report.evolution_summary is not None
+    assert len(report.evolution_summary.probations) == 1
+    assert report.evolution_summary.probations[0].status == "observing"
+
+    # Second run must not wake factor_researcher again.
+    runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=model,
+        temporary_replay=True,
+    )
+    assert model.researcher_wakes == 1

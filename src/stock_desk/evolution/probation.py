@@ -149,11 +149,15 @@ class ProbationTracker:
         nav_by_scope: Mapping[InvestorScope, float | None],
         price_lookup: Callable[[str, dt.date], float | None],
         duckdb_con: duckdb.DuckDBPyConnection | None = None,
+        scopes: Collection[InvestorScope] | None = None,
     ) -> list[ProbationObservation]:
         if not self._is_trading_day(as_of, duckdb_con):
             return []
+        allowed_scopes = frozenset(scopes) if scopes is not None else None
         results: list[ProbationObservation] = []
         for probation in self.store.list_probations(as_of=as_of):
+            if allowed_scopes is not None and probation.scope not in allowed_scopes:
+                continue
             with self.store.transaction():
                 status = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
                 if status == "ready_for_decision":

@@ -2,7 +2,7 @@
 
 import datetime as dt
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,6 +39,11 @@ from stock_desk.ledger.service import PaperLedger
 from stock_desk.policy.evidence import context_from_decision, facts_from_evidence
 from stock_desk.research import stock_cache
 from stock_desk.research.overnight import OvernightBrief, OvernightCollector
+from stock_desk.research.pools import (
+    quality_screen_pool,
+    yangjia_emotion_pool,
+    zuoshou_rebound_pool,
+)
 from stock_desk.roles.loader import load_roles
 from stock_desk.router.models import RouterReport
 from stock_desk.router.summary import build_report
@@ -106,6 +111,43 @@ def _evolution_workspace(path: Path | None, *, dry_run: bool):
             with EvolutionStore(path, read_only=True) as source:
                 source.con.backup(store.con)
         yield store
+
+
+def _offline_fundamentals(_ts_code: str, _day: dt.date):
+    raise ValueError("offline pool universe lookup")
+
+
+def _pool_universe_for_window(
+    con,
+    pool_name: str | None,
+    dates: Sequence[dt.date],
+    *,
+    max_universe: int = 60,
+) -> tuple[str, ...]:
+    pool_fn = {
+        "quality_screen": lambda day: quality_screen_pool(
+            con, day, top_n=10, fundamentals_fetcher=_offline_fundamentals
+        ),
+        "yangjia_emotion_pool": lambda day: yangjia_emotion_pool(con, day, top_n=10),
+        "zuoshou_rebound_pool": lambda day: zuoshou_rebound_pool(con, day, top_n=10),
+    }.get(pool_name or "")
+    if pool_fn is None:
+        return ()
+    codes: dict[str, None] = {}
+    for day in dates:
+        try:
+            frame = pool_fn(day)
+        except DuckDBError:
+            return ()
+        if "ts_code" not in frame.columns:
+            continue
+        for raw in frame["ts_code"].to_list():
+            code = str(raw or "").strip()
+            if code and code not in codes:
+                codes[code] = None
+                if len(codes) >= max_universe:
+                    return tuple(codes)
+    return tuple(codes)
 
 
 class _Run:
@@ -666,10 +708,12 @@ class _Run:
             return
 
         try:
+            selected_scopes = {bound.scope for bound in self.investors.values()}
             trackable_probations = [
                 probation
                 for probation in self.evolution_store.list_probations(as_of=self.as_of)
-                if self.evolution_store.latest_probation_status(
+                if probation.scope in selected_scopes
+                and self.evolution_store.latest_probation_status(
                     probation.probation_id, as_of=self.as_of
                 )
                 in {"observing", "flagged_degraded", "ready_for_decision"}
@@ -683,6 +727,7 @@ class _Run:
                     for code, (brief, _hits, _package_id) in assignments.items()
                 }
                 for scope, assignments in self.assigned.items()
+                if scope in selected_scopes
             }
             actions_by_scope = {
                 bound.scope: self.repository.actions(bound.scope, self.as_of, current=True)
@@ -694,6 +739,8 @@ class _Run:
                 nav_by_scope[bound.scope] = snapshots[-1].unit_nav if snapshots else None
 
             with stock_cache.connect() as con:
+                # Fail visibly into self.errors when the DuckDB calendar/price table is missing.
+                con.execute("SELECT 1 FROM stock_stk_factor_pro LIMIT 1").fetchone()
 
                 def price_lookup(ts_code: str, day: dt.date) -> float | None:
                     if day > self.as_of:
@@ -712,6 +759,7 @@ class _Run:
                     nav_by_scope=nav_by_scope,
                     price_lookup=price_lookup,
                     duckdb_con=con,
+                    scopes=selected_scopes,
                 )
         except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
             self.errors.append(f"probation: {type(exc).__name__}: {exc}")
@@ -728,6 +776,7 @@ class _Run:
                 if request.proposal is not None
                 and request.proposal.submitted_on <= self.as_of
                 and not self.evolution_store.list_experiments(request_id=request.request_id)
+                and not self.evolution_store.list_advisories(request_id=request.request_id)
             ]
         except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             self.errors.append(f"evolve: {type(exc).__name__}: {exc}")
@@ -744,21 +793,18 @@ class _Run:
                             account_id=request.account_id,
                             strategy_version=request.strategy_version,
                         )
-                        pool_codes = tuple(self.assigned.get(scope, {}))
-                        split = resolve_three_way_split(
+                        base_split = resolve_three_way_split(
                             con,
                             as_of=self.as_of,
                             window=request.window,
-                            pool_codes=pool_codes,
                         )
-                        if split is None:
+                        if base_split is None:
                             self.evolution_store.save_advisory(
                                 EvolutionAdvisory(
                                     advisory_id=evolution_id(
                                         "adv",
                                         {
                                             "request_id": request.request_id,
-                                            "as_of": self.as_of,
                                             "status": "insufficient_data",
                                         },
                                     ),
@@ -779,6 +825,16 @@ class _Run:
                             continue
 
                         role = self.roles[request.investor]
+                        pool_codes = _pool_universe_for_window(
+                            con,
+                            role.pool,
+                            base_split.all_dates,
+                        )
+                        split = (
+                            base_split.model_copy(update={"universe": pool_codes})
+                            if pool_codes
+                            else base_split
+                        )
                         session = EvolutionToolSession(
                             request=request,
                             as_of=self.as_of,
