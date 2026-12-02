@@ -1,5 +1,8 @@
 """Read-only projections for the Router model."""
 
+from heapq import nsmallest
+from operator import itemgetter
+
 REPORT_TEXT_LIMIT = 500
 LIST_ITEM_LIMIT = 180
 COMPACT_ADVISORY_LIMIT = 10
@@ -241,9 +244,11 @@ def _compact_probation(item) -> dict:
                         "reason": _clip(diff.reason, 140),
                         "factor_values": {
                             _clip(key, 60): value
-                            for key, value in sorted(diff.factor_values.items())[
-                                :COMPACT_FACTOR_VALUES_LIMIT
-                            ]
+                            for key, value in nsmallest(
+                                COMPACT_FACTOR_VALUES_LIMIT,
+                                diff.factor_values.items(),
+                                key=itemgetter(0),
+                            )
                         },
                         "horizon_days": diff.horizon_days,
                         "settled_on": diff.settled_on.isoformat() if diff.settled_on else None,
