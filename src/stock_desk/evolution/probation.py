@@ -34,13 +34,10 @@ def _load_exchange_calendar(
     db_path: str, mtime_ns: int
 ) -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
     del mtime_ns
-    try:
-        with stock_cache.connect(Path(db_path)) as con:
-            rows = con.execute(
-                "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date"
-            ).fetchall()
-    except (duckdb.Error, stock_cache.DataLayerError, OSError):
-        return frozenset(), ()
+    with stock_cache.connect(Path(db_path)) as con:
+        rows = con.execute(
+            "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date"
+        ).fetchall()
     dates: list[dt.date] = []
     for (value,) in rows:
         day = (
@@ -60,9 +57,9 @@ def _default_exchange_calendar() -> tuple[frozenset[dt.date], tuple[dt.date, ...
     path = stock_cache.DB_PATH
     try:
         stat = path.stat()
-    except OSError:
+        return _load_exchange_calendar(str(path), stat.st_mtime_ns)
+    except (duckdb.Error, stock_cache.DataLayerError, OSError):
         return frozenset(), ()
-    return _load_exchange_calendar(str(path), stat.st_mtime_ns)
 
 
 class ProbationTracker:
@@ -164,10 +161,18 @@ class ProbationTracker:
             return []
         results: list[ProbationObservation] = []
         for probation in self.store.list_probations(as_of=as_of):
-            status = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
-            if status not in {"observing", "flagged_degraded"}:
-                continue
             with self.store.transaction():
+                status = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
+                if status == "ready_for_decision":
+                    self._settle_ready_probation(
+                        probation,
+                        as_of,
+                        price_lookup=price_lookup,
+                        duckdb_con=duckdb_con,
+                    )
+                    continue
+                if status not in {"observing", "flagged_degraded"}:
+                    continue
                 results.append(
                     self._advance_probation(
                         probation,
@@ -180,6 +185,26 @@ class ProbationTracker:
                     )
                 )
         return results
+
+    def _settle_ready_probation(
+        self,
+        probation: ProbationRecord,
+        as_of: dt.date,
+        *,
+        price_lookup: Callable[[str, dt.date], float | None],
+        duckdb_con: duckdb.DuckDBPyConnection | None,
+    ) -> None:
+        prior = self.store.list_probation_observations(probation.probation_id, as_of=as_of)
+        if not prior:
+            return
+        self._settle_due(
+            probation,
+            as_of,
+            observations=prior,
+            price_lookup=price_lookup,
+            notes=[],
+            duckdb_con=duckdb_con,
+        )
 
     def _advance_probation(
         self,
@@ -196,111 +221,114 @@ class ProbationTracker:
         existing = next((item for item in prior if item.trade_date == as_of), None)
 
         notes: list[str] = []
-        experiment = self.store.get_experiment(probation.experiment_id)
-        hypothesis = self.store.get_hypothesis(probation.hypothesis_id)
-        bindings: tuple[StrategyFactorBinding, ...] = ()
-        registry = self.registry.clone()
-        if experiment is None:
-            notes.append(f"experiment {probation.experiment_id} is missing")
-        elif hypothesis is None:
-            notes.append(f"hypothesis {probation.hypothesis_id} is missing")
-        else:
-            registry, bindings = self._rebuild_registry(
-                self.registry, hypothesis.candidate_factors, experiment
-            )
-
-        actions = self._passing_actions(actions_by_scope.get(probation.scope, ()), as_of)
-        action_by_code = self._actions_by_code(actions)
-        evidence = evidence_by_scope.get(probation.scope, {})
-        sorted_symbols = sorted(evidence)
-        diffs: list[CounterfactualDiff] = []
-        evaluated_codes: list[str] = []
-        evaluated: dict[
-            str,
-            tuple[
-                tuple[FactorObservation | None, ...],
-                dict[tuple[str, str], float | None],
-                dict[str, float | None],
-            ],
-        ] = {}
-        id_counts: dict[str, int] = {}
-        for binding in bindings:
-            id_counts[binding.factor_id] = id_counts.get(binding.factor_id, 0) + 1
-        context = FactorContext(con=duckdb_con)
-        cross_sectional = self._evaluate_cross_sectional(
-            registry, bindings, context, sorted_symbols, as_of, notes
-        )
-        for code in sorted_symbols:
-            evaluated_codes.append(code)
-            dated_evidence = tuple(
-                item
-                for item in evidence.get(code, ())
-                if item.trade_date <= as_of
-                and (item.published_at is None or item.published_at <= as_of)
-            )
-            code_context = FactorContext(
-                con=duckdb_con, evidence=dated_evidence, _cache=context._cache
-            )
-            observations = self._evaluate_bindings(
-                registry, bindings, code_context, code, as_of, notes, cross_sectional
-            )
-            binding_values = {
-                (binding.factor_id, binding.factor_version): (
-                    observation.value if observation is not None else None
-                )
-                for binding, observation in zip(bindings, observations, strict=True)
-            }
-            factor_values = {
-                (
-                    f"{binding.factor_id}@{binding.factor_version}"
-                    if id_counts[binding.factor_id] > 1
-                    else binding.factor_id
-                ): (observation.value if observation is not None else None)
-                for binding, observation in zip(bindings, observations, strict=True)
-            }
-            evaluated[code] = (observations, binding_values, factor_values)
-
-        bought_by_factor = {
-            (binding.factor_id, binding.factor_version): tuple(
-                binding_vals.get((binding.factor_id, binding.factor_version))
-                for sym, (_, binding_vals, _) in evaluated.items()
-                if sym in action_by_code
-            )
-            for binding in bindings
-        }
-        unbought_by_factor = {
-            (binding.factor_id, binding.factor_version): tuple(
-                binding_vals.get((binding.factor_id, binding.factor_version))
-                for sym, (_, binding_vals, _) in evaluated.items()
-                if sym not in action_by_code
-            )
-            for binding in bindings
-        }
-        for code in sorted_symbols:
-            observations, _, factor_values = evaluated[code]
-            effect, reason = self._classify(
-                bindings,
-                observations,
-                action_by_code.get(code),
-                registry,
-                bought_by_factor,
-                unbought_by_factor,
-            )
-            baseline_action = (
-                action_by_code.get(code).action.action if code in action_by_code else "none"
-            )
-            diffs.append(
-                CounterfactualDiff(
-                    ts_code=code,
-                    baseline_action=baseline_action,
-                    candidate_effect=effect,
-                    factor_values=factor_values,
-                    reason=reason,
-                    horizon_days=self.settlement_horizon_days,
-                )
-            )
-
+        observation: ProbationObservation
         if existing is None:
+            experiment = self.store.get_experiment(probation.experiment_id)
+            hypothesis = self.store.get_hypothesis(probation.hypothesis_id)
+            bindings: tuple[StrategyFactorBinding, ...] = ()
+            registry = self.registry.clone()
+            if experiment is None:
+                notes.append(f"experiment {probation.experiment_id} is missing")
+            elif hypothesis is None:
+                notes.append(f"hypothesis {probation.hypothesis_id} is missing")
+            else:
+                registry, bindings = self._rebuild_registry(
+                    self.registry, hypothesis.candidate_factors, experiment
+                )
+
+            actions = self._passing_actions(
+                actions_by_scope.get(probation.scope, ()), as_of, probation.scope
+            )
+            action_by_code = self._actions_by_code(actions)
+            evidence = evidence_by_scope.get(probation.scope, {})
+            sorted_symbols = sorted(evidence)
+            diffs: list[CounterfactualDiff] = []
+            evaluated_codes: list[str] = []
+            evaluated: dict[
+                str,
+                tuple[
+                    tuple[FactorObservation | None, ...],
+                    dict[tuple[str, str], float | None],
+                    dict[str, float | None],
+                ],
+            ] = {}
+            id_counts: dict[str, int] = {}
+            for binding in bindings:
+                id_counts[binding.factor_id] = id_counts.get(binding.factor_id, 0) + 1
+            context = FactorContext(con=duckdb_con)
+            cross_sectional = self._evaluate_cross_sectional(
+                registry, bindings, context, sorted_symbols, as_of, notes
+            )
+            for code in sorted_symbols:
+                evaluated_codes.append(code)
+                dated_evidence = tuple(
+                    item
+                    for item in evidence.get(code, ())
+                    if item.trade_date <= as_of
+                    and (item.published_at is None or item.published_at <= as_of)
+                )
+                code_context = FactorContext(
+                    con=duckdb_con, evidence=dated_evidence, _cache=context._cache
+                )
+                observations = self._evaluate_bindings(
+                    registry, bindings, code_context, code, as_of, notes, cross_sectional
+                )
+                binding_values = {
+                    (binding.factor_id, binding.factor_version): (
+                        observation.value if observation is not None else None
+                    )
+                    for binding, observation in zip(bindings, observations, strict=True)
+                }
+                factor_values = {
+                    (
+                        f"{binding.factor_id}@{binding.factor_version}"
+                        if id_counts[binding.factor_id] > 1
+                        else binding.factor_id
+                    ): (observation.value if observation is not None else None)
+                    for binding, observation in zip(bindings, observations, strict=True)
+                }
+                evaluated[code] = (observations, binding_values, factor_values)
+
+            bought_by_factor = {
+                (binding.factor_id, binding.factor_version): tuple(
+                    binding_vals.get((binding.factor_id, binding.factor_version))
+                    for sym, (_, binding_vals, _) in evaluated.items()
+                    if sym in action_by_code
+                )
+                for binding in bindings
+            }
+            unbought_by_factor = {
+                (binding.factor_id, binding.factor_version): tuple(
+                    binding_vals.get((binding.factor_id, binding.factor_version))
+                    for sym, (_, binding_vals, _) in evaluated.items()
+                    if sym not in action_by_code
+                )
+                for binding in bindings
+            }
+            for code in sorted_symbols:
+                observations, _, factor_values = evaluated[code]
+                effect, reason = self._classify(
+                    bindings,
+                    observations,
+                    action_by_code.get(code),
+                    registry,
+                    bought_by_factor,
+                    unbought_by_factor,
+                )
+                baseline_action = (
+                    action_by_code.get(code).action.action if code in action_by_code else "none"
+                )
+                diffs.append(
+                    CounterfactualDiff(
+                        ts_code=code,
+                        baseline_action=baseline_action,
+                        candidate_effect=effect,
+                        factor_values=factor_values,
+                        reason=reason,
+                        horizon_days=self.settlement_horizon_days,
+                    )
+                )
+
             observation = ProbationObservation(
                 observation_id=evolution_id(
                     "pobs", {"probation_id": probation.probation_id, "trade_date": as_of}
@@ -312,6 +340,8 @@ class ProbationTracker:
                 baseline_nav=nav_by_scope.get(probation.scope),
                 notes=tuple(notes),
             )
+        else:
+            observation = existing
 
         all_observations = prior + (() if existing is not None else (observation,))
         self._settle_due(
@@ -387,15 +417,21 @@ class ProbationTracker:
         return registry, tuple(bindings)
 
     @staticmethod
-    def _passing_actions(actions: Sequence[ActionAudit], as_of: dt.date) -> tuple[ActionAudit, ...]:
+    def _passing_actions(
+        actions: Sequence[ActionAudit],
+        as_of: dt.date,
+        scope: InvestorScope,
+    ) -> tuple[ActionAudit, ...]:
         return tuple(
             sorted(
                 (
                     item
                     for item in actions
                     if item.check.status == "pass"
+                    and item.action.scope == scope
                     and item.action.action in {"buy", "increase"}
                     and item.action.as_of == as_of
+                    and item.recorded_at.date() <= as_of
                 ),
                 key=lambda item: item.action.action_id,
             )
@@ -712,6 +748,8 @@ class ProbationTracker:
         self, probation: ProbationRecord, as_of: dt.date, observation_count: int, is_degraded: bool
     ) -> None:
         current = self.store.latest_probation_status(probation.probation_id, as_of=as_of)
+        if current not in {"observing", "flagged_degraded"}:
+            return
         if observation_count >= probation.target_trading_days:
             target = "ready_for_decision"
             reason = "target probation trading days reached"
