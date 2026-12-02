@@ -113,21 +113,13 @@ def _evolution_workspace(path: Path | None, *, dry_run: bool):
         yield store
 
 
-def _offline_fundamentals(_ts_code: str, _day: dt.date):
-    raise ValueError("offline pool universe lookup")
-
-
 def _pool_universe_for_window(
     con,
     pool_name: str | None,
     dates: Sequence[dt.date],
-    *,
-    max_universe: int = 60,
 ) -> tuple[str, ...]:
     pool_fn = {
-        "quality_screen": lambda day: quality_screen_pool(
-            con, day, top_n=10, fundamentals_fetcher=_offline_fundamentals
-        ),
+        "quality_screen": lambda day: quality_screen_pool(con, day, top_n=10),
         "yangjia_emotion_pool": lambda day: yangjia_emotion_pool(con, day, top_n=10),
         "zuoshou_rebound_pool": lambda day: zuoshou_rebound_pool(con, day, top_n=10),
     }.get(pool_name or "")
@@ -145,8 +137,6 @@ def _pool_universe_for_window(
             code = str(raw or "").strip()
             if code and code not in codes:
                 codes[code] = None
-                if len(codes) >= max_universe:
-                    return tuple(codes)
     return tuple(codes)
 
 
@@ -775,8 +765,12 @@ class _Run:
                 for request in self.store.requests(bound.definition, self.as_of)
                 if request.proposal is not None
                 and request.proposal.submitted_on <= self.as_of
-                and not self.evolution_store.list_experiments(request_id=request.request_id)
-                and not self.evolution_store.list_advisories(request_id=request.request_id)
+                and not self.evolution_store.list_experiments(
+                    request_id=request.request_id, as_of=self.as_of
+                )
+                and not self.evolution_store.list_advisories(
+                    request_id=request.request_id, as_of=self.as_of
+                )
             ]
         except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
             self.errors.append(f"evolve: {type(exc).__name__}: {exc}")
@@ -806,6 +800,7 @@ class _Run:
                                         {
                                             "request_id": request.request_id,
                                             "status": "insufficient_data",
+                                            "created_on": self.as_of,
                                         },
                                     ),
                                     request_id=request.request_id,

@@ -98,13 +98,17 @@ class EvolutionToolSession:
         )
 
     def experiments(self) -> tuple[EvolutionExperiment, ...]:
-        return self.evolution_store.list_experiments(request_id=self.request.request_id)
+        return self.evolution_store.list_experiments(
+            request_id=self.request.request_id, as_of=self.as_of
+        )
 
     def terminal(self) -> bool:
         return bool(
-            self.evolution_store.list_advisories(request_id=self.request.request_id)
+            self.evolution_store.list_advisories(
+                request_id=self.request.request_id, as_of=self.as_of
+            )
             or self.evolution_store.list_experiments(
-                request_id=self.request.request_id, stage="holdout"
+                request_id=self.request.request_id, stage="holdout", as_of=self.as_of
             )
         )
 
@@ -266,7 +270,7 @@ def evolution_tools(session: EvolutionToolSession):
     ) -> dict[str, Any]:
         session.ensure_open()
         prior = session.evolution_store.list_experiments(
-            request_id=session.request.request_id, stage="explore"
+            request_id=session.request.request_id, stage="explore", as_of=session.as_of
         )
         if len(prior) >= session.max_experiments:
             raise ValueError("max_experiments budget exceeded")
@@ -560,7 +564,12 @@ def evolution_tools(session: EvolutionToolSession):
         )
         advisory = EvolutionAdvisory(
             advisory_id=evolution_id(
-                "adv", {"request_id": session.request.request_id, "reject": True}
+                "adv",
+                {
+                    "request_id": session.request.request_id,
+                    "reject": True,
+                    "created_on": session.as_of,
+                },
             ),
             request_id=session.request.request_id,
             hypothesis_id=hypothesis[0].hypothesis_id if hypothesis else None,

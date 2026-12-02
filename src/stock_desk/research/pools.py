@@ -508,7 +508,6 @@ def quality_screen_pool(
             WHERE f.trade_date = ?
               AND f.vol > 0
               AND f.ts_code NOT LIKE '%.BJ'
-              AND (b.list_status IS NULL OR b.list_status = 'L')
               AND (
                   b.name IS NULL
                   OR (
@@ -868,7 +867,6 @@ def yangjia_emotion_pool(
           AND f.vol > 0
           AND f.amount >= ?
           AND f.ts_code NOT LIKE '%.BJ'
-          AND (b.list_status IS NULL OR b.list_status = 'L')
           AND (
               b.name IS NULL
               OR (
@@ -1136,7 +1134,6 @@ def zuoshou_rebound_pool(
           AND f.ts_code IN ({ph_codes})
           AND f.vol > 0
           AND f.ts_code NOT LIKE '%.BJ'
-          AND (b.list_status IS NULL OR b.list_status = 'L')
           AND (
               b.name IS NULL
               OR (

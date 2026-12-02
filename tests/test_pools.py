@@ -644,6 +644,26 @@ def test_zuoshou_rebound_pool_captures_multiday_engulfing_rebound():
     assert pools.zuoshou_rebound_pool(con_ebb, DAY, top_n=10).height == 0
 
 
+def test_historical_pools_ignore_current_list_status_change(monkeypatch):
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    con_q = _create_market_db()
+    _seed_quality_db(con_q)
+    before_q = pools.quality_screen_pool(con_q, DAY, top_n=10)["ts_code"].to_list()
+    con_q.execute("UPDATE stock_basic SET list_status = 'D' WHERE ts_code = '600519.SH'")
+    after_q = pools.quality_screen_pool(con_q, DAY, top_n=10)["ts_code"].to_list()
+    assert after_q == before_q
+
+    con_e = _create_market_db()
+    _seed_emotion_and_rebound_db(con_e, ebb=False)
+    before_y = pools.yangjia_emotion_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
+    before_z = pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
+    con_e.execute(
+        "UPDATE stock_basic SET list_status = 'D' WHERE ts_code IN ('600410.SH', '002242.SZ')"
+    )
+    assert pools.yangjia_emotion_pool(con_e, DAY, top_n=10)["ts_code"].to_list() == before_y
+    assert pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list() == before_z
+
+
 def test_yangjia_and_zuoshou_policies_enforce_gates():
     yj_scope = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
     yj_policy = get_policy(yj_scope)

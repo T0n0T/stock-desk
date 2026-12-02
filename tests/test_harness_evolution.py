@@ -1406,3 +1406,95 @@ def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
         temporary_replay=True,
     )
     assert model.researcher_wakes == 1
+
+
+def test_harness_evolve_historical_replay_ignores_future_advisory(tmp_path, monkeypatch):
+    compiled = _stub_harness_graphs(monkeypatch)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    state_db = tmp_path / "state.sqlite3"
+    definition, _req = _seed_answered_request(state_db, request_id="req-replay")
+    evolution_db = tmp_path / "evolution.sqlite3"
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    future_day = DAY + dt.timedelta(days=2)
+    with EvolutionStore(evolution_db) as evo:
+        evo.save_advisory(
+            EvolutionAdvisory(
+                advisory_id="adv-future-reject",
+                request_id="req-replay",
+                scope=scope,
+                created_on=future_day,
+                style_fit_note="未来日期拒绝记录",
+                attempt_stats=AttemptStats(total_experiments=0, val_passed=0, holdout_passed=0),
+                recommended_action="reject",
+                summary="未来日期才写入的拒绝建议",
+            )
+        )
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.errors == ()
+    assert any(item["role"] == "factor_researcher" for item in compiled)
+
+
+def test_harness_evolve_pool_union_scans_full_window_without_early_cutoff(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+
+    captured_sessions = []
+    orig_session = runner.EvolutionToolSession
+
+    def capture_session(*args, **kwargs):
+        sess = orig_session(*args, **kwargs)
+        captured_sessions.append(sess)
+        return sess
+
+    monkeypatch.setattr(runner, "EvolutionToolSession", capture_session)
+
+    call_idx = {"n": 0}
+
+    def fake_quality_pool(con, day, top_n=10):
+        idx = call_idx["n"]
+        call_idx["n"] += 1
+        if idx < 7:
+            codes = [f"{idx * 10 + j:06d}.SZ" for j in range(10)]
+        elif idx == 89:
+            codes = ["999999.SH"]
+        else:
+            codes = []
+        return pl.DataFrame({"ts_code": codes}, schema={"ts_code": pl.Utf8})
+
+    monkeypatch.setattr(runner, "quality_screen_pool", fake_quality_pool)
+
+    state_db = tmp_path / "state.sqlite3"
+    _seed_answered_request(state_db)
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert len(captured_sessions) == 1
+    universe = captured_sessions[0].split.universe
+    assert len(universe) == 71
+    assert "999999.SH" in universe
+    assert call_idx["n"] == 90
