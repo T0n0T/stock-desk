@@ -1442,6 +1442,8 @@ def test_default_calendar_fixture_skips_holiday_and_retries_transient_errors(
 
 
 def test_concurrent_close_inside_write_transaction_cannot_be_reopened(tmp_path):
+    from contextlib import contextmanager
+
     db = tmp_path / "evo.sqlite3"
     binding = StrategyFactorBinding(
         factor_id="bias_6", role="context_filter", interpretation="filter"
@@ -1451,23 +1453,28 @@ def test_concurrent_close_inside_write_transaction_cannot_be_reopened(tmp_path):
         probation = _setup(tracker_store, target_days=1, bindings=(binding,))
         tracker = _tracker(tracker_store)
 
-        # Simulate a reviewer committing `closed` right before tracker's write transaction starts.
-        real_list = tracker_store.list_probations
+        # Simulate a reviewer committing `closed` immediately before tracker's BEGIN IMMEDIATE.
+        real_transaction = tracker_store.transaction
+        closed = False
 
-        def _list_then_close(*args, **kwargs):
-            items = real_list(*args, **kwargs)
-            reviewer_store.save_probation_event(
-                ProbationStatusEvent(
-                    event_id="pev_concurrent_close",
-                    probation_id=probation.probation_id,
-                    event_date=day1,
-                    status="closed",
-                    reason="reviewer rejected",
+        @contextmanager
+        def _close_before_transaction(*args, **kwargs):
+            nonlocal closed
+            if not closed:
+                closed = True
+                reviewer_store.save_probation_event(
+                    ProbationStatusEvent(
+                        event_id="pev_concurrent_close",
+                        probation_id=probation.probation_id,
+                        event_date=day1,
+                        status="closed",
+                        reason="reviewer rejected",
+                    )
                 )
-            )
-            return items
+            with real_transaction(*args, **kwargs):
+                yield
 
-        tracker_store.list_probations = _list_then_close  # type: ignore[method-assign]
+        tracker_store.transaction = _close_before_transaction  # type: ignore[method-assign]
         result = tracker.advance_day(
             day1,
             evidence_by_scope={probation.scope: {CODE: _evidence(day1, bias_6=12.0)}},
