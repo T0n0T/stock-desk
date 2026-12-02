@@ -26,6 +26,9 @@ from stock_desk.contracts import (
     JobStatus,
     RunReport,
 )
+from stock_desk.evolution.models import AttemptStats, EvolutionAdvisory, evolution_id
+from stock_desk.evolution.probation import ProbationTracker
+from stock_desk.evolution.splits import resolve_three_way_split
 from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors.builtin import DEFAULT_REGISTRY
 from stock_desk.factors.models import FactorBundle, FactorCitation, FactorContext
@@ -34,12 +37,14 @@ from stock_desk.harness.model import resolve_model
 from stock_desk.investor.models import InvestorScope, PlanStatusUpdate, PolicyContext, ResearchEvent
 from stock_desk.ledger.service import PaperLedger
 from stock_desk.policy.evidence import context_from_decision, facts_from_evidence
+from stock_desk.research import stock_cache
 from stock_desk.research.overnight import OvernightBrief, OvernightCollector
 from stock_desk.roles.loader import load_roles
 from stock_desk.router.models import RouterReport
 from stock_desk.router.summary import build_report
 from stock_desk.store.repository import InvestorRepository
 from stock_desk.store.sqlite import DEFAULT_DB, StateStore
+from stock_desk.tools.evolution_tools import EvolutionToolSession, evolution_tools
 from stock_desk.tools.investor_tools import InvestorTools, investor_tools
 from stock_desk.tools.research_tools import ResearchData, research_tools
 from stock_desk.tools.router_tools import router_tools
@@ -656,6 +661,152 @@ class _Run:
             if any(self.investors[name].state().pending_requests for name in pending):
                 self.errors.append("review: pending requests remain unanswered")
 
+    def advance_probations(self):
+        if self.evolution_store is None:
+            return
+
+        try:
+            trackable_probations = [
+                probation
+                for probation in self.evolution_store.list_probations(as_of=self.as_of)
+                if self.evolution_store.latest_probation_status(
+                    probation.probation_id, as_of=self.as_of
+                )
+                in {"observing", "flagged_degraded", "ready_for_decision"}
+            ]
+            if not trackable_probations:
+                return
+
+            evidence_by_scope = {
+                scope: {
+                    code: brief.db_evidence
+                    for code, (brief, _hits, _package_id) in assignments.items()
+                }
+                for scope, assignments in self.assigned.items()
+            }
+            actions_by_scope = {
+                bound.scope: self.repository.actions(bound.scope, self.as_of, current=True)
+                for bound in self.investors.values()
+            }
+            nav_by_scope = {}
+            for bound in self.investors.values():
+                snapshots = self.store.snapshots(bound.definition, self.as_of)
+                nav_by_scope[bound.scope] = snapshots[-1].unit_nav if snapshots else None
+
+            with stock_cache.connect() as con:
+
+                def price_lookup(ts_code: str, day: dt.date) -> float | None:
+                    if day > self.as_of:
+                        return None
+                    row = con.execute(
+                        "SELECT close_qfq FROM stock_stk_factor_pro "
+                        "WHERE ts_code = ? AND trade_date = ? AND close_qfq IS NOT NULL LIMIT 1",
+                        [ts_code, day],
+                    ).fetchone()
+                    return float(row[0]) if row else None
+
+                ProbationTracker(self.evolution_store).advance_day(
+                    self.as_of,
+                    evidence_by_scope=evidence_by_scope,
+                    actions_by_scope=actions_by_scope,
+                    nav_by_scope=nav_by_scope,
+                    price_lookup=price_lookup,
+                    duckdb_con=con,
+                )
+        except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
+            self.errors.append(f"probation: {type(exc).__name__}: {exc}")
+
+    def evolve(self):
+        if self.evolution_store is None:
+            return
+
+        try:
+            requests = [
+                request
+                for bound in self.investors.values()
+                for request in self.store.requests(bound.definition, self.as_of)
+                if request.proposal is not None
+                and request.proposal.submitted_on <= self.as_of
+                and not self.evolution_store.list_experiments(request_id=request.request_id)
+            ]
+        except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+            self.errors.append(f"evolve: {type(exc).__name__}: {exc}")
+            return
+        if not requests:
+            return
+
+        try:
+            with stock_cache.connect() as con:
+                for request in requests:
+                    try:
+                        scope = InvestorScope(
+                            investor=request.investor,
+                            account_id=request.account_id,
+                            strategy_version=request.strategy_version,
+                        )
+                        pool_codes = tuple(self.assigned.get(scope, {}))
+                        split = resolve_three_way_split(
+                            con,
+                            as_of=self.as_of,
+                            window=request.window,
+                            pool_codes=pool_codes,
+                        )
+                        if split is None:
+                            self.evolution_store.save_advisory(
+                                EvolutionAdvisory(
+                                    advisory_id=evolution_id(
+                                        "adv",
+                                        {
+                                            "request_id": request.request_id,
+                                            "as_of": self.as_of,
+                                            "status": "insufficient_data",
+                                        },
+                                    ),
+                                    request_id=request.request_id,
+                                    scope=scope,
+                                    created_on=self.as_of,
+                                    style_fit_note="因可用交易日不足，暂不能评估提案与投资风格的匹配度。",
+                                    attempt_stats=AttemptStats(
+                                        total_experiments=0, val_passed=0, holdout_passed=0
+                                    ),
+                                    recommended_action="defer",
+                                    summary=(
+                                        "insufficient_data: 可用交易日不足以建立非重叠的 "
+                                        "Train / Val / Locked Holdout 样本。"
+                                    ),
+                                )
+                            )
+                            continue
+
+                        role = self.roles[request.investor]
+                        session = EvolutionToolSession(
+                            request=request,
+                            as_of=self.as_of,
+                            split=split,
+                            evolution_store=self.evolution_store,
+                            duckdb_con=con,
+                            current_factors=role.factors,
+                        )
+                        researcher = self.child(
+                            "factor_researcher",
+                            evolution_tools(session),
+                            f"复盘请求 {request.request_id} 的 Train / Val / Locked Holdout "
+                            "切分已由宿主锁定。请按角色流程审阅提案，在受控预算内探索；"
+                            "不可把 Holdout 信息用于迭代，也不可激活或修改活动策略。",
+                        )
+                        self.phase(
+                            "evolve",
+                            f"为已回答的复盘请求 {request.request_id} 调用因子研究员，"
+                            "仅追加假设、实验和建议。",
+                            [researcher],
+                        )
+                    except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
+                        self.errors.append(
+                            f"evolve {request.request_id}: {type(exc).__name__}: {exc}"
+                        )
+        except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
+            self.errors.append(f"evolve: {type(exc).__name__}: {exc}")
+
 
 def run_harness(
     as_of: dt.date,
@@ -765,7 +916,9 @@ def run_harness(
                 report = run.report()
                 with store.transaction():
                     settle_paper(PaperLedger(store), report)
+            run.advance_probations()
         run.review()
+        run.evolve()
         summary = run.phase(
             "summary",
             "读取 report_summary 并概括已记录的判断、审计、净值和复盘状态。",
