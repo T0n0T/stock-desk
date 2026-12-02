@@ -6,6 +6,7 @@ import datetime as dt
 import json
 from pathlib import Path
 from shlex import split
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,7 +35,12 @@ from stock_desk.router.models import PerformanceWindow, RouterReport
 from stock_desk.router.summary import build_report, builtin_definitions
 from stock_desk.store.sqlite import StateStore
 from stock_desk.tools.investor_tools import InvestorTools, investor_tools
-from stock_desk.tools.router_tools import compact_report
+from stock_desk.tools.router_tools import (
+    COMPACT_COUNTERFACTUAL_DAYS,
+    COMPACT_DIFFS_PER_DAY,
+    COMPACT_PROBATION_LIMIT,
+    compact_report,
+)
 
 DAY = dt.date(2026, 12, 1)
 START = dt.date(2026, 11, 20)
@@ -282,9 +288,15 @@ def test_router_tiers_probations_and_filters_future_data(tmp_path):
     assert compare["baseline_nav_change"] == pytest.approx(0.05)
     assert compare["style_fit_note"] == "价投短期逆风提醒"
     assert "stock-desk evolution decide exp-ready" in compare["decide_command"]
-    assert "--action" in compare["decide_command"]
+    assert "'--action'" not in compare["decide_command"]
+    assert "--action '<approve|reject|defer>'" in compare["decide_command"]
+    assert "--reviewer '<reviewer>'" in compare["decide_command"]
+    assert "--rationale '<rationale>'" in compare["decide_command"]
     command = split(compare["decide_command"])
     assert command[command.index("--evolution-db") + 1] == str(evolution_db)
+    assert command[command.index("--action") + 1] == "<approve|reject|defer>"
+    assert command[command.index("--reviewer") + 1] == "<reviewer>"
+    assert command[command.index("--rationale") + 1] == "<rationale>"
     daily = compare["counterfactual_details"]
     assert [item["trade_date"] for item in daily] == [str(START), str(DAY)]
     assert daily[0]["counterfactual_diffs"][0]["settled_on"] == str(DAY)
@@ -488,28 +500,157 @@ def test_run_harness_cli_parses_optional_evolution_db(tmp_path, monkeypatch, wit
     assert not path.exists()
 
 
-def test_run_harness_cli_reports_when_runner_cannot_use_evolution_db(tmp_path, monkeypatch, capsys):
-    def legacy_runner(*_):
-        pytest.fail("runner without evolution support should never start")
+def test_run_harness_cli_real_runner_with_evolution_db_dry_run(tmp_path, monkeypatch, capsys):
+    class _StubGraph:
+        def invoke(self, _payload, **_kwargs):
+            return {"messages": [SimpleNamespace(text="evolution router summary")]}
 
-    monkeypatch.setattr(runner, "run_harness", legacy_runner)
+    monkeypatch.setattr(runner, "resolve_model", lambda _model=None: object())
+    monkeypatch.setattr(runner, "compile_role", lambda *_args, **_kwargs: _StubGraph())
+    monkeypatch.setattr(
+        runner,
+        "ResearchData",
+        lambda as_of, _top_n=10: SimpleNamespace(as_of=as_of),
+    )
     state = tmp_path / "state.sqlite3"
     evolution = tmp_path / "evolution.sqlite3"
-    assert (
-        cli_main(
-            [
-                "run-harness",
-                "--date",
-                str(DAY),
-                "--state-db",
-                str(state),
-                "--evolution-db",
-                str(evolution),
-                "--dry-run",
-            ]
-        )
-        == 1
+    with EvolutionStore(evolution) as evo:
+        _candidate(evo, "ready", status="ready_for_decision")
+    before_mtime = evolution.stat().st_mtime_ns
+
+    rc = cli_main(
+        [
+            "run-harness",
+            "--date",
+            str(DAY),
+            "--mode",
+            "review",
+            "--investor",
+            "buffett",
+            "--state-db",
+            str(state),
+            "--evolution-db",
+            str(evolution),
+            "--dry-run",
+            "--format",
+            "json",
+        ]
     )
-    assert "--evolution-db" in capsys.readouterr().err
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["evolution_summary"]["probations"][0]["probation_id"] == "prob-ready"
     assert not state.exists()
-    assert not evolution.exists()
+    assert evolution.stat().st_mtime_ns == before_mtime
+
+
+def test_compact_report_bounds_large_evolution_histories(tmp_path):
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db) as evo:
+        ready = _candidate(evo, "ready-big", status="ready_for_decision", target_days=20)
+        for offset in range(12):
+            day = START + dt.timedelta(days=offset)
+            diffs = tuple(
+                CounterfactualDiff(
+                    ts_code=f"0000{idx:02d}.SZ",
+                    baseline_action="buy",
+                    candidate_effect="would_block",
+                    reason="x" * 300,
+                    factor_values={CANDIDATE: 80.0 + idx},
+                )
+                for idx in range(10)
+            )
+            evo.save_probation_observation(
+                ProbationObservation(
+                    observation_id=f"obs-{offset}",
+                    probation_id=ready.probation_id,
+                    trade_date=day,
+                    baseline_nav=1.0 + offset * 0.01,
+                    evaluated_codes=tuple(d.ts_code for d in diffs),
+                    counterfactual_diffs=diffs,
+                    notes=tuple(f"note-{i}" for i in range(6)),
+                )
+            )
+        for idx in range(14):
+            _candidate(evo, f"obs-{idx}", status="observing")
+
+    with (
+        StateStore(tmp_path / "state.sqlite3") as state,
+        EvolutionStore(evolution_db, read_only=True) as evo,
+    ):
+        report = build_report(
+            _run(), builtin_definitions(), state, persist=False, evolution_store=evo
+        )
+
+    assert len(report.evolution_summary.probations) == 15
+    compact = compact_report(report)["evolution"]
+    assert len(compact["probations"]) == COMPACT_PROBATION_LIMIT
+    first = compact["probations"][0]
+    assert first["probation_id"] == "prob-ready-big"
+    assert len(first["counterfactual_details"]) == COMPACT_COUNTERFACTUAL_DAYS
+    assert first["counterfactual_details"][-1]["trade_date"] == str(START + dt.timedelta(days=11))
+    assert len(first["counterfactual_details"][0]["counterfactual_diffs"]) == COMPACT_DIFFS_PER_DAY
+    assert len(first["counterfactual_details"][0]["counterfactual_diffs"][0]["reason"]) <= 140
+
+
+def test_evolution_list_attributes_attempts_per_hypothesis(tmp_path, capsys):
+    path = tmp_path / "evolution.sqlite3"
+    scope = _scope()
+    with EvolutionStore(path) as evo:
+        for key, val_passed, total in (("h1", 1, 3), ("h2", 2, 5)):
+            hyp = evo.save_hypothesis(
+                EvolutionHypothesis(
+                    hypothesis_id=f"hyp-{key}",
+                    request_id="req-shared",
+                    scope=scope,
+                    created_on=START,
+                    kind="factor_screen",
+                    summary=f"hypothesis {key}",
+                    rationale="test",
+                    source_window=PerformanceWindow(
+                        start_date=dt.date(2026, 11, 2),
+                        end_date=dt.date(2026, 11, 19),
+                        intervals=1,
+                        total_return=-0.04,
+                        source_refs=("nav:1", "nav:2"),
+                    ),
+                )
+            )
+            exp = evo.save_experiment(
+                EvolutionExperiment(
+                    experiment_id=f"exp-{key}",
+                    hypothesis_id=hyp.hypothesis_id,
+                    request_id="req-shared",
+                    scope=scope,
+                    evaluated_on=START,
+                    train_start=dt.date(2026, 8, 1),
+                    train_end=dt.date(2026, 10, 1),
+                    oos_start=dt.date(2026, 10, 2),
+                    oos_end=dt.date(2026, 11, 19),
+                    stage="holdout",
+                    verdict="pass",
+                    summary="eval",
+                )
+            )
+            evo.save_advisory(
+                EvolutionAdvisory(
+                    advisory_id=f"adv-{key}",
+                    request_id="req-shared",
+                    hypothesis_id=hyp.hypothesis_id,
+                    experiment_id=exp.experiment_id,
+                    scope=scope,
+                    created_on=START,
+                    style_fit_note="note",
+                    attempt_stats=AttemptStats(
+                        total_experiments=total, val_passed=val_passed, holdout_passed=1
+                    ),
+                    recommended_action="observe",
+                    summary=f"summary {key}",
+                )
+            )
+
+    assert cli_main(["evolution", "--evolution-db", str(path), "list"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    exp_h1 = next(line for line in lines if "exp-h1" in line)
+    exp_h2 = next(line for line in lines if "exp-h2" in line)
+    assert "attempts=1/3" in exp_h1
+    assert "attempts=2/5" in exp_h2

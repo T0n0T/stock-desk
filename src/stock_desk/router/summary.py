@@ -15,6 +15,7 @@ from stock_desk.policy.evidence import context_from_run
 from stock_desk.policy.rules import canonical_hash, evaluate_research, get_policy
 from stock_desk.router.health import evaluate_health
 from stock_desk.router.models import (
+    CounterfactualDayDigest,
     DailyPlan,
     EvolutionAdvisoryDigest,
     EvolutionReportSummary,
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
 
 
 _RECENT_ADVISORY_LIMIT = 10
+_PROBATION_PRIORITY = {"flagged_degraded": 0, "ready_for_decision": 1, "observing": 2}
 
 
 def builtin_definitions() -> list[InvestorDefinition]:
@@ -266,6 +268,7 @@ def _evolution_summary(
             item = _probation_report(store, probation, advisory, as_of)
             if item is not None:
                 probations.append(item)
+    probations.sort(key=lambda item: _PROBATION_PRIORITY[item.status])
     return EvolutionReportSummary(recent_advisories=tuple(recent), probations=tuple(probations))
 
 
@@ -309,14 +312,14 @@ def _probation_report(
             if len(navs) >= 2 and navs[0] > 0
             else None,
             "counterfactual_details": tuple(
-                observation.model_dump(mode="json", exclude={"schema_version"})
+                CounterfactualDayDigest.from_observation(observation)
                 for observation in observations
             ),
             "style_fit_note": style_fit_note,
             "decide_command": (
                 f"stock-desk evolution decide {quote(probation.experiment_id)} "
                 f"--evolution-db {quote(str(store.path))} "
-                "--action 'approve|reject|defer' --reviewer REVIEWER --rationale RATIONALE"
+                "--action '<approve|reject|defer>' --reviewer '<reviewer>' --rationale '<rationale>'"
             ),
         }
     return ProbationReportItem(

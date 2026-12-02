@@ -2,6 +2,13 @@
 
 REPORT_TEXT_LIMIT = 500
 LIST_ITEM_LIMIT = 180
+COMPACT_ADVISORY_LIMIT = 10
+COMPACT_PROBATION_LIMIT = 10
+COMPACT_COUNTERFACTUAL_DAYS = 5
+COMPACT_DIFFS_PER_DAY = 6
+COMPACT_EXPLANATIONS_LIMIT = 4
+COMPACT_METRICS_LIMIT = 4
+COMPACT_NOTES_LIMIT = 3
 
 
 def _clip(value, limit=LIST_ITEM_LIMIT):
@@ -166,22 +173,84 @@ def compact_report(report):
         summary = report.evolution_summary
         result["evolution"] = {
             "recent_advisories": [
-                {
-                    **advisory.model_dump(mode="json", exclude={"schema_version"}),
-                    "summary": _clip(advisory.summary, REPORT_TEXT_LIMIT),
-                    "style_fit_note": _clip(advisory.style_fit_note),
-                }
-                for advisory in summary.recent_advisories
+                _compact_advisory(advisory)
+                for advisory in summary.recent_advisories[:COMPACT_ADVISORY_LIMIT]
             ],
             "probations": [
-                {
-                    **item.model_dump(mode="json", exclude={"schema_version"}),
-                    "progress": item.progress,
-                }
-                for item in summary.probations
+                _compact_probation(item) for item in summary.probations[:COMPACT_PROBATION_LIMIT]
             ],
         }
     return result
+
+
+def _compact_advisory(advisory) -> dict:
+    return {
+        "advisory_id": advisory.advisory_id,
+        "request_id": advisory.request_id,
+        "investor": advisory.investor,
+        "account_id": advisory.account_id,
+        "strategy_version": advisory.strategy_version,
+        "created_on": advisory.created_on.isoformat(),
+        "experiment_id": advisory.experiment_id,
+        "attempt_stats": advisory.attempt_stats.model_dump(mode="json", exclude={"schema_version"}),
+        "factor_explanations": [
+            {
+                "factor_id": factor.factor_id,
+                "factor_version": factor.factor_version,
+                "economic_rationale": _clip(factor.economic_rationale),
+                "suitable_regime": _clip(factor.suitable_regime),
+                "invalidation_conditions": [
+                    _clip(cond, 120) for cond in factor.invalidation_conditions[:3]
+                ],
+            }
+            for factor in advisory.factor_explanations[:COMPACT_EXPLANATIONS_LIMIT]
+        ],
+        "holdout_verdict": advisory.holdout_verdict,
+        "holdout_metrics": [
+            metric.model_dump(mode="json", exclude={"schema_version"})
+            for metric in advisory.holdout_metrics[:COMPACT_METRICS_LIMIT]
+        ],
+        "recommended_action": advisory.recommended_action,
+        "style_fit_note": _clip(advisory.style_fit_note),
+        "summary": _clip(advisory.summary, REPORT_TEXT_LIMIT),
+    }
+
+
+def _compact_probation(item) -> dict:
+    payload = {
+        **item.model_dump(mode="json", exclude={"schema_version", "counterfactual_details"}),
+        "progress": item.progress,
+    }
+    if item.status != "observing":
+        if item.style_fit_note is not None:
+            payload["style_fit_note"] = _clip(item.style_fit_note)
+        recent_days = item.counterfactual_details[-COMPACT_COUNTERFACTUAL_DAYS:]
+        payload["counterfactual_details"] = [
+            {
+                "observation_id": day.observation_id,
+                "probation_id": day.probation_id,
+                "trade_date": day.trade_date.isoformat(),
+                "baseline_nav": day.baseline_nav,
+                "evaluated_codes": list(day.evaluated_codes[:COMPACT_DIFFS_PER_DAY]),
+                "counterfactual_diffs": [
+                    {
+                        "ts_code": diff.ts_code,
+                        "baseline_action": diff.baseline_action,
+                        "candidate_effect": diff.candidate_effect,
+                        "reason": _clip(diff.reason, 140),
+                        "factor_values": dict(diff.factor_values),
+                        "horizon_days": diff.horizon_days,
+                        "settled_on": diff.settled_on.isoformat() if diff.settled_on else None,
+                        "realized_return_delta": diff.realized_return_delta,
+                    }
+                    for diff in day.counterfactual_diffs[:COMPACT_DIFFS_PER_DAY]
+                ],
+                "settled_return_delta": day.settled_return_delta,
+                "notes": [_clip(note, 140) for note in day.notes[:COMPACT_NOTES_LIMIT]],
+            }
+            for day in recent_days
+        ]
+    return payload
 
 
 def router_tools(report):

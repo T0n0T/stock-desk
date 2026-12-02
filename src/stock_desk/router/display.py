@@ -175,24 +175,24 @@ def _evolution(summary: EvolutionReportSummary) -> list[str]:
         stats = advisory.attempt_stats
         lines.append(
             f"- `{advisory.request_id}` {advisory.investor}@{advisory.strategy_version} "
-            f"/ Val 通过 {stats['val_passed']}/{stats['total_experiments']} 次总尝试 "
+            f"/ Val 通过 {stats.val_passed}/{stats.total_experiments} 次总尝试 "
             f"/ Holdout {advisory.holdout_verdict or '暂无'} "
             f"/ 建议 `{advisory.recommended_action}`：{advisory.summary}"
         )
         lines.append(f"  - 风格适配：{advisory.style_fit_note}")
         for factor in advisory.factor_explanations:
-            invalidations = "、".join(factor["invalidation_conditions"])
+            invalidations = "、".join(factor.invalidation_conditions)
             lines.append(
-                f"  - `{factor['factor_id']}@{factor['factor_version']}` "
-                f"{factor['economic_rationale']}。适用环境：{factor['suitable_regime']}。"
+                f"  - `{factor.factor_id}@{factor.factor_version}` "
+                f"{factor.economic_rationale}。适用环境：{factor.suitable_regime}。"
                 f"失效条件：{invalidations}"
             )
         for metric in advisory.holdout_metrics:
-            for horizon in metric["horizons"]:
+            for horizon in metric.horizons:
                 lines.append(
-                    f"  - Holdout `{metric['factor_id']}@{metric['factor_version']}` "
-                    f"{horizon['horizon_days']} 日，样本日期 {horizon['sample_dates']}，"
-                    f"RankIC {horizon['out_of_sample_ic']}，ICIR {horizon['icir']}"
+                    f"  - Holdout `{metric.factor_id}@{metric.factor_version}` "
+                    f"{horizon.horizon_days} 日，样本日期 {horizon.sample_dates}，"
+                    f"RankIC {horizon.out_of_sample_ic}，ICIR {horizon.icir}"
                 )
     for item in summary.probations:
         lines.append(
@@ -207,22 +207,22 @@ def _evolution(summary: EvolutionReportSummary) -> list[str]:
         if item.style_fit_note:
             lines.append(f"  - 风格适配：{item.style_fit_note}")
         for day in item.counterfactual_details:
-            lines.append(
-                f"  - {day['trade_date']} 候选反事实 / 原方案单位净值 {day['baseline_nav']}"
-            )
-            for diff in day["counterfactual_diffs"]:
-                values = ", ".join(f"{key}={value}" for key, value in diff["factor_values"].items())
-                settled = _signed_return(diff["realized_return_delta"])
+            lines.append(f"  - {day.trade_date} 候选反事实 / 原方案单位净值 {day.baseline_nav}")
+            for diff in day.counterfactual_diffs:
+                values = ", ".join(f"{key}={value}" for key, value in diff.factor_values.items())
+                settled = _signed_return(diff.realized_return_delta)
                 lines.append(
-                    f"    - {diff['ts_code']} `{diff['baseline_action']}` → "
-                    f"`{diff['candidate_effect']}`。{diff['reason']}。"
-                    f"因子值 {values or '暂无'}，{diff['horizon_days']} 日收益差 {settled}"
-                    + (f"（{diff['settled_on']} 结算）" if diff["settled_on"] else "")
+                    f"    - {diff.ts_code} `{diff.baseline_action}` → "
+                    f"`{diff.candidate_effect}`。{diff.reason}。"
+                    f"因子值 {values or '暂无'}，{diff.horizon_days} 日收益差 {settled}"
+                    + (f"（{diff.settled_on} 结算）" if diff.settled_on else "")
                 )
-            lines.extend(f"    - {note}" for note in day["notes"])
+            lines.extend(f"    - {note}" for note in day.notes)
         if item.decide_command:
             lines.append(f"  - 独立审阅命令：`{item.decide_command}`")
-            lines.append("    - 选择一个 `--action`。批准时另填 `--new-strategy-version`。")
+            lines.append(
+                "    - 替换 `<approve|reject|defer>`、`<reviewer>` 与 `<rationale>`；批准时另填 `--new-strategy-version`。"
+            )
     lines.append("")
     return lines
 

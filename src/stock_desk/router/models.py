@@ -5,13 +5,17 @@ from __future__ import annotations
 from datetime import date as Date
 from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import ConfigDict, Field, JsonValue, model_serializer, model_validator
+from pydantic import ConfigDict, Field, model_serializer, model_validator
 
 from stock_desk.contracts import Decision, Frozen, RunReport
 from stock_desk.investor.models import ActionAudit, ActionCheck, ResearchEvent
 
 if TYPE_CHECKING:
-    from stock_desk.evolution.models import EvolutionAdvisory, EvolutionExperiment
+    from stock_desk.evolution.models import (
+        EvolutionAdvisory,
+        EvolutionExperiment,
+        ProbationObservation,
+    )
 
 Text = Annotated[str, Field(min_length=1)]
 Number = Annotated[float, Field(allow_inf_nan=False)]
@@ -156,6 +160,86 @@ class InvestorReport(RouterModel):
     checker_unavailable: str | None = None
 
 
+class EvolutionAttemptDigest(RouterModel):
+    total_experiments: int = Field(ge=0)
+    val_passed: int = Field(ge=0)
+    holdout_passed: int = Field(ge=0)
+
+
+class FactorExplanationDigest(RouterModel):
+    factor_id: Text
+    factor_version: Text = "1"
+    economic_rationale: Text
+    suitable_regime: Text
+    invalidation_conditions: tuple[Text, ...] = Field(min_length=1)
+
+
+class HoldoutHorizonDigest(RouterModel):
+    horizon_days: int = Field(ge=1)
+    sample_dates: int = Field(ge=0)
+    sample_rows: int = Field(ge=0)
+    coverage_ratio: float = Field(ge=0.0, le=1.0)
+    mean_rank_ic: Number | None = None
+    rank_ic_std: Number | None = None
+    icir: Number | None = None
+    quantile_returns: dict[str, Number] = Field(default_factory=dict)
+    top_minus_bottom: Number | None = None
+    out_of_sample_ic: Number | None = None
+
+
+class HoldoutMetricDigest(RouterModel):
+    factor_id: Text
+    factor_version: Text
+    horizons: tuple[HoldoutHorizonDigest, ...] = ()
+
+
+class CounterfactualDiffDigest(RouterModel):
+    ts_code: Text
+    baseline_action: Text
+    candidate_effect: Literal["would_block", "would_highlight", "rank_shift", "aligned"]
+    reason: Text
+    factor_values: dict[str, Number | None] = Field(default_factory=dict)
+    horizon_days: int = Field(default=5, ge=1)
+    settled_on: Date | None = None
+    realized_return_delta: Number | None = None
+
+
+class CounterfactualDayDigest(RouterModel):
+    observation_id: Text
+    probation_id: Text
+    trade_date: Date
+    baseline_nav: Number | None = None
+    evaluated_codes: tuple[Text, ...] = ()
+    counterfactual_diffs: tuple[CounterfactualDiffDigest, ...] = ()
+    settled_return_delta: Number | None = None
+    notes: tuple[Text, ...] = ()
+
+    @classmethod
+    def from_observation(cls, observation: ProbationObservation) -> CounterfactualDayDigest:
+        return cls(
+            observation_id=observation.observation_id,
+            probation_id=observation.probation_id,
+            trade_date=observation.trade_date,
+            baseline_nav=observation.baseline_nav,
+            evaluated_codes=observation.evaluated_codes,
+            counterfactual_diffs=tuple(
+                CounterfactualDiffDigest(
+                    ts_code=diff.ts_code,
+                    baseline_action=diff.baseline_action,
+                    candidate_effect=diff.candidate_effect,
+                    reason=diff.reason,
+                    factor_values=dict(diff.factor_values),
+                    horizon_days=diff.horizon_days,
+                    settled_on=diff.settled_on,
+                    realized_return_delta=diff.realized_return_delta,
+                )
+                for diff in observation.counterfactual_diffs
+            ),
+            settled_return_delta=observation.settled_return_delta,
+            notes=observation.notes,
+        )
+
+
 class EvolutionAdvisoryDigest(RouterModel):
     advisory_id: Text
     request_id: Text
@@ -164,10 +248,10 @@ class EvolutionAdvisoryDigest(RouterModel):
     strategy_version: Text
     created_on: Date
     experiment_id: Text | None = None
-    attempt_stats: dict[str, int]
-    factor_explanations: tuple[dict[str, JsonValue], ...] = ()
+    attempt_stats: EvolutionAttemptDigest
+    factor_explanations: tuple[FactorExplanationDigest, ...] = ()
     holdout_verdict: Literal["pass", "fail", "insufficient_data"] | None = None
-    holdout_metrics: tuple[dict[str, JsonValue], ...] = ()
+    holdout_metrics: tuple[HoldoutMetricDigest, ...] = ()
     recommended_action: Literal["observe", "reject", "defer"]
     style_fit_note: Text
     summary: Text
@@ -184,22 +268,43 @@ class EvolutionAdvisoryDigest(RouterModel):
             strategy_version=advisory.scope.strategy_version,
             created_on=advisory.created_on,
             experiment_id=holdout.experiment_id if holdout else None,
-            attempt_stats=advisory.attempt_stats.model_dump(exclude={"schema_version"}),
+            attempt_stats=EvolutionAttemptDigest(
+                total_experiments=advisory.attempt_stats.total_experiments,
+                val_passed=advisory.attempt_stats.val_passed,
+                holdout_passed=advisory.attempt_stats.holdout_passed,
+            ),
             factor_explanations=tuple(
-                item.model_dump(mode="json", exclude={"schema_version"})
+                FactorExplanationDigest(
+                    factor_id=item.factor_id,
+                    factor_version=item.factor_version,
+                    economic_rationale=item.economic_rationale,
+                    suitable_regime=item.suitable_regime,
+                    invalidation_conditions=item.invalidation_conditions,
+                )
                 for item in advisory.factor_explanations
             ),
             holdout_verdict=holdout.verdict if holdout else None,
             holdout_metrics=(
                 tuple(
-                    {
-                        "factor_id": report.factor_id,
-                        "factor_version": report.factor_version,
-                        "horizons": [
-                            item.model_dump(mode="json", exclude={"in_sample_ic"})
+                    HoldoutMetricDigest(
+                        factor_id=report.factor_id,
+                        factor_version=report.factor_version,
+                        horizons=tuple(
+                            HoldoutHorizonDigest(
+                                horizon_days=item.horizon_days,
+                                sample_dates=item.sample_dates,
+                                sample_rows=item.sample_rows,
+                                coverage_ratio=item.coverage_ratio,
+                                mean_rank_ic=item.mean_rank_ic,
+                                rank_ic_std=item.rank_ic_std,
+                                icir=item.icir,
+                                quantile_returns=dict(item.quantile_returns),
+                                top_minus_bottom=item.top_minus_bottom,
+                                out_of_sample_ic=item.out_of_sample_ic,
+                            )
                             for item in report.horizons
-                        ],
-                    }
+                        ),
+                    )
                     for report in holdout.factor_reports
                 )
                 if holdout
@@ -225,7 +330,7 @@ class ProbationReportItem(RouterModel):
     would_highlight: int = Field(ge=0)
     settled_return_delta: Number | None = None
     baseline_nav_change: Number | None = None
-    counterfactual_details: tuple[dict[str, JsonValue], ...] = ()
+    counterfactual_details: tuple[CounterfactualDayDigest, ...] = ()
     style_fit_note: Text | None = None
     decide_command: Text | None = None
 

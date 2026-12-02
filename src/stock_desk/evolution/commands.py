@@ -79,18 +79,29 @@ def _cmd_list(args) -> int:
             advisories = [
                 item
                 for item in store.list_advisories(request_id=hyp.request_id)
-                if item.scope == hyp.scope
+                if item.scope == hyp.scope and item.hypothesis_id == hyp.hypothesis_id
             ]
-            attempts = ""
+            hyp_advisories = [item for item in advisories if item.experiment_id is None]
+            hyp_attempts = ""
             if advisories:
-                stats = advisories[-1].attempt_stats
-                attempts = f"  attempts={stats.val_passed}/{stats.total_experiments}"
+                stats = (hyp_advisories[-1] if hyp_advisories else advisories[-1]).attempt_stats
+                hyp_attempts = f"  attempts={stats.val_passed}/{stats.total_experiments}"
             print(
                 f"{hyp.hypothesis_id}  req={hyp.request_id}  "
                 f"{hyp.scope.investor}@{hyp.scope.strategy_version}  [{hyp.kind}]  "
-                f"{hyp.created_on}  {hyp.summary}{attempts if not exps else ''}"
+                f"{hyp.created_on}  {hyp.summary}{hyp_attempts if not exps else ''}"
             )
             for exp in exps:
+                exp_advisories = [
+                    item for item in advisories if item.experiment_id == exp.experiment_id
+                ]
+                exp_attempts = ""
+                if exp_advisories:
+                    stats = exp_advisories[-1].attempt_stats
+                    exp_attempts = f"  attempts={stats.val_passed}/{stats.total_experiments}"
+                elif hyp_advisories:
+                    stats = hyp_advisories[-1].attempt_stats
+                    exp_attempts = f"  attempts={stats.val_passed}/{stats.total_experiments}"
                 approvals = store.list_approvals(experiment_id=exp.experiment_id)
                 app_tag = (
                     f" -> {approvals[-1].action}"
@@ -112,7 +123,7 @@ def _cmd_list(args) -> int:
                 probation_tag = f"  probation={status}" if status else ""
                 print(
                     f"  └─ {exp.experiment_id}  oos={exp.oos_start}..{exp.oos_end}  "
-                    f"verdict={exp.verdict}{app_tag}{attempts}{probation_tag}"
+                    f"verdict={exp.verdict}{app_tag}{exp_attempts}{probation_tag}"
                 )
     return 0
 

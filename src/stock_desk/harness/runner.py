@@ -26,6 +26,7 @@ from stock_desk.contracts import (
     JobStatus,
     RunReport,
 )
+from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors.builtin import DEFAULT_REGISTRY
 from stock_desk.factors.models import FactorBundle, FactorCitation, FactorContext
 from stock_desk.harness.factory import CallBudget, compile_role
@@ -83,6 +84,25 @@ def _broker_workspace(path: Path | None, *, dry_run: bool):
         yield store
 
 
+@contextmanager
+def _evolution_workspace(path: Path | None, *, dry_run: bool):
+    if path is None:
+        yield None
+        return
+    if not dry_run:
+        with EvolutionStore(path, threaded=True) as store:
+            yield store
+        return
+    with (
+        TemporaryDirectory(prefix="stock-desk-evolution-preview-") as folder,
+        EvolutionStore(Path(folder) / "evolution.sqlite3", threaded=True) as store,
+    ):
+        if path.exists():
+            with EvolutionStore(path, read_only=True) as source:
+                source.con.backup(store.con)
+        yield store
+
+
 class _Run:
     def __init__(
         self,
@@ -97,10 +117,12 @@ class _Run:
         dry_run,
         *,
         broker_store: BrokerStore | None = None,
+        evolution_store: EvolutionStore | None = None,
     ):
         self.model, self.roles, self.definitions, self.store = model, roles, definitions, store
         self.data, self.as_of, self.clock = data, as_of, clock
         self.dry_run = dry_run
+        self.evolution_store = evolution_store
         self.budget = CallBudget(max_calls, RLock())
         self.repository = InvestorRepository(store)
         self.run_id = f"harness-{uuid4().hex}"
@@ -112,7 +134,12 @@ class _Run:
         self.errors = []
         self.investors = {
             definition.investor: InvestorTools(
-                definition, as_of, store, clock=clock, broker_store=broker_store
+                definition,
+                as_of,
+                store,
+                clock=clock,
+                broker_store=broker_store,
+                evolution_store=evolution_store,
             )
             for definition in definitions
         }
@@ -366,9 +393,13 @@ class _Run:
             budget=Budget(max_llm_calls=self.budget.limit, used_llm_calls=self.budget.used),
             errors=tuple(self.errors),
         )
-        return build_report(run, self.definitions, self.store, persist=persist).model_copy(
-            update={"preview": self.dry_run}
-        )
+        return build_report(
+            run,
+            self.definitions,
+            self.store,
+            persist=persist,
+            evolution_store=self.evolution_store,
+        ).model_copy(update={"preview": self.dry_run})
 
     def phase(self, stage, instructions, children=()):
         try:
@@ -649,6 +680,7 @@ def run_harness(
     expire_broker_orders: bool = False,
     overnight_brief: OvernightBrief | None = None,
     overnight_proxy: str | None = None,
+    evolution_db: Path | None = None,
 ):
     """Run the daily, premarket, or review workflow with opt-in broker matching and host order submission."""
     if (
@@ -684,9 +716,11 @@ def run_harness(
     if data.as_of != as_of:
         raise ValueError("research data date does not match harness date")
     broker_path = Path(broker_db) if broker_db is not None else None
+    evolution_path = Path(evolution_db) if evolution_db is not None else None
     with (
         _workspace(Path(state_db), dry_run=dry_run, temporary_replay=temporary_replay) as store,
         _broker_workspace(broker_path, dry_run=dry_run) as broker_store,
+        _evolution_workspace(evolution_path, dry_run=dry_run) as evolution_store,
     ):
         run = _Run(
             resolve_model(model),
@@ -699,6 +733,7 @@ def run_harness(
             max_model_calls,
             dry_run,
             broker_store=broker_store,
+            evolution_store=evolution_store,
         )
         broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
         if mode == "premarket":
