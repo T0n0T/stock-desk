@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 from collections.abc import Sequence
 from contextlib import ExitStack, closing
@@ -75,10 +76,19 @@ def _cmd_list(args) -> int:
             return 0
         for hyp in hyps:
             exps = store.list_experiments(hypothesis_id=hyp.hypothesis_id)
+            advisories = [
+                item
+                for item in store.list_advisories(request_id=hyp.request_id)
+                if item.scope == hyp.scope
+            ]
+            attempts = ""
+            if advisories:
+                stats = advisories[-1].attempt_stats
+                attempts = f"  attempts={stats.val_passed}/{stats.total_experiments}"
             print(
                 f"{hyp.hypothesis_id}  req={hyp.request_id}  "
                 f"{hyp.scope.investor}@{hyp.scope.strategy_version}  [{hyp.kind}]  "
-                f"{hyp.created_on}  {hyp.summary}"
+                f"{hyp.created_on}  {hyp.summary}{attempts if not exps else ''}"
             )
             for exp in exps:
                 approvals = store.list_approvals(experiment_id=exp.experiment_id)
@@ -92,9 +102,17 @@ def _cmd_list(args) -> int:
                     if approvals
                     else " -> pending_review"
                 )
+                probation = store.get_probation_by_experiment(exp.experiment_id)
+                status = (
+                    store.latest_probation_status(probation.probation_id) if probation else None
+                )
+                if probation and status == "observing":
+                    completed = len(store.list_probation_observations(probation.probation_id))
+                    status = f"{status} {completed}/{probation.target_trading_days}"
+                probation_tag = f"  probation={status}" if status else ""
                 print(
                     f"  └─ {exp.experiment_id}  oos={exp.oos_start}..{exp.oos_end}  "
-                    f"verdict={exp.verdict}{app_tag}"
+                    f"verdict={exp.verdict}{app_tag}{attempts}{probation_tag}"
                 )
     return 0
 
@@ -345,6 +363,7 @@ def register_commands(subparsers) -> None:
 
     decide = sub.add_parser("decide", help="对已评估实验记录独立审阅决定（不自动激活规则）")
     decide.add_argument("experiment_id")
+    decide.add_argument("--evolution-db", default=argparse.SUPPRESS)
     decide.add_argument("--action", choices=("approve", "reject", "defer"), required=True)
     decide.add_argument("--reviewer", required=True)
     decide.add_argument("--rationale", required=True)

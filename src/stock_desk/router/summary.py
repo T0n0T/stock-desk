@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import Counter
+from datetime import date
+from shlex import quote
+from typing import TYPE_CHECKING
 
 from stock_desk.contracts import RunReport
 from stock_desk.investor.models import ActionIntent, InvestorScope
@@ -12,14 +16,24 @@ from stock_desk.policy.rules import canonical_hash, evaluate_research, get_polic
 from stock_desk.router.health import evaluate_health
 from stock_desk.router.models import (
     DailyPlan,
+    EvolutionAdvisoryDigest,
+    EvolutionReportSummary,
     InvestorDefinition,
     InvestorReport,
     OptimizationRequest,
+    ProbationReportItem,
     RouterReport,
 )
 from stock_desk.store.repository import InvestorAssessment, InvestorRepository
 from stock_desk.store.sqlite import StateStore
 from stock_desk.tools.investor_tools import InvestorTools
+
+if TYPE_CHECKING:
+    from stock_desk.evolution.models import EvolutionAdvisory, ProbationRecord
+    from stock_desk.evolution.store import EvolutionStore
+
+
+_RECENT_ADVISORY_LIMIT = 10
 
 
 def builtin_definitions() -> list[InvestorDefinition]:
@@ -35,6 +49,7 @@ def build_report(
     *,
     plans: tuple[DailyPlan, ...] = (),
     persist: bool = True,
+    evolution_store: EvolutionStore | None = None,
 ) -> RouterReport:
     if run.schema_version != 1:
         raise ValueError("unsupported RunReport schema version")
@@ -198,4 +213,124 @@ def build_report(
                     requests=tuple(requests),
                 )
             )
-    return RouterReport(source_run=run, investors=tuple(investors), preview=not persist)
+    evolution_summary = None
+    if evolution_store is not None:
+        scopes = {
+            InvestorScope(
+                investor=d.investor, account_id=d.account_id, strategy_version=d.strategy_version
+            )
+            for d in definitions
+        }
+        evolution_summary = _evolution_summary(evolution_store, scopes, run.trade_date)
+    return RouterReport(
+        source_run=run,
+        investors=tuple(investors),
+        preview=not persist,
+        evolution_summary=evolution_summary,
+    )
+
+
+def _evolution_summary(
+    store: EvolutionStore, scopes: set[InvestorScope], as_of: date
+) -> EvolutionReportSummary:
+    with store.transaction(write=False):
+        holdouts = {
+            experiment.experiment_id: experiment
+            for experiment in store.list_experiments(stage="holdout", as_of=as_of)
+            if experiment.scope in scopes
+        }
+        advisories = {
+            advisory.advisory_id: advisory
+            for advisory in store.list_advisories(as_of=as_of)
+            if advisory.scope in scopes
+        }
+        recent = []
+        for advisory in list(reversed(advisories.values()))[:_RECENT_ADVISORY_LIMIT]:
+            holdout = holdouts.get(advisory.experiment_id) if advisory.experiment_id else None
+            if holdout and (
+                holdout.scope != advisory.scope or holdout.request_id != advisory.request_id
+            ):
+                holdout = None
+            recent.append(EvolutionAdvisoryDigest.from_advisory(advisory, holdout))
+        probations = []
+        for probation in store.list_probations(as_of=as_of):
+            holdout = holdouts.get(probation.experiment_id)
+            if (
+                holdout is None
+                or holdout.verdict != "pass"
+                or holdout.scope != probation.scope
+                or holdout.request_id != probation.request_id
+            ):
+                continue
+            advisory = advisories.get(probation.advisory_id)
+            item = _probation_report(store, probation, advisory, as_of)
+            if item is not None:
+                probations.append(item)
+    return EvolutionReportSummary(recent_advisories=tuple(recent), probations=tuple(probations))
+
+
+def _probation_report(
+    store: EvolutionStore,
+    probation: ProbationRecord,
+    advisory: EvolutionAdvisory | None,
+    as_of: date,
+) -> ProbationReportItem | None:
+    status = store.latest_probation_status(probation.probation_id, as_of=as_of)
+    if status not in {"observing", "ready_for_decision", "flagged_degraded"}:
+        return None
+
+    observations = store.list_probation_observations(probation.probation_id, as_of=as_of)
+    effects = Counter(
+        diff.candidate_effect
+        for observation in observations
+        for diff in observation.counterfactual_diffs
+    )
+    settled = [
+        observation.settled_return_delta
+        for observation in observations
+        if observation.settled_return_delta is not None
+    ]
+    comparison = {}
+    if status != "observing":
+        navs = [
+            observation.baseline_nav
+            for observation in observations
+            if observation.baseline_nav is not None
+        ]
+        style_fit_note = (
+            advisory.style_fit_note
+            if advisory
+            and advisory.scope == probation.scope
+            and advisory.experiment_id == probation.experiment_id
+            else None
+        )
+        comparison = {
+            "baseline_nav_change": navs[-1] / navs[0] - 1
+            if len(navs) >= 2 and navs[0] > 0
+            else None,
+            "counterfactual_details": tuple(
+                observation.model_dump(mode="json", exclude={"schema_version"})
+                for observation in observations
+            ),
+            "style_fit_note": style_fit_note,
+            "decide_command": (
+                f"stock-desk evolution decide {quote(probation.experiment_id)} "
+                f"--evolution-db {quote(str(store.path))} "
+                "--action 'approve|reject|defer' --reviewer REVIEWER --rationale RATIONALE"
+            ),
+        }
+    return ProbationReportItem(
+        probation_id=probation.probation_id,
+        experiment_id=probation.experiment_id,
+        request_id=probation.request_id,
+        investor=probation.scope.investor,
+        account_id=probation.scope.account_id,
+        strategy_version=probation.scope.strategy_version,
+        status=status,
+        completed_trading_days=len(observations),
+        target_trading_days=probation.target_trading_days,
+        would_block=effects["would_block"],
+        would_highlight=effects["would_highlight"],
+        settled_return_delta=sum(settled) if settled else None,
+        **comparison,
+    )

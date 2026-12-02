@@ -150,7 +150,7 @@ def compact_report(report):
                 ),
             }
         )
-    return {
+    result = {
         "run": {
             "run_id": run.run_id,
             "trade_date": run.trade_date.isoformat(),
@@ -162,6 +162,26 @@ def compact_report(report):
         "investors": investors,
         "preview": report.preview,
     }
+    if report.evolution_summary is not None:
+        summary = report.evolution_summary
+        result["evolution"] = {
+            "recent_advisories": [
+                {
+                    **advisory.model_dump(mode="json", exclude={"schema_version"}),
+                    "summary": _clip(advisory.summary, REPORT_TEXT_LIMIT),
+                    "style_fit_note": _clip(advisory.style_fit_note),
+                }
+                for advisory in summary.recent_advisories
+            ],
+            "probations": [
+                {
+                    **item.model_dump(mode="json", exclude={"schema_version"}),
+                    "progress": item.progress,
+                }
+                for item in summary.probations
+            ],
+        }
+    return result
 
 
 def router_tools(report):

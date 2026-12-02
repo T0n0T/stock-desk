@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+from inspect import Parameter, signature
 from pathlib import Path
 
 from pydantic import TypeAdapter
@@ -77,6 +78,14 @@ def cmd_harness(args):
     from stock_desk.harness.runner import run_harness
     from stock_desk.ledger.models import StockCode
 
+    evolution_options = {}
+    if args.evolution_db is not None:
+        parameters = signature(run_harness).parameters
+        if "evolution_db" not in parameters and not any(
+            parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters.values()
+        ):
+            raise ValueError("--evolution-db 需要已接入进化库的 Harness 运行器")
+        evolution_options["evolution_db"] = args.evolution_db
     bars = (
         TypeAdapter(dict[StockCode, MarketBar]).validate_json(args.market_bars_file.read_bytes())
         if args.market_bars_file is not None
@@ -96,6 +105,7 @@ def cmd_harness(args):
         submit_broker_orders=args.submit_broker_orders,
         order_tif=args.order_tif,
         overnight_proxy=args.overnight_proxy,
+        **evolution_options,
     )
     return output_report(report, args)
 
@@ -162,6 +172,7 @@ def register_commands(sub):
     )
     harness.add_argument("--state-db", type=Path, default=DEFAULT_DB)
     harness.add_argument("--broker-db", type=Path, help="可选模拟盘委托库")
+    harness.add_argument("--evolution-db", type=Path, default=None, help="可选因子进化库")
     harness.add_argument("--market-bars-file", type=Path, help="当日不复权 OHLCV JSON 对象")
     harness.add_argument(
         "--submit-broker-orders", action="store_true", help="由宿主提交当日策略通过的交易审计"

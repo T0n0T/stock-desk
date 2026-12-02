@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 
 from stock_desk.contracts import AnalysisBrief, Decision
-from stock_desk.router.models import RouterReport
+from stock_desk.router.models import EvolutionReportSummary, RouterReport
 
 
 def _provenance(item: AnalysisBrief | Decision) -> list[str]:
@@ -155,10 +155,76 @@ class MarkdownDisplaySkill(DisplaySkill):
                         f"  - 验证方案：{proposal.validation_plan}",
                     ]
             lines += [""]
+        if evolution := report.evolution_summary:
+            lines += _evolution(evolution)
         if source.errors:
             lines += ["## 运行错误", ""] + [f"- {e}" for e in source.errors] + [""]
         lines += ["复盘阈值是可配置的运维条件；收益来源为模拟盘净值记录。"]
         return "\n".join(lines) + "\n"
+
+
+def _signed_return(value: float | None) -> str:
+    return f"{value:+.2%}" if value is not None else "暂无"
+
+
+def _evolution(summary: EvolutionReportSummary) -> list[str]:
+    if not (summary.recent_advisories or summary.probations):
+        return []
+    lines = ["## 因子进化与考察期进展", ""]
+    for advisory in summary.recent_advisories:
+        stats = advisory.attempt_stats
+        lines.append(
+            f"- `{advisory.request_id}` {advisory.investor}@{advisory.strategy_version} "
+            f"/ Val 通过 {stats['val_passed']}/{stats['total_experiments']} 次总尝试 "
+            f"/ Holdout {advisory.holdout_verdict or '暂无'} "
+            f"/ 建议 `{advisory.recommended_action}`：{advisory.summary}"
+        )
+        lines.append(f"  - 风格适配：{advisory.style_fit_note}")
+        for factor in advisory.factor_explanations:
+            invalidations = "、".join(factor["invalidation_conditions"])
+            lines.append(
+                f"  - `{factor['factor_id']}@{factor['factor_version']}` "
+                f"{factor['economic_rationale']}。适用环境：{factor['suitable_regime']}。"
+                f"失效条件：{invalidations}"
+            )
+        for metric in advisory.holdout_metrics:
+            for horizon in metric["horizons"]:
+                lines.append(
+                    f"  - Holdout `{metric['factor_id']}@{metric['factor_version']}` "
+                    f"{horizon['horizon_days']} 日，样本日期 {horizon['sample_dates']}，"
+                    f"RankIC {horizon['out_of_sample_ic']}，ICIR {horizon['icir']}"
+                )
+    for item in summary.probations:
+        lines.append(
+            f"- `{item.probation_id}` {item.investor}@{item.strategy_version} "
+            f"/ `{item.status}` / {item.progress} 交易日 / "
+            f"would_block {item.would_block} / would_highlight {item.would_highlight} / "
+            f"已结算累计收益差 {_signed_return(item.settled_return_delta)}"
+        )
+        if item.status == "observing":
+            continue
+        lines.append(f"  - 原方案同期模拟盘净值变化：{_signed_return(item.baseline_nav_change)}")
+        if item.style_fit_note:
+            lines.append(f"  - 风格适配：{item.style_fit_note}")
+        for day in item.counterfactual_details:
+            lines.append(
+                f"  - {day['trade_date']} 候选反事实 / 原方案单位净值 {day['baseline_nav']}"
+            )
+            for diff in day["counterfactual_diffs"]:
+                values = ", ".join(f"{key}={value}" for key, value in diff["factor_values"].items())
+                settled = _signed_return(diff["realized_return_delta"])
+                lines.append(
+                    f"    - {diff['ts_code']} `{diff['baseline_action']}` → "
+                    f"`{diff['candidate_effect']}`。{diff['reason']}。"
+                    f"因子值 {values or '暂无'}，{diff['horizon_days']} 日收益差 {settled}"
+                    + (f"（{diff['settled_on']} 结算）" if diff["settled_on"] else "")
+                )
+            lines.extend(f"    - {note}" for note in day["notes"])
+        if item.decide_command:
+            lines.append(f"  - 独立审阅命令：`{item.decide_command}`")
+            lines.append("    - 选择一个 `--action`。批准时另填 `--new-strategy-version`。")
+    lines.append("")
+    return lines
 
 
 def _check(check) -> list[str]:

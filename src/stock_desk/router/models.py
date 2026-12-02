@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import date as Date
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, JsonValue, model_serializer, model_validator
 
 from stock_desk.contracts import Decision, Frozen, RunReport
 from stock_desk.investor.models import ActionAudit, ActionCheck, ResearchEvent
+
+if TYPE_CHECKING:
+    from stock_desk.evolution.models import EvolutionAdvisory, EvolutionExperiment
 
 Text = Annotated[str, Field(min_length=1)]
 Number = Annotated[float, Field(allow_inf_nan=False)]
@@ -153,9 +156,113 @@ class InvestorReport(RouterModel):
     checker_unavailable: str | None = None
 
 
+class EvolutionAdvisoryDigest(RouterModel):
+    advisory_id: Text
+    request_id: Text
+    investor: Text
+    account_id: Text
+    strategy_version: Text
+    created_on: Date
+    experiment_id: Text | None = None
+    attempt_stats: dict[str, int]
+    factor_explanations: tuple[dict[str, JsonValue], ...] = ()
+    holdout_verdict: Literal["pass", "fail", "insufficient_data"] | None = None
+    holdout_metrics: tuple[dict[str, JsonValue], ...] = ()
+    recommended_action: Literal["observe", "reject", "defer"]
+    style_fit_note: Text
+    summary: Text
+
+    @classmethod
+    def from_advisory(
+        cls, advisory: EvolutionAdvisory, holdout: EvolutionExperiment | None = None
+    ) -> EvolutionAdvisoryDigest:
+        return cls(
+            advisory_id=advisory.advisory_id,
+            request_id=advisory.request_id,
+            investor=advisory.scope.investor,
+            account_id=advisory.scope.account_id,
+            strategy_version=advisory.scope.strategy_version,
+            created_on=advisory.created_on,
+            experiment_id=holdout.experiment_id if holdout else None,
+            attempt_stats=advisory.attempt_stats.model_dump(exclude={"schema_version"}),
+            factor_explanations=tuple(
+                item.model_dump(mode="json", exclude={"schema_version"})
+                for item in advisory.factor_explanations
+            ),
+            holdout_verdict=holdout.verdict if holdout else None,
+            holdout_metrics=(
+                tuple(
+                    {
+                        "factor_id": report.factor_id,
+                        "factor_version": report.factor_version,
+                        "horizons": [
+                            item.model_dump(mode="json", exclude={"in_sample_ic"})
+                            for item in report.horizons
+                        ],
+                    }
+                    for report in holdout.factor_reports
+                )
+                if holdout
+                else ()
+            ),
+            recommended_action=advisory.recommended_action,
+            style_fit_note=advisory.style_fit_note,
+            summary=advisory.summary,
+        )
+
+
+class ProbationReportItem(RouterModel):
+    probation_id: Text
+    experiment_id: Text
+    request_id: Text
+    investor: Text
+    account_id: Text
+    strategy_version: Text
+    status: Literal["observing", "ready_for_decision", "flagged_degraded"]
+    completed_trading_days: int = Field(ge=0)
+    target_trading_days: int = Field(ge=1)
+    would_block: int = Field(ge=0)
+    would_highlight: int = Field(ge=0)
+    settled_return_delta: Number | None = None
+    baseline_nav_change: Number | None = None
+    counterfactual_details: tuple[dict[str, JsonValue], ...] = ()
+    style_fit_note: Text | None = None
+    decide_command: Text | None = None
+
+    @property
+    def progress(self) -> str:
+        return f"{self.completed_trading_days}/{self.target_trading_days}"
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        result = handler(self)
+        if self.status == "observing":
+            for field in (
+                "baseline_nav_change",
+                "counterfactual_details",
+                "style_fit_note",
+                "decide_command",
+            ):
+                result.pop(field, None)
+        return result
+
+
+class EvolutionReportSummary(RouterModel):
+    recent_advisories: tuple[EvolutionAdvisoryDigest, ...] = ()
+    probations: tuple[ProbationReportItem, ...] = ()
+
+
 class RouterReport(RouterModel):
     schema_version: Literal[2] = 2
     source_run: RunReport
     investors: tuple[InvestorReport, ...]
     preview: bool = False
     router_summary: str | None = None
+    evolution_summary: EvolutionReportSummary | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        result = handler(self)
+        if self.evolution_summary is None:
+            result.pop("evolution_summary", None)
+        return result

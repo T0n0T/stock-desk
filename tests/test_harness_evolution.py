@@ -1,0 +1,515 @@
+"""Deterministic integration tests for evolution reports and investor advisories."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from pathlib import Path
+from shlex import split
+
+import pytest
+
+from stock_desk.cli import main as cli_main
+from stock_desk.contracts import AnalysisBrief, Budget, JobKind, JobStatus, RunReport
+from stock_desk.evolution.models import (
+    AttemptStats,
+    CounterfactualDiff,
+    EvolutionAdvisory,
+    EvolutionExperiment,
+    EvolutionHypothesis,
+    FactorExplanation,
+    ProbationObservation,
+    ProbationRecord,
+    ProbationSettlement,
+    ProbationStatusEvent,
+)
+from stock_desk.evolution.store import EvolutionStore
+from stock_desk.factors.evaluator import FactorEvalReport, HorizonMetrics
+from stock_desk.factors.models import StrategyFactorBinding
+from stock_desk.harness import runner
+from stock_desk.investor.models import InvestorScope
+from stock_desk.roles.loader import load_roles
+from stock_desk.router.display import JsonDisplaySkill, MarkdownDisplaySkill
+from stock_desk.router.models import PerformanceWindow, RouterReport
+from stock_desk.router.summary import build_report, builtin_definitions
+from stock_desk.store.sqlite import StateStore
+from stock_desk.tools.investor_tools import InvestorTools, investor_tools
+from stock_desk.tools.router_tools import compact_report
+
+DAY = dt.date(2026, 12, 1)
+START = dt.date(2026, 11, 20)
+FUTURE = DAY + dt.timedelta(days=1)
+CODE = "000001.SZ"
+HEADING = "## 因子进化与考察期进展"
+CANDIDATE = "rsi_6"
+
+
+def _scope(investor="buffett", *, account=None, version="1"):
+    return InvestorScope(
+        investor=investor,
+        account_id=account or f"{investor}-paper",
+        strategy_version=version,
+    )
+
+
+def _run():
+    return RunReport(
+        run_id="run-evo-report",
+        trade_date=DAY,
+        kind=JobKind.DAILY_SIGNAL,
+        started_at="2026-12-01T15:00:00+08:00",
+        finished_at="2026-12-01T15:05:00+08:00",
+        status=JobStatus.DONE,
+        budget=Budget(max_llm_calls=50, used_llm_calls=5),
+    )
+
+
+def _candidate(
+    store,
+    key,
+    *,
+    scope=None,
+    status="observing",
+    created_on=START,
+    evaluated_on=None,
+    verdict="pass",
+    stage="holdout",
+    target_days=10,
+    holdout_passed=1,
+):
+    scope = scope or _scope()
+    request_id = f"req-{key}"
+    hypothesis = store.save_hypothesis(
+        EvolutionHypothesis(
+            hypothesis_id=f"hyp-{key}",
+            request_id=request_id,
+            scope=scope,
+            created_on=START,
+            kind="factor_screen",
+            summary=f"hypothesis {key}",
+            rationale="test",
+            source_window=PerformanceWindow(
+                start_date=dt.date(2026, 11, 2),
+                end_date=dt.date(2026, 11, 19),
+                intervals=1,
+                total_return=-0.04,
+                source_refs=("nav:1", "nav:2"),
+            ),
+            candidate_factors=(
+                StrategyFactorBinding(
+                    factor_id=CANDIDATE,
+                    factor_version="1",
+                    role="reference",
+                    interpretation="短线超买提示",
+                ),
+            ),
+        )
+    )
+    experiment = store.save_experiment(
+        EvolutionExperiment(
+            experiment_id=f"exp-{key}",
+            hypothesis_id=hypothesis.hypothesis_id,
+            request_id=request_id,
+            scope=scope,
+            evaluated_on=evaluated_on or START,
+            train_start=dt.date(2026, 8, 1),
+            train_end=dt.date(2026, 10, 1),
+            oos_start=dt.date(2026, 10, 2),
+            oos_end=dt.date(2026, 11, 19),
+            stage=stage,
+            verdict=verdict,
+            summary="candidate evaluation",
+            factor_reports=(
+                FactorEvalReport(
+                    factor_id=CANDIDATE,
+                    factor_version="1",
+                    start_date=dt.date(2026, 8, 1),
+                    end_date=dt.date(2026, 11, 19),
+                    universe_size=12,
+                    horizons=(
+                        HorizonMetrics(
+                            horizon_days=5,
+                            sample_dates=15,
+                            sample_rows=180,
+                            coverage_ratio=1.0,
+                            out_of_sample_ic=0.12,
+                            icir=0.8,
+                        ),
+                    ),
+                ),
+            ),
+        )
+    )
+    advisory = store.save_advisory(
+        EvolutionAdvisory(
+            advisory_id=f"adv-{key}",
+            request_id=request_id,
+            hypothesis_id=hypothesis.hypothesis_id,
+            experiment_id=experiment.experiment_id,
+            scope=scope,
+            created_on=created_on,
+            factor_explanations=(
+                FactorExplanation(
+                    factor_id=CANDIDATE,
+                    economic_rationale="价格快速上涨后可能回落",
+                    suitable_regime="震荡市",
+                    invalidation_conditions=("持续单边趋势",),
+                ),
+            ),
+            style_fit_note="价投短期逆风提醒",
+            attempt_stats=AttemptStats(
+                total_experiments=3, val_passed=1, holdout_passed=holdout_passed
+            ),
+            recommended_action="observe" if verdict == "pass" else "reject",
+            summary=f"advisory {key}",
+        )
+    )
+    if status is None:
+        return None
+    probation = store.save_probation(
+        ProbationRecord(
+            probation_id=f"prob-{key}",
+            experiment_id=experiment.experiment_id,
+            hypothesis_id=hypothesis.hypothesis_id,
+            advisory_id=advisory.advisory_id,
+            request_id=request_id,
+            scope=scope,
+            started_on=created_on,
+            target_trading_days=target_days,
+        )
+    )
+    _transition(store, probation, "observing", created_on)
+    if status != "observing":
+        _transition(store, probation, status, max(created_on, DAY))
+    return probation
+
+
+def _transition(store, probation, status, day):
+    store.save_probation_event(
+        ProbationStatusEvent(
+            event_id=f"{probation.probation_id}-{status}",
+            probation_id=probation.probation_id,
+            event_date=day,
+            status=status,
+            reason=f"probation {status}",
+        )
+    )
+
+
+def _observe(store, probation, day, effect, nav, *, code=CODE, settle_on=None):
+    store.save_probation_observation(
+        ProbationObservation(
+            observation_id=f"{probation.probation_id}-{day}",
+            probation_id=probation.probation_id,
+            trade_date=day,
+            baseline_nav=nav,
+            evaluated_codes=(code,),
+            counterfactual_diffs=(
+                CounterfactualDiff(
+                    ts_code=code,
+                    baseline_action="buy",
+                    candidate_effect=effect,
+                    reason="probation filter",
+                    factor_values={CANDIDATE: 75.0},
+                ),
+            ),
+        )
+    )
+    if settle_on:
+        store.save_probation_settlement(
+            ProbationSettlement(
+                probation_id=probation.probation_id,
+                source_trade_date=day,
+                ts_code=code,
+                horizon_days=5,
+                settled_on=settle_on,
+                realized_return_delta=0.02,
+                note="settled return difference",
+            )
+        )
+
+
+def test_router_tiers_probations_and_filters_future_data(tmp_path):
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db) as evo:
+        watching = _candidate(evo, "watch", target_days=20)
+        ready = _candidate(evo, "ready", scope=_scope("yangjia"), status="ready_for_decision")
+        flagged = _candidate(evo, "flagged", status="flagged_degraded")
+        _candidate(evo, "closed", status="closed")
+        _candidate(evo, "future", created_on=FUTURE)
+        _candidate(evo, "other-account", scope=_scope(account="buffett-other"))
+        _candidate(evo, "future-holdout", evaluated_on=FUTURE, status="ready_for_decision")
+        _transition(evo, watching, "ready_for_decision", FUTURE)
+        for probation in (watching, ready):
+            _observe(evo, probation, START, "would_block", 1.0, settle_on=DAY)
+            _observe(
+                evo, probation, DAY, "would_highlight", 1.05, settle_on=DAY + dt.timedelta(days=7)
+            )
+            _observe(evo, probation, FUTURE, "would_block", 3.0, code="600000.SH")
+        _observe(evo, flagged, DAY, "aligned", None)
+
+    with (
+        StateStore(tmp_path / "state.sqlite3") as state,
+        EvolutionStore(evolution_db, read_only=True) as evo,
+    ):
+        report = build_report(
+            _run(), builtin_definitions(), state, persist=False, evolution_store=evo
+        )
+
+    assert report.evolution_summary is not None
+    compact = compact_report(report)["evolution"]
+    digest = {a["request_id"]: a for a in compact["recent_advisories"]}
+    assert "req-future" not in digest
+    assert "req-other-account" not in digest
+    assert not digest["req-future-holdout"]["holdout_metrics"]
+    assert digest["req-watch"]["investor"] == "buffett"
+    assert digest["req-watch"]["attempt_stats"]["val_passed"] == 1
+    assert digest["req-watch"]["factor_explanations"][0]["economic_rationale"]
+    assert digest["req-watch"]["holdout_metrics"][0]["horizons"][0]["out_of_sample_ic"] == 0.12
+    assert digest["req-watch"]["recommended_action"] == "observe"
+
+    items = {item["probation_id"]: item for item in compact["probations"]}
+    assert set(items) == {"prob-watch", "prob-ready", "prob-flagged"}
+    watch = items["prob-watch"]
+    assert watch["status"] == "observing"
+    assert watch["progress"] == "2/20"
+    assert (watch["would_block"], watch["would_highlight"]) == (1, 1)
+    assert watch["settled_return_delta"] == pytest.approx(0.02)
+    assert not {"counterfactual_details", "decide_command", "baseline_nav_change"} & watch.keys()
+
+    compare = items["prob-ready"]
+    assert compare["status"] == "ready_for_decision"
+    assert compare["baseline_nav_change"] == pytest.approx(0.05)
+    assert compare["style_fit_note"] == "价投短期逆风提醒"
+    assert "stock-desk evolution decide exp-ready" in compare["decide_command"]
+    assert "--action" in compare["decide_command"]
+    command = split(compare["decide_command"])
+    assert command[command.index("--evolution-db") + 1] == str(evolution_db)
+    daily = compare["counterfactual_details"]
+    assert [item["trade_date"] for item in daily] == [str(START), str(DAY)]
+    assert daily[0]["counterfactual_diffs"][0]["settled_on"] == str(DAY)
+    assert daily[1]["counterfactual_diffs"][0]["settled_on"] is None
+    assert daily[1]["counterfactual_diffs"][0]["realized_return_delta"] is None
+    assert items["prob-flagged"]["status"] == "flagged_degraded"
+    assert items["prob-flagged"]["baseline_nav_change"] is None
+    assert items["prob-flagged"]["settled_return_delta"] is None
+    assert "exp-flagged" in items["prob-flagged"]["decide_command"]
+
+    markdown = MarkdownDisplaySkill().render(report)
+    for term in (HEADING, "2/20", "ready_for_decision", "flagged_degraded", "+5.00%", CODE):
+        assert term in markdown
+    assert "600000.SH" not in markdown
+    payload = JsonDisplaySkill().render(report)
+    assert RouterReport.model_validate_json(payload) == report
+    assert "600000.SH" not in payload
+
+
+def test_router_omits_markdown_without_evolution_records(tmp_path):
+    with (
+        StateStore(tmp_path / "state.sqlite3") as state,
+        EvolutionStore(tmp_path / "empty.sqlite3", read_only=True) as evo,
+    ):
+        legacy = build_report(_run(), builtin_definitions(), state, persist=False)
+        empty = build_report(
+            _run(), builtin_definitions(), state, persist=False, evolution_store=evo
+        )
+
+    assert legacy.evolution_summary is None
+    assert "evolution_summary" not in json.loads(JsonDisplaySkill().render(legacy))
+    assert "evolution" not in compact_report(legacy)
+    assert compact_report(empty)["evolution"] == {"recent_advisories": [], "probations": []}
+    assert HEADING not in MarkdownDisplaySkill().render(legacy)
+    assert HEADING not in MarkdownDisplaySkill().render(empty)
+
+
+def test_investor_state_projects_up_to_three_own_active_holdout_advisories(tmp_path):
+    definition = next(d for d in builtin_definitions() if d.investor == "buffett")
+    with (
+        EvolutionStore(tmp_path / "evolution.sqlite3") as evo,
+        StateStore(tmp_path / "state.sqlite3") as state,
+    ):
+        for index in range(4):
+            _candidate(
+                evo,
+                f"active-{index}",
+                created_on=START + dt.timedelta(days=index),
+                status="ready_for_decision" if index == 2 else "observing",
+            )
+        _candidate(evo, "future", created_on=FUTURE)
+        _candidate(evo, "unattached", created_on=DAY, status=None)
+        _candidate(evo, "flagged", created_on=DAY, status="flagged_degraded")
+        _candidate(evo, "closed", created_on=DAY, status="closed")
+        _candidate(evo, "failed", created_on=DAY, verdict="fail", holdout_passed=0)
+        _candidate(evo, "no-holdout-pass", created_on=DAY, holdout_passed=0)
+        _candidate(evo, "explore-only", created_on=DAY, stage="explore")
+        _candidate(evo, "future-eval", created_on=DAY, evaluated_on=FUTURE)
+        _candidate(evo, "other-version", scope=_scope(version="2"), created_on=DAY)
+        _candidate(evo, "other-account", scope=_scope(account="another-paper"), created_on=DAY)
+        _candidate(evo, "other-investor", scope=_scope("yangjia"), created_on=DAY)
+        bound = InvestorTools(definition, DAY, state, evolution_store=evo)
+        projected = bound.state()
+        history = InvestorTools(definition, START, state, evolution_store=evo).state()
+        empty = InvestorTools(
+            definition, START - dt.timedelta(days=1), state, evolution_store=evo
+        ).state()
+        legacy = InvestorTools(definition, DAY, state).state()
+
+    assert [a["advisory_id"] for a in projected.evolution_advisories] == [
+        "adv-active-3",
+        "adv-active-2",
+        "adv-active-1",
+    ]
+    assert projected.evolution_advisories[1]["probation_status"] == "ready_for_decision"
+    assert [a["advisory_id"] for a in history.evolution_advisories] == ["adv-active-0"]
+    assert "evolution_advisories" in projected.model_dump(mode="json")
+    assert empty.evolution_advisories == legacy.evolution_advisories == ()
+    assert "evolution_advisories" not in empty.model_dump()
+    assert "evolution_advisories" not in legacy.model_dump()
+
+
+def test_advisories_are_independent_of_investor_factor_sheet_and_action_check(tmp_path):
+    roles = load_roles()
+    role = roles["buffett"]
+    definition = role.definition()
+
+    def clock():
+        return dt.datetime(2026, 12, 1, 16, tzinfo=dt.UTC)
+
+    with (
+        EvolutionStore(tmp_path / "evolution.sqlite3") as evo,
+        StateStore(tmp_path / "state.sqlite3") as state,
+    ):
+        _candidate(evo, "candidate")
+        run = runner._Run(None, roles, [definition], state, None, DAY, clock, 10, False)
+        brief = AnalysisBrief(
+            agent="researcher", ts_code=CODE, trade_date=DAY, summary="财务稳健", llm_called=True
+        )
+        run._save_analysis(brief, {role.pool: (CODE, (), ())}, ())
+        baseline = InvestorTools(definition, DAY, state, clock=clock)
+        with_evolution = InvestorTools(definition, DAY, state, clock=clock, evolution_store=evo)
+        tools = [
+            {
+                tool.__name__: tool
+                for tool in investor_tools(bound, None, None, factor_sheet=run._factor_sheet_for)
+            }
+            for bound in (baseline, with_evolution)
+        ]
+        regular, advisory = tools
+        assert advisory["state"]().evolution_advisories[0]["advisory_id"] == "adv-candidate"
+        assert advisory.keys() == regular.keys()
+        sheet = advisory["read_factor_sheet"](CODE)
+        assert sheet == regular["read_factor_sheet"](CODE)
+        assert sheet["factors"]
+        assert CANDIDATE not in {factor["factor_id"] for factor in sheet["factors"]}
+        args = (CODE, "observe", "review evidence")
+        assert advisory["check_action"](*args, idempotency_key="observe") == regular[
+            "check_action"
+        ](*args, idempotency_key="observe")
+
+
+def test_evolution_list_formats_attempts_and_probation_status(tmp_path, capsys):
+    path = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(path) as evo:
+        observing = _candidate(evo, "watch", target_days=20)
+        _observe(evo, observing, DAY, "would_block", 1.0)
+        _candidate(evo, "flagged", status="flagged_degraded")
+        _candidate(evo, "ready", status="ready_for_decision")
+        _candidate(evo, "closed", status="closed")
+
+    assert cli_main(["evolution", "--evolution-db", str(path), "list"]) == 0
+    output = capsys.readouterr().out
+    assert "attempts=1/3" in output
+    for experiment, status in (
+        ("exp-watch", "observing 1/20"),
+        ("exp-flagged", "flagged_degraded"),
+        ("exp-ready", "ready_for_decision"),
+        ("exp-closed", "closed"),
+    ):
+        line = next(line for line in output.splitlines() if experiment in line)
+        assert status in line
+
+
+def test_evolution_decide_command_can_target_a_custom_store(tmp_path, capsys):
+    path = tmp_path / "evolution state.sqlite3"
+    with EvolutionStore(path) as evo:
+        candidate = _candidate(evo, "candidate", status="ready_for_decision")
+
+    assert (
+        cli_main(
+            [
+                "evolution",
+                "decide",
+                candidate.experiment_id,
+                "--evolution-db",
+                str(path),
+                "--action",
+                "reject",
+                "--reviewer",
+                "operator",
+                "--rationale",
+                "test review",
+                "--date",
+                str(DAY),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["experiment_id"] == candidate.experiment_id
+    with EvolutionStore(path, read_only=True) as evo:
+        assert evo.latest_probation_status(candidate.probation_id, as_of=DAY) == "closed"
+
+
+@pytest.mark.parametrize("with_evolution_db", [True, False])
+def test_run_harness_cli_parses_optional_evolution_db(tmp_path, monkeypatch, with_evolution_db):
+    def capture(date, **options):
+        assert date == DAY
+        received.update(options)
+        return RouterReport(source_run=_run(), investors=())
+
+    received = {}
+    monkeypatch.setattr(runner, "run_harness", capture)
+    path = tmp_path / "evolution.sqlite3"
+    argv = [
+        "run-harness",
+        "--date",
+        str(DAY),
+        "--state-db",
+        str(tmp_path / "state.db"),
+        "--dry-run",
+    ]
+    if with_evolution_db:
+        argv += ["--evolution-db", str(path)]
+    assert cli_main(argv) == 0
+    if with_evolution_db:
+        assert isinstance(received["evolution_db"], Path)
+        assert received["evolution_db"] == path
+    else:
+        assert received.get("evolution_db") is None
+    assert not path.exists()
+
+
+def test_run_harness_cli_reports_when_runner_cannot_use_evolution_db(tmp_path, monkeypatch, capsys):
+    def legacy_runner(*_):
+        pytest.fail("runner without evolution support should never start")
+
+    monkeypatch.setattr(runner, "run_harness", legacy_runner)
+    state = tmp_path / "state.sqlite3"
+    evolution = tmp_path / "evolution.sqlite3"
+    assert (
+        cli_main(
+            [
+                "run-harness",
+                "--date",
+                str(DAY),
+                "--state-db",
+                str(state),
+                "--evolution-db",
+                str(evolution),
+                "--dry-run",
+            ]
+        )
+        == 1
+    )
+    assert "--evolution-db" in capsys.readouterr().err
+    assert not state.exists()
+    assert not evolution.exists()

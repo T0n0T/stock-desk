@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from pydantic import Field, model_serializer
 
@@ -36,6 +37,7 @@ from stock_desk.policy.rules import evaluate_action, get_policy
 from stock_desk.router.health import evaluate_health
 from stock_desk.router.models import (
     DailyPlan,
+    EvolutionAdvisoryDigest,
     InvestorDefinition,
     InvestorStatus,
     OptimizationProposal,
@@ -50,6 +52,9 @@ from stock_desk.store.repository import (
     utc_now,
 )
 
+if TYPE_CHECKING:
+    from stock_desk.evolution.store import EvolutionStore
+
 
 class ToolState(Frozen):
     scope: InvestorScope
@@ -63,12 +68,15 @@ class ToolState(Frozen):
     watchlist: tuple[str, ...] = ()
     active_plans: tuple[ActivePlanView, ...] = ()
     recent_decisions: tuple[RecentDecisionView, ...] = ()
+    evolution_advisories: tuple[dict, ...] = ()
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         result = handler(self)
         if self.broker is None:
             result.pop("broker", None)
+        if not self.evolution_advisories:
+            result.pop("evolution_advisories", None)
         return result
 
 
@@ -102,6 +110,7 @@ class InvestorTools:
         *,
         clock=utc_now,
         broker_store: BrokerStore | None = None,
+        evolution_store: EvolutionStore | None = None,
     ):
         self.definition = InvestorDefinition.model_validate(definition.model_dump(mode="python"))
         self.scope = InvestorScope(
@@ -112,6 +121,7 @@ class InvestorTools:
         self.as_of = dt.date.fromisoformat(str(as_of))
         self._store, self._repo, self._clock = store, InvestorRepository(store), clock
         self._broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
+        self._evolution_store = evolution_store
 
     @staticmethod
     def _project_active_plans(events: list[ResearchEvent]) -> tuple[ActivePlanView, ...]:
@@ -184,6 +194,7 @@ class InvestorTools:
 
     def state(self) -> ToolState:
         broker = self._broker.account_view(self.scope, self.as_of) if self._broker else None
+        advisories = self._project_evolution_advisories()
         with self._store.transaction(write=False):
             snapshots = self._store.snapshots(self.definition, self.as_of)
             all_events = self._repo.events(self.scope, self.as_of)
@@ -207,7 +218,58 @@ class InvestorTools:
                 watchlist=tuple(sorted(code for code, watching in watches.items() if watching)),
                 active_plans=self._project_active_plans(all_events),
                 recent_decisions=self._project_recent_decisions(all_events),
+                evolution_advisories=advisories,
             )
+
+    def _project_evolution_advisories(self) -> tuple[dict, ...]:
+        store = self._evolution_store
+        if store is None:
+            return ()
+
+        summaries = []
+        with store.transaction(write=False):
+            for advisory in reversed(
+                store.list_advisories(investor=self.scope.investor, as_of=self.as_of)
+            ):
+                if (
+                    advisory.scope != self.scope
+                    or not advisory.experiment_id
+                    or advisory.attempt_stats.holdout_passed == 0
+                ):
+                    continue
+                probation = store.get_probation_by_experiment(
+                    advisory.experiment_id, as_of=self.as_of
+                )
+                if (
+                    probation is None
+                    or probation.scope != self.scope
+                    or probation.advisory_id != advisory.advisory_id
+                    or probation.request_id != advisory.request_id
+                ):
+                    continue
+                status = store.latest_probation_status(probation.probation_id, as_of=self.as_of)
+                if status not in {"observing", "ready_for_decision"}:
+                    continue
+                holdout = store.get_experiment(advisory.experiment_id)
+                if (
+                    holdout is None
+                    or holdout.stage != "holdout"
+                    or holdout.verdict != "pass"
+                    or holdout.evaluated_on > self.as_of
+                    or holdout.scope != self.scope
+                    or holdout.request_id != advisory.request_id
+                ):
+                    continue
+                digest = EvolutionAdvisoryDigest.from_advisory(advisory, holdout)
+                summaries.append(
+                    {
+                        **digest.model_dump(mode="json", exclude={"schema_version"}),
+                        "probation_status": status,
+                    }
+                )
+                if len(summaries) == 3:
+                    break
+        return tuple(summaries)
 
     def history(self, ts_code=None, *, current=False) -> ToolHistory:
         if ts_code is not None:
@@ -615,7 +677,7 @@ def investor_tools(
             )
 
     def state() -> ToolState:
-        """Read your account, investor health, watchlist and pending review requests."""
+        """Read your account, investor health, watchlist, review requests and evolution advisories."""
         return bound.state()
 
     def history(ts_code: str | None = None, current: bool = False) -> ToolHistory:
