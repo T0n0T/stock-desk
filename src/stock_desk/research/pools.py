@@ -115,7 +115,7 @@ def _table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
             "WHERE table_schema = 'main' AND table_name = ?",
             [table],
         ).fetchall()
-    except duckdb.Error:
+    except (duckdb.CatalogException, duckdb.BinderException):
         return set()
     return {str(row[0]).lower() for row in rows}
 
@@ -127,6 +127,7 @@ class _PointInTimeMeta:
     name_expr: str
     industry_expr: str
     list_date_expr: str
+    status_filter: str
     cte_params: tuple[object, ...]
     select_params: tuple[object, ...]
 
@@ -160,12 +161,14 @@ def _point_in_time_meta(
         )
         if "list_date" in basic_cols:
             select_params.append(day)
+        status_filter = "AND b.list_status = 'L'" if "list_status" in basic_cols else ""
         return _PointInTimeMeta(
             ctes="",
             joins=" ".join(joins),
             name_expr=name_sources[0] if name_sources else "CAST(NULL AS VARCHAR)",
             industry_expr=industry_sources[0] if industry_sources else "CAST(NULL AS VARCHAR)",
             list_date_expr=list_date_expr,
+            status_filter=status_filter,
             cte_params=(),
             select_params=tuple(select_params),
         )
@@ -270,6 +273,7 @@ def _point_in_time_meta(
         name_expr=name_expr,
         industry_expr=industry_expr,
         list_date_expr=list_date_expr,
+        status_filter="",
         cte_params=tuple(cte_params),
         select_params=tuple(select_params),
     )
@@ -681,6 +685,7 @@ def quality_screen_pool(
             WHERE f.trade_date = ?
               AND f.vol > 0
               AND f.ts_code NOT LIKE '%.BJ'
+              {meta.status_filter}
               AND (
                   {meta.name_expr} IS NULL
                   OR (
@@ -1051,6 +1056,7 @@ def yangjia_emotion_pool(
           AND f.vol > 0
           AND f.amount >= ?
           AND f.ts_code NOT LIKE '%.BJ'
+          {meta.status_filter}
           AND (
               {meta.name_expr} IS NULL
               OR (
@@ -1321,6 +1327,7 @@ def zuoshou_rebound_pool(
           AND f.ts_code IN ({ph_codes})
           AND f.vol > 0
           AND f.ts_code NOT LIKE '%.BJ'
+          {meta.status_filter}
           AND (
               {meta.name_expr} IS NULL
               OR (

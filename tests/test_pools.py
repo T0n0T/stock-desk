@@ -644,24 +644,57 @@ def test_zuoshou_rebound_pool_captures_multiday_engulfing_rebound():
     assert pools.zuoshou_rebound_pool(con_ebb, DAY, top_n=10).height == 0
 
 
-def test_historical_pools_ignore_current_list_status_change(monkeypatch):
+def test_live_pools_filter_inactive_listings_and_historical_pools_ignore_current_list_status_change(
+    monkeypatch,
+):
     monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
     con_q = _create_market_db()
     _seed_quality_db(con_q)
-    before_q = pools.quality_screen_pool(con_q, DAY, top_n=10)["ts_code"].to_list()
+    before_q_pit = pools.quality_screen_pool(con_q, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600519.SH" in before_q_pit
     con_q.execute("UPDATE stock_basic SET list_status = 'D' WHERE ts_code = '600519.SH'")
-    after_q = pools.quality_screen_pool(con_q, DAY, top_n=10)["ts_code"].to_list()
-    assert after_q == before_q
+    assert "600519.SH" not in pools.quality_screen_pool(con_q, DAY, top_n=10)["ts_code"].to_list()
+    assert (
+        pools.quality_screen_pool(con_q, DAY, top_n=10, point_in_time=True)["ts_code"].to_list()
+        == before_q_pit
+    )
 
     con_e = _create_market_db()
     _seed_emotion_and_rebound_db(con_e, ebb=False)
-    before_y = pools.yangjia_emotion_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
-    before_z = pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
+    before_y_pit = pools.yangjia_emotion_pool(con_e, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    before_z_pit = pools.zuoshou_rebound_pool(con_e, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600410.SH" in before_y_pit and "002242.SZ" in before_y_pit
+    assert "600410.SH" in before_z_pit and "002242.SZ" in before_z_pit
     con_e.execute(
         "UPDATE stock_basic SET list_status = 'D' WHERE ts_code IN ('600410.SH', '002242.SZ')"
     )
-    assert pools.yangjia_emotion_pool(con_e, DAY, top_n=10)["ts_code"].to_list() == before_y
-    assert pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list() == before_z
+    live_y = pools.yangjia_emotion_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
+    live_z = pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list()
+    assert "600410.SH" not in live_y and "002242.SZ" not in live_y
+    assert "600410.SH" not in live_z and "002242.SZ" not in live_z
+    assert (
+        pools.yangjia_emotion_pool(con_e, DAY, top_n=10, point_in_time=True)["ts_code"].to_list()
+        == before_y_pit
+    )
+    assert (
+        pools.zuoshou_rebound_pool(con_e, DAY, top_n=10, point_in_time=True)["ts_code"].to_list()
+        == before_z_pit
+    )
+
+
+def test_table_columns_propagates_unexpected_duckdb_errors():
+    class _BrokenCon:
+        def execute(self, *_args, **_kwargs):
+            raise duckdb.IOException("simulated metadata I/O failure")
+
+    with pytest.raises(duckdb.IOException, match="simulated metadata I/O failure"):
+        pools._table_columns(_BrokenCon(), "stock_basic")
 
 
 def test_point_in_time_pools_use_dated_metadata_and_ignore_later_stock_basic_changes(monkeypatch):
