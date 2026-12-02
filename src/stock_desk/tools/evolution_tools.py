@@ -284,6 +284,8 @@ def evolution_tools(session: EvolutionToolSession):
                 raise ValueError("parent experiment scope does not match session scope")
             if parent.stage != "explore":
                 raise ValueError("parent experiment must be an explore experiment")
+            if parent.evaluated_on > session.as_of:
+                raise ValueError("parent experiment evaluated_on exceeds session as_of")
             iteration = parent.iteration + 1
         if iteration > session.max_rounds:
             raise ValueError("max_rounds budget exceeded")
@@ -550,7 +552,9 @@ def evolution_tools(session: EvolutionToolSession):
     ) -> dict[str, Any]:
         session.ensure_open()
         experiments = session.experiments()
-        hypothesis = session.evolution_store.list_hypotheses(request_id=session.request.request_id)
+        hypothesis = session.evolution_store.list_hypotheses(
+            request_id=session.request.request_id, as_of=session.as_of
+        )
         stats = AttemptStats(
             total_experiments=len(experiments),
             val_passed=sum(

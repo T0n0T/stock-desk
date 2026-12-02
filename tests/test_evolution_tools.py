@@ -889,3 +889,58 @@ def test_submit_for_holdout_persisted_session_reconstruction_and_validation(evol
     assert result["holdout_verdict"] == "pass"
     assert result["attempt_stats"]["total_experiments"] == 2
     assert result["attempt_stats"]["holdout_passed"] == 1
+
+
+def test_evolution_tools_replay_ignores_future_hypotheses_and_parent_experiments(
+    evolution_tool_session,
+):
+    from stock_desk.tools.evolution_tools import EvolutionToolSession
+
+    session = evolution_tool_session
+    future_day = session.as_of + dt.timedelta(days=1)
+    future_session = EvolutionToolSession(
+        request=session.request,
+        as_of=future_day,
+        split=session.split,
+        evolution_store=session.evolution_store,
+        duckdb_con=session.duckdb_con,
+        current_factors=session.current_factors,
+        gate=session.gate,
+        price_panel=session.price_panel,
+        factor_context=session.factor_context,
+    )
+    future_tools = {t.__name__: t for t in evolution_tools(future_session)}
+    future_explore = future_tools["run_explore_experiment"](
+        kind="factor_screen",
+        summary="Future-dated exploration attempt.",
+        rationale="Must not leak into earlier replay dates.",
+    )
+
+    assert len(session.evolution_store.list_hypotheses(request_id=session.request.request_id)) == 1
+    assert (
+        session.evolution_store.list_hypotheses(
+            request_id=session.request.request_id, as_of=session.as_of
+        )
+        == ()
+    )
+
+    replay_tools = {t.__name__: t for t in evolution_tools(session)}
+    with pytest.raises(ValueError, match="parent experiment evaluated_on exceeds session as_of"):
+        replay_tools["run_explore_experiment"](
+            kind="factor_screen",
+            summary="Attempt to branch from a future parent.",
+            rationale="Should be blocked by as_of replay guard.",
+            parent_experiment_id=future_explore["experiment_id"],
+        )
+
+    rejected = replay_tools["record_no_viable_candidate"](
+        style_fit_note="No viable factor on replay date.",
+        summary="Replay rejection must not attach future hypothesis.",
+    )
+    advisories = session.evolution_store.list_advisories(
+        request_id=session.request.request_id, as_of=session.as_of
+    )
+    assert len(advisories) == 1
+    assert advisories[0].advisory_id == rejected["advisory_id"]
+    assert advisories[0].hypothesis_id is None
+    assert advisories[0].attempt_stats.total_experiments == 0

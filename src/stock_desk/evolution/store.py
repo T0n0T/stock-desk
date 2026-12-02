@@ -266,6 +266,7 @@ class EvolutionStore:
         *,
         investor: str | None = None,
         request_id: str | None = None,
+        as_of: dt.date | None = None,
     ) -> tuple[EvolutionHypothesis, ...]:
         if self._missing:
             return ()
@@ -277,6 +278,9 @@ class EvolutionStore:
         if request_id:
             clauses.append("request_id = ?")
             params.append(request_id)
+        if as_of:
+            clauses.append("created_on <= ?")
+            params.append(as_of.isoformat())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.con.execute(
             f"SELECT payload FROM evolution_hypotheses {where} ORDER BY created_on, id",
