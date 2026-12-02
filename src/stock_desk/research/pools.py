@@ -285,7 +285,7 @@ def _q(con: duckdb.DuckDBPyConnection, sql: str, params: list | None = None) -> 
     rows = cur.fetchall()
     if not rows:
         return pl.DataFrame({c: [] for c in cols})
-    return pl.DataFrame(rows, schema=cols, orient="row")
+    return pl.DataFrame(rows, schema=cols, orient="row", infer_schema_length=None)
 
 
 def _recent_trade_dates(con: duckdb.DuckDBPyConnection, day: dt.date, count: int) -> list[dt.date]:
