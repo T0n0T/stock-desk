@@ -29,15 +29,7 @@ from stock_desk.investor.models import ActionAudit, InvestorScope
 from stock_desk.research import stock_cache
 
 
-@lru_cache(maxsize=4)
-def _load_exchange_calendar(
-    db_path: str, mtime_ns: int
-) -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
-    del mtime_ns
-    with stock_cache.connect(Path(db_path)) as con:
-        rows = con.execute(
-            "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date"
-        ).fetchall()
+def _normalize_weekday_dates(rows: Sequence[tuple[object, ...]]) -> list[dt.date]:
     dates: list[dt.date] = []
     for (value,) in rows:
         day = (
@@ -49,7 +41,19 @@ def _load_exchange_calendar(
         )
         if day.weekday() < 5:
             dates.append(day)
-    unique_sorted = tuple(sorted(set(dates)))
+    return dates
+
+
+@lru_cache(maxsize=4)
+def _load_exchange_calendar(
+    db_path: str, mtime_ns: int
+) -> tuple[frozenset[dt.date], tuple[dt.date, ...]]:
+    del mtime_ns
+    with stock_cache.connect(Path(db_path)) as con:
+        rows = con.execute(
+            "SELECT trade_date FROM cache_trade_calendar ORDER BY trade_date"
+        ).fetchall()
+    unique_sorted = tuple(sorted(set(_normalize_weekday_dates(rows))))
     return frozenset(unique_sorted), unique_sorted
 
 
@@ -130,18 +134,7 @@ class ProbationTracker:
                 ).fetchall()
             except duckdb.Error:
                 return []
-            dates: list[dt.date] = []
-            for (value,) in rows:
-                day = (
-                    value.date()
-                    if isinstance(value, dt.datetime)
-                    else value
-                    if isinstance(value, dt.date)
-                    else dt.date.fromisoformat(str(value)[:10])
-                )
-                if day.weekday() < 5:
-                    dates.append(day)
-            return dates
+            return _normalize_weekday_dates(rows)
         _, cal_sorted = self._resolve_calendar()
         lo = bisect_right(cal_sorted, start_exclusive)
         hi = bisect_right(cal_sorted, end_inclusive)
@@ -578,26 +571,27 @@ class ProbationTracker:
 
     @staticmethod
     def _blocks(registry: FactorRegistry, observation: FactorObservation | None) -> bool:
-        if observation is None or observation.value is None or not math.isfinite(observation.value):
+        if observation is None:
+            return False
+        if observation.label in {"block", "blocked", "fail", "reject", "overextended"}:
+            return True
+        if observation.value is None or not math.isfinite(observation.value):
             return False
         value = observation.value
         factor_id = observation.factor_id
-        direction = registry.get(observation.factor_id, observation.factor_version).spec.direction
         if factor_id in {"bias_6", "bias_12"}:
             return value > 8.0
         if factor_id in {"rsi_6", "rsi_12"}:
             return value >= 80.0
         if factor_id == "kdj_j":
             return value >= 100.0
-        # The semantic metadata is not carried by FactorObservation. These
-        # generic rules cover custom indicators with familiar units.
-        return (
-            value < 0.0
-            if direction == "higher_better"
-            else value > 0.0
-            if direction == "lower_better"
-            else False
-        )
+        spec = registry.get(observation.factor_id, observation.factor_version).spec
+        if spec.unit in {"z", "zscore"}:
+            if spec.direction == "higher_better":
+                return value <= -2.0
+            if spec.direction == "lower_better":
+                return value >= 2.0
+        return False
 
     @staticmethod
     def _highlights(registry: FactorRegistry, observation: FactorObservation | None) -> bool:
@@ -611,14 +605,13 @@ class ProbationTracker:
             return value <= 25.0
         if factor_id == "kdj_j":
             return value <= 0.0
-        direction = registry.get(observation.factor_id, observation.factor_version).spec.direction
-        return (
-            value > 0.0
-            if direction == "higher_better"
-            else value < 0.0
-            if direction == "lower_better"
-            else False
-        )
+        spec = registry.get(observation.factor_id, observation.factor_version).spec
+        if spec.unit in {"z", "zscore"}:
+            if spec.direction == "higher_better":
+                return value >= 2.0
+            if spec.direction == "lower_better":
+                return value <= -2.0
+        return False
 
     @staticmethod
     def _orient_score(direction: str, value: float) -> float | None:

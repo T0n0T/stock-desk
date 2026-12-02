@@ -1587,6 +1587,7 @@ def test_same_day_retry_skips_factor_recomputation_and_still_settles(tmp_path):
         version="1",
         name="Counting Filter",
         category="price_volume",
+        unit="zscore",
         direction="lower_better",
         as_of_rule="static",
         description="test",
@@ -1637,3 +1638,30 @@ def test_same_day_retry_skips_factor_recomputation_and_still_settles(tmp_path):
         assert len(stls) == 1
         assert stls[0].settled_on == day2
         assert stls[0].realized_return_delta == pytest.approx(0.05)
+
+
+def test_direction_alone_does_not_block_or_highlight_generic_filters(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="pe_ttm",
+        role="context_filter",
+        interpretation="valuation filter without explicit threshold",
+    )
+    peer = "000002.SZ"
+    day = dt.date(2026, 11, 26)
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=5, bindings=(binding,))
+        tracker = _tracker(store)
+        obs = tracker.advance_day(
+            day,
+            evidence_by_scope={
+                probation.scope: {
+                    CODE: _evidence(day, pe_ttm=15.0),
+                    peer: _evidence(day, pe_ttm=12.0),
+                }
+            },
+            actions_by_scope={probation.scope: (_action(probation.scope, day),)},
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _c, _d: None,
+        )[0]
+        effects = {d.ts_code: d.candidate_effect for d in obs.counterfactual_diffs}
+        assert effects == {CODE: "aligned", peer: "aligned"}
