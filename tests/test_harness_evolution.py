@@ -38,6 +38,7 @@ from stock_desk.tools.investor_tools import InvestorTools, investor_tools
 from stock_desk.tools.router_tools import (
     COMPACT_COUNTERFACTUAL_DAYS,
     COMPACT_DIFFS_PER_DAY,
+    COMPACT_FACTOR_VALUES_LIMIT,
     COMPACT_PROBATION_LIMIT,
     compact_report,
 )
@@ -555,7 +556,7 @@ def test_compact_report_bounds_large_evolution_histories(tmp_path):
                     baseline_action="buy",
                     candidate_effect="would_block",
                     reason="x" * 300,
-                    factor_values={CANDIDATE: 80.0 + idx},
+                    factor_values={f"factor_{i:02d}": 80.0 + i for i in range(12)},
                 )
                 for idx in range(10)
             )
@@ -589,7 +590,9 @@ def test_compact_report_bounds_large_evolution_histories(tmp_path):
     assert len(first["counterfactual_details"]) == COMPACT_COUNTERFACTUAL_DAYS
     assert first["counterfactual_details"][-1]["trade_date"] == str(START + dt.timedelta(days=11))
     assert len(first["counterfactual_details"][0]["counterfactual_diffs"]) == COMPACT_DIFFS_PER_DAY
-    assert len(first["counterfactual_details"][0]["counterfactual_diffs"][0]["reason"]) <= 140
+    first_diff = first["counterfactual_details"][0]["counterfactual_diffs"][0]
+    assert len(first_diff["reason"]) <= 140
+    assert len(first_diff["factor_values"]) == COMPACT_FACTOR_VALUES_LIMIT
 
 
 def test_evolution_list_attributes_attempts_per_hypothesis(tmp_path, capsys):

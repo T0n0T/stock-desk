@@ -9,6 +9,7 @@ COMPACT_DIFFS_PER_DAY = 6
 COMPACT_EXPLANATIONS_LIMIT = 4
 COMPACT_METRICS_LIMIT = 4
 COMPACT_NOTES_LIMIT = 3
+COMPACT_FACTOR_VALUES_LIMIT = 6
 
 
 def _clip(value, limit=LIST_ITEM_LIMIT):
@@ -238,7 +239,12 @@ def _compact_probation(item) -> dict:
                         "baseline_action": diff.baseline_action,
                         "candidate_effect": diff.candidate_effect,
                         "reason": _clip(diff.reason, 140),
-                        "factor_values": dict(diff.factor_values),
+                        "factor_values": {
+                            _clip(key, 60): value
+                            for key, value in sorted(diff.factor_values.items())[
+                                :COMPACT_FACTOR_VALUES_LIMIT
+                            ]
+                        },
                         "horizon_days": diff.horizon_days,
                         "settled_on": diff.settled_on.isoformat() if diff.settled_on else None,
                         "realized_return_delta": diff.realized_return_delta,
