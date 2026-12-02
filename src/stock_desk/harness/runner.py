@@ -1,6 +1,7 @@
 """Host sequencing and durable output for the Deep Agents workflow."""
 
 import datetime as dt
+import inspect
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
@@ -60,7 +61,13 @@ def market_now() -> dt.datetime:
 
 
 @contextmanager
-def _workspace(path: Path, *, dry_run: bool, temporary_replay: bool):
+def _workspace(
+    path: Path,
+    *,
+    dry_run: bool,
+    temporary_replay: bool,
+    as_of: dt.date | None = None,
+):
     if not dry_run:
         with StateStore(path, threaded=True, temporary_replay=temporary_replay) as store:
             yield store
@@ -71,7 +78,10 @@ def _workspace(path: Path, *, dry_run: bool, temporary_replay: bool):
     ):
         if path.exists():
             with StateStore(path, read_only=True) as source:
-                source.con.backup(store.con)
+                if as_of is not None:
+                    source.copy_as_of(store, as_of)
+                else:
+                    source.con.backup(store.con)
         yield store
 
 
@@ -95,21 +105,34 @@ def _broker_workspace(path: Path | None, *, dry_run: bool):
 
 
 @contextmanager
-def _evolution_workspace(path: Path | None, *, dry_run: bool):
+def _evolution_workspace(
+    path: Path | None,
+    *,
+    dry_run: bool,
+    temporary_replay: bool = False,
+    as_of: dt.date | None = None,
+):
     if path is None:
         yield None
         return
     if not dry_run:
-        with EvolutionStore(path, threaded=True) as store:
+        with EvolutionStore(path, threaded=True, temporary_replay=temporary_replay) as store:
             yield store
         return
     with (
         TemporaryDirectory(prefix="stock-desk-evolution-preview-") as folder,
-        EvolutionStore(Path(folder) / "evolution.sqlite3", threaded=True) as store,
+        EvolutionStore(
+            Path(folder) / "evolution.sqlite3",
+            threaded=True,
+            temporary_replay=True,
+        ) as store,
     ):
         if path.exists():
             with EvolutionStore(path, read_only=True) as source:
-                source.con.backup(store.con)
+                if as_of is not None:
+                    source.copy_as_of(store, as_of)
+                else:
+                    source.con.backup(store.con)
         yield store
 
 
@@ -118,17 +141,22 @@ def _pool_universe_for_window(
     pool_name: str | None,
     dates: Sequence[dt.date],
 ) -> tuple[str, ...]:
-    pool_fn = {
-        "quality_screen": lambda day: quality_screen_pool(con, day, top_n=10),
-        "yangjia_emotion_pool": lambda day: yangjia_emotion_pool(con, day, top_n=10),
-        "zuoshou_rebound_pool": lambda day: zuoshou_rebound_pool(con, day, top_n=10),
+    raw_pool_fn = {
+        "quality_screen": quality_screen_pool,
+        "yangjia_emotion_pool": yangjia_emotion_pool,
+        "zuoshou_rebound_pool": zuoshou_rebound_pool,
     }.get(pool_name or "")
-    if pool_fn is None:
+    if raw_pool_fn is None:
         return ()
+    supports_pit = "point_in_time" in inspect.signature(raw_pool_fn).parameters
     codes: dict[str, None] = {}
     for day in dates:
         try:
-            frame = pool_fn(day)
+            frame = (
+                raw_pool_fn(con, day, top_n=10, point_in_time=True)
+                if supports_pit
+                else raw_pool_fn(con, day, top_n=10)
+            )
         except DuckDBError:
             return ()
         if "ts_code" not in frame.columns:
@@ -673,25 +701,42 @@ class _Run:
                 ):
                     broker.submit_from_audit(audit, submitted_on=self.as_of, tif=tif)
 
-    def review(self):
+    def review(self) -> tuple[str, ...]:
         prepared = self.report(persist=True)
+        pending_ids = {
+            request.request_id
+            for item in prepared.investors
+            for request in item.requests
+            if request.proposal is None
+        }
         pending = {
             item.definition.investor
             for item in prepared.investors
             if any(request.proposal is None for request in item.requests)
         }
-        if pending:
-            children = [
-                self.child(
-                    name,
-                    investor_tools(self.investors[name], None, None, review_only=True),
-                    f"业务日期 {self.as_of}。用 state 获取自身待答问题并用 respond_review 提交原因、优化候选和可重复验证计划。",
-                )
-                for name in sorted(pending)
-            ]
-            self.phase("review", "为每个可用子角色调用 task，要求回答自身待答追问。", children)
-            if any(self.investors[name].state().pending_requests for name in pending):
-                self.errors.append("review: pending requests remain unanswered")
+        if not pending:
+            return ()
+        children = [
+            self.child(
+                name,
+                investor_tools(self.investors[name], None, None, review_only=True),
+                f"业务日期 {self.as_of}。用 state 获取自身待答问题并用 respond_review 提交原因、优化候选和可重复验证计划。",
+            )
+            for name in sorted(pending)
+        ]
+        self.phase("review", "为每个可用子角色调用 task，要求回答自身待答追问。", children)
+        if any(self.investors[name].state().pending_requests for name in pending):
+            self.errors.append("review: pending requests remain unanswered")
+        answered: list[str] = []
+        for name in sorted(pending):
+            for request in self.store.requests(self.investors[name].definition, self.as_of):
+                if (
+                    request.request_id in pending_ids
+                    and request.proposal is not None
+                    and request.proposal.submitted_on <= self.as_of
+                ):
+                    answered.append(request.request_id)
+        return tuple(answered)
 
     def advance_probations(self):
         if self.evolution_store is None:
@@ -702,7 +747,8 @@ class _Run:
             trackable_probations = [
                 probation
                 for probation in self.evolution_store.list_probations(as_of=self.as_of)
-                if probation.scope in selected_scopes
+                if probation.started_on < self.as_of
+                and probation.scope in selected_scopes
                 and self.evolution_store.latest_probation_status(
                     probation.probation_id, as_of=self.as_of
                 )
@@ -729,8 +775,10 @@ class _Run:
                 nav_by_scope[bound.scope] = snapshots[-1].unit_nav if snapshots else None
 
             with stock_cache.connect() as con:
-                # Fail visibly into self.errors when the DuckDB calendar/price table is missing.
-                con.execute("SELECT 1 FROM stock_stk_factor_pro LIMIT 1").fetchone()
+                # Fail visibly into self.errors when the DuckDB calendar/price table is missing or malformed.
+                con.execute(
+                    "SELECT trade_date, ts_code, close_qfq FROM stock_stk_factor_pro LIMIT 1"
+                ).fetchone()
 
                 def price_lookup(ts_code: str, day: dt.date) -> float | None:
                     if day > self.as_of:
@@ -754,16 +802,18 @@ class _Run:
         except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
             self.errors.append(f"probation: {type(exc).__name__}: {exc}")
 
-    def evolve(self):
-        if self.evolution_store is None:
+    def evolve(self, request_ids: Sequence[str] = ()):
+        if self.evolution_store is None or not request_ids:
             return
+        eligible_ids = frozenset(request_ids)
 
         try:
             requests = [
                 request
                 for bound in self.investors.values()
                 for request in self.store.requests(bound.definition, self.as_of)
-                if request.proposal is not None
+                if request.request_id in eligible_ids
+                and request.proposal is not None
                 and request.proposal.submitted_on <= self.as_of
                 and not self.evolution_store.list_experiments(
                     request_id=request.request_id, as_of=self.as_of
@@ -851,6 +901,12 @@ class _Run:
                             "仅追加假设、实验和建议。",
                             [researcher],
                         )
+                        if not self.evolution_store.list_advisories(
+                            request_id=request.request_id, as_of=self.as_of
+                        ):
+                            self.errors.append(
+                                f"evolve {request.request_id}: no terminal advisory recorded"
+                            )
                     except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
                         self.errors.append(
                             f"evolve {request.request_id}: {type(exc).__name__}: {exc}"
@@ -920,9 +976,19 @@ def run_harness(
     broker_path = Path(broker_db) if broker_db is not None else None
     evolution_path = Path(evolution_db) if evolution_db is not None else None
     with (
-        _workspace(Path(state_db), dry_run=dry_run, temporary_replay=temporary_replay) as store,
+        _workspace(
+            Path(state_db),
+            dry_run=dry_run,
+            temporary_replay=temporary_replay,
+            as_of=as_of,
+        ) as store,
         _broker_workspace(broker_path, dry_run=dry_run) as broker_store,
-        _evolution_workspace(evolution_path, dry_run=dry_run) as evolution_store,
+        _evolution_workspace(
+            evolution_path,
+            dry_run=dry_run,
+            temporary_replay=temporary_replay,
+            as_of=as_of,
+        ) as evolution_store,
     ):
         run = _Run(
             resolve_model(model),
@@ -968,8 +1034,8 @@ def run_harness(
                 with store.transaction():
                     settle_paper(PaperLedger(store), report)
             run.advance_probations()
-        run.review()
-        run.evolve()
+        answered_request_ids = run.review()
+        run.evolve(answered_request_ids)
         summary = run.phase(
             "summary",
             "读取 report_summary 并概括已记录的判断、审计、净值和复盘状态。",

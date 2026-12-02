@@ -107,13 +107,10 @@ class ProbationTracker:
         if as_of.weekday() >= 5:
             return False
         if duckdb_con is not None:
-            try:
-                row = duckdb_con.execute(
-                    "SELECT 1 FROM stock_stk_factor_pro WHERE trade_date = ? LIMIT 1",
-                    [as_of],
-                ).fetchone()
-            except duckdb.Error:
-                return False
+            row = duckdb_con.execute(
+                "SELECT 1 FROM stock_stk_factor_pro WHERE trade_date = ? LIMIT 1",
+                [as_of],
+            ).fetchone()
             return row is not None
         cal_set, _ = self._resolve_calendar()
         return as_of in cal_set
@@ -126,14 +123,11 @@ class ProbationTracker:
         duckdb_con: duckdb.DuckDBPyConnection | None,
     ) -> list[dt.date]:
         if duckdb_con is not None:
-            try:
-                rows = duckdb_con.execute(
-                    "SELECT DISTINCT trade_date FROM stock_stk_factor_pro "
-                    "WHERE trade_date > ? AND trade_date <= ? ORDER BY trade_date",
-                    [start_exclusive, end_inclusive],
-                ).fetchall()
-            except duckdb.Error:
-                return []
+            rows = duckdb_con.execute(
+                "SELECT DISTINCT trade_date FROM stock_stk_factor_pro "
+                "WHERE trade_date > ? AND trade_date <= ? ORDER BY trade_date",
+                [start_exclusive, end_inclusive],
+            ).fetchall()
             return _normalize_weekday_dates(rows)
         _, cal_sorted = self._resolve_calendar()
         lo = bisect_right(cal_sorted, start_exclusive)
@@ -156,6 +150,8 @@ class ProbationTracker:
         allowed_scopes = frozenset(scopes) if scopes is not None else None
         results: list[ProbationObservation] = []
         for probation in self.store.list_probations(as_of=as_of):
+            if probation.started_on >= as_of:
+                continue
             if allowed_scopes is not None and probation.scope not in allowed_scopes:
                 continue
             with self.store.transaction():
@@ -220,8 +216,8 @@ class ProbationTracker:
         notes: list[str] = []
         observation: ProbationObservation
         if existing is None:
-            experiment = self.store.get_experiment(probation.experiment_id)
-            hypothesis = self.store.get_hypothesis(probation.hypothesis_id)
+            experiment = self.store.get_experiment(probation.experiment_id, as_of=as_of)
+            hypothesis = self.store.get_hypothesis(probation.hypothesis_id, as_of=as_of)
             bindings: tuple[StrategyFactorBinding, ...] = ()
             registry = self.registry.clone()
             if experiment is None:
@@ -671,7 +667,7 @@ class ProbationTracker:
     ) -> None:
         settled_keys = {
             (item.source_trade_date, item.ts_code, item.horizon_days)
-            for item in self.store.list_probation_settlements(probation.probation_id)
+            for item in self.store.list_probation_settlements(probation.probation_id, as_of=as_of)
         }
         for observation in observations:
             if observation.trade_date >= as_of:

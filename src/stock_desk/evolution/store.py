@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Self
@@ -149,10 +150,17 @@ class EvolutionStore:
         path: Path = DEFAULT_EVOLUTION_DB,
         *,
         read_only: bool = False,
+        temporary_replay: bool = False,
         threaded: bool = False,
     ) -> None:
         self.path = Path(path)
         self.read_only = read_only
+        self.temporary_replay = temporary_replay
+        if temporary_replay and (
+            self.path.resolve() == DEFAULT_EVOLUTION_DB.resolve()
+            or not self.path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+        ):
+            raise ValueError("replay requires an explicit temporary evolution store")
         self._missing = read_only and not self.path.exists()
         if read_only and not self._missing:
             self.con = sqlite3.connect(
@@ -211,6 +219,98 @@ class EvolutionStore:
     def _has_table(self, table: str) -> bool:
         return not self._missing and table in self._tables
 
+    def copy_as_of(self, target: EvolutionStore, as_of: dt.date) -> None:
+        """Copy only records visible on or before ``as_of`` into an empty writable target store."""
+        target._writable()
+        if self._missing:
+            return
+        cutoff = as_of.isoformat()
+        with target.transaction():
+            for table, query, params in (
+                (
+                    "evolution_hypotheses",
+                    "SELECT * FROM evolution_hypotheses WHERE created_on <= ?",
+                    (cutoff,),
+                ),
+                (
+                    "evolution_experiments",
+                    (
+                        "SELECT e.* FROM evolution_experiments e "
+                        "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ?"
+                    ),
+                    (cutoff, cutoff),
+                ),
+                (
+                    "evolution_approvals",
+                    (
+                        "SELECT a.* FROM evolution_approvals a "
+                        "JOIN evolution_experiments e ON e.id = a.experiment_id "
+                        "JOIN evolution_hypotheses h ON h.id = a.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ? AND a.decided_on <= ?"
+                    ),
+                    (cutoff, cutoff, cutoff),
+                ),
+                (
+                    "evolution_advisories",
+                    "SELECT * FROM evolution_advisories WHERE created_on <= ?",
+                    (cutoff,),
+                ),
+                (
+                    "evolution_probations",
+                    (
+                        "SELECT p.* FROM evolution_probations p "
+                        "JOIN evolution_experiments e ON e.id = p.experiment_id "
+                        "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ? AND p.started_on <= ?"
+                    ),
+                    (cutoff, cutoff, cutoff),
+                ),
+                (
+                    "evolution_probation_observations",
+                    (
+                        "SELECT o.* FROM evolution_probation_observations o "
+                        "JOIN evolution_probations p ON p.id = o.probation_id "
+                        "JOIN evolution_experiments e ON e.id = p.experiment_id "
+                        "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ? "
+                        "AND p.started_on <= ? AND o.trade_date <= ?"
+                    ),
+                    (cutoff, cutoff, cutoff, cutoff),
+                ),
+                (
+                    "evolution_probation_events",
+                    (
+                        "SELECT ev.* FROM evolution_probation_events ev "
+                        "JOIN evolution_probations p ON p.id = ev.probation_id "
+                        "JOIN evolution_experiments e ON e.id = p.experiment_id "
+                        "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ? "
+                        "AND p.started_on <= ? AND ev.event_date <= ?"
+                    ),
+                    (cutoff, cutoff, cutoff, cutoff),
+                ),
+                (
+                    "evolution_probation_settlements",
+                    (
+                        "SELECT s.* FROM evolution_probation_settlements s "
+                        "JOIN evolution_probations p ON p.id = s.probation_id "
+                        "JOIN evolution_experiments e ON e.id = p.experiment_id "
+                        "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
+                        "WHERE h.created_on <= ? AND e.evaluated_on <= ? "
+                        "AND p.started_on <= ? AND s.settled_on <= ?"
+                    ),
+                    (cutoff, cutoff, cutoff, cutoff),
+                ),
+            ):
+                if not self._has_table(table):
+                    continue
+                rows = self.con.execute(query, params).fetchall()
+                if not rows:
+                    continue
+                placeholders = ",".join("?" for _ in rows[0])
+                target.con.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+
     @contextmanager
     def transaction(self, *, write: bool = True):
         if write:
@@ -253,12 +353,17 @@ class EvolutionStore:
             )
         return hypothesis
 
-    def get_hypothesis(self, hypothesis_id: str) -> EvolutionHypothesis | None:
+    def get_hypothesis(
+        self, hypothesis_id: str, *, as_of: dt.date | None = None
+    ) -> EvolutionHypothesis | None:
         if self._missing:
             return None
-        row = self.con.execute(
-            "SELECT payload FROM evolution_hypotheses WHERE id = ?", (hypothesis_id,)
-        ).fetchone()
+        query = "SELECT payload FROM evolution_hypotheses WHERE id = ?"
+        params: list[str] = [hypothesis_id]
+        if as_of:
+            query += " AND created_on <= ?"
+            params.append(as_of.isoformat())
+        row = self.con.execute(query, params).fetchone()
         return EvolutionHypothesis.model_validate_json(row[0]) if row else None
 
     def list_hypotheses(
@@ -321,12 +426,17 @@ class EvolutionStore:
             )
         return experiment
 
-    def get_experiment(self, experiment_id: str) -> EvolutionExperiment | None:
+    def get_experiment(
+        self, experiment_id: str, *, as_of: dt.date | None = None
+    ) -> EvolutionExperiment | None:
         if self._missing:
             return None
-        row = self.con.execute(
-            "SELECT payload FROM evolution_experiments WHERE id = ?", (experiment_id,)
-        ).fetchone()
+        query = "SELECT payload FROM evolution_experiments WHERE id = ?"
+        params: list[str] = [experiment_id]
+        if as_of:
+            query += " AND evaluated_on <= ?"
+            params.append(as_of.isoformat())
+        row = self.con.execute(query, params).fetchone()
         return EvolutionExperiment.model_validate_json(row[0]) if row else None
 
     def list_experiments(
@@ -444,6 +554,18 @@ class EvolutionStore:
                 if existing != probation:
                     raise ValueError(f"probation conflict: {probation.probation_id}")
                 return existing
+            experiment = self.get_experiment(probation.experiment_id)
+            if experiment is None:
+                raise ValueError(f"unknown experiment: {probation.experiment_id}")
+            hypothesis = self.get_hypothesis(probation.hypothesis_id)
+            if hypothesis is None:
+                raise ValueError(f"unknown hypothesis: {probation.hypothesis_id}")
+            if experiment.hypothesis_id != probation.hypothesis_id:
+                raise ValueError("probation hypothesis_id does not match experiment")
+            if experiment.evaluated_on > probation.started_on:
+                raise ValueError("probation started_on precedes experiment evaluated_on")
+            if hypothesis.created_on > probation.started_on:
+                raise ValueError("probation started_on precedes hypothesis created_on")
             self.con.execute(
                 "INSERT INTO evolution_probations "
                 "(id, experiment_id, request_id, investor, account, version, started_on, payload) "

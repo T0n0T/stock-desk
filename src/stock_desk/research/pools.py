@@ -108,6 +108,154 @@ def classify_sector_archetype(industry: str | None) -> str:
     return "general_franchise"
 
 
+def _table_columns(con: duckdb.DuckDBPyConnection, table: str) -> set[str]:
+    try:
+        rows = con.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'main' AND table_name = ?",
+            [table],
+        ).fetchall()
+    except duckdb.Error:
+        return set()
+    return {str(row[0]).lower() for row in rows}
+
+
+@dataclass(frozen=True)
+class _PointInTimeMeta:
+    ctes: str
+    joins: str
+    name_expr: str
+    industry_expr: str
+    list_date_expr: str
+    cte_params: tuple[object, ...]
+    select_params: tuple[object, ...]
+
+
+def _point_in_time_meta(
+    con: duckdb.DuckDBPyConnection,
+    day: dt.date,
+    *,
+    point_in_time: bool,
+) -> _PointInTimeMeta:
+    """Resolve dated name/ST/industry metadata without leaking current stock_basic changes."""
+    ctes: list[str] = []
+    joins: list[str] = []
+    cte_params: list[object] = []
+    select_params: list[object] = []
+    name_sources: list[str] = []
+    industry_sources: list[str] = []
+
+    nc_cols = _table_columns(con, "stock_namechange")
+    if {"ts_code", "name", "start_date"} <= nc_cols:
+        if "end_date" in nc_cols:
+            nc_where = "start_date <= ? AND (end_date IS NULL OR end_date > ?)"
+            cte_params.extend([day, day])
+        else:
+            nc_where = "start_date <= ?"
+            cte_params.append(day)
+        ctes.append(
+            f"""pit_namechange AS (
+                SELECT ts_code, name
+                FROM (
+                    SELECT ts_code, name,
+                           ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY start_date DESC) AS rn
+                    FROM stock_namechange
+                    WHERE {nc_where}
+                ) t
+                WHERE rn = 1
+            )"""
+        )
+        joins.append("LEFT JOIN pit_namechange nc ON nc.ts_code = f.ts_code")
+        name_sources.append("nc.name")
+
+    ll_cols = _table_columns(con, "stock_limit_list_ths")
+    if {"ts_code", "trade_date", "name"} <= ll_cols:
+        ctes.append(
+            """pit_limit_name AS (
+                SELECT ts_code, name
+                FROM (
+                    SELECT ts_code, name,
+                           ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
+                    FROM stock_limit_list_ths
+                    WHERE trade_date <= ? AND name IS NOT NULL AND TRIM(name) <> ''
+                ) t
+                WHERE rn = 1
+            )"""
+        )
+        cte_params.append(day)
+        joins.append("LEFT JOIN pit_limit_name ll ON ll.ts_code = f.ts_code")
+        name_sources.append("ll.name")
+
+    sw_cols = _table_columns(con, "index_sw_member")
+    sw_name_cols = [col for col in ("l3_name", "l2_name", "l1_name") if col in sw_cols]
+    if {"ts_code", "in_date"} <= sw_cols and sw_name_cols:
+        if "out_date" in sw_cols:
+            sw_where = "in_date <= ? AND (out_date IS NULL OR out_date > ?)"
+            cte_params.extend([day, day])
+        else:
+            sw_where = "in_date <= ?"
+            cte_params.append(day)
+        sw_expr = (
+            sw_name_cols[0] if len(sw_name_cols) == 1 else f"COALESCE({', '.join(sw_name_cols)})"
+        )
+        ctes.append(
+            f"""pit_sw_industry AS (
+                SELECT ts_code, industry
+                FROM (
+                    SELECT ts_code, {sw_expr} AS industry,
+                           ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY in_date DESC) AS rn
+                    FROM index_sw_member
+                    WHERE {sw_where}
+                ) t
+                WHERE rn = 1
+            )"""
+        )
+        joins.append("LEFT JOIN pit_sw_industry sw ON sw.ts_code = f.ts_code")
+        industry_sources.append("sw.industry")
+
+    basic_cols = _table_columns(con, "stock_basic")
+    need_basic = bool(basic_cols) and (not point_in_time or "list_date" in basic_cols)
+    if need_basic:
+        joins.append("LEFT JOIN stock_basic b ON b.ts_code = f.ts_code")
+        if not point_in_time:
+            if "name" in basic_cols:
+                name_sources.append("b.name")
+            if "industry" in basic_cols:
+                industry_sources.append("b.industry")
+
+    name_expr = (
+        "CAST(NULL AS VARCHAR)"
+        if not name_sources
+        else name_sources[0]
+        if len(name_sources) == 1
+        else f"COALESCE({', '.join(name_sources)})"
+    )
+    industry_expr = (
+        "CAST(NULL AS VARCHAR)"
+        if not industry_sources
+        else industry_sources[0]
+        if len(industry_sources) == 1
+        else f"COALESCE({', '.join(industry_sources)})"
+    )
+    if need_basic and "list_date" in basic_cols:
+        list_date_expr = (
+            "CASE WHEN b.list_date IS NOT NULL AND b.list_date <= ? THEN b.list_date ELSE NULL END"
+        )
+        select_params.append(day)
+    else:
+        list_date_expr = "CAST(NULL AS DATE)"
+
+    return _PointInTimeMeta(
+        ctes=", ".join(ctes),
+        joins=" ".join(joins),
+        name_expr=name_expr,
+        industry_expr=industry_expr,
+        list_date_expr=list_date_expr,
+        cte_params=tuple(cte_params),
+        select_params=tuple(select_params),
+    )
+
+
 def _q(con: duckdb.DuckDBPyConnection, sql: str, params: list | None = None) -> pl.DataFrame:
     cur = con.execute(sql, params or [])
     cols = [d[0] for d in cur.description]
@@ -474,6 +622,7 @@ def quality_screen_pool(
     max_pe_quantile_5y: float = 50.0,
     max_share_expansion_pct: float = 20.0,
     fundamentals_fetcher: Callable[[str, dt.date], fund_mod.Fundamentals] | None = None,
+    point_in_time: bool = False,
 ) -> pl.DataFrame:
     """巴菲特两阶段多估值锚 + 产业穿透候选池。
 
@@ -495,26 +644,31 @@ def quality_screen_pool(
     pre_limit = max(top_n * preselect_multiplier, top_n)
     # Stage 1 SQL 放宽取前 200 只再由产业穿透 + 多估值锚综合分精选 pre_limit，避免单一排序误杀蓝筹
     sql_limit = max(pre_limit * 5, 200)
+    meta = _point_in_time_meta(con, day, point_in_time=point_in_time)
+    meta_cte_prefix = f"{meta.ctes}, " if meta.ctes else ""
 
     stage1 = _q(
         con,
-        """
-        WITH cur AS (
-            SELECT f.ts_code, b.name, b.industry, b.list_date,
+        f"""
+        WITH {meta_cte_prefix}cur AS (
+            SELECT f.ts_code,
+                   {meta.name_expr} AS name,
+                   {meta.industry_expr} AS industry,
+                   {meta.list_date_expr} AS list_date,
                    f.close_qfq AS close, f.pe_ttm, f.pb, f.dv_ttm,
                    f.total_mv, f.total_share, f.turnover_rate, f.amount
             FROM stock_stk_factor_pro f
-            LEFT JOIN stock_basic b ON b.ts_code = f.ts_code
+            {meta.joins}
             WHERE f.trade_date = ?
               AND f.vol > 0
               AND f.ts_code NOT LIKE '%.BJ'
               AND (
-                  b.name IS NULL
+                  {meta.name_expr} IS NULL
                   OR (
-                      UPPER(b.name) NOT LIKE 'ST%'
-                      AND UPPER(b.name) NOT LIKE '*ST%'
-                      AND UPPER(b.name) NOT LIKE 'SST%'
-                      AND b.name NOT LIKE '%退%'
+                      UPPER({meta.name_expr}) NOT LIKE 'ST%'
+                      AND UPPER({meta.name_expr}) NOT LIKE '*ST%'
+                      AND UPPER({meta.name_expr}) NOT LIKE 'SST%'
+                      AND {meta.name_expr} NOT LIKE '%退%'
                   )
               )
               AND f.pe_ttm > 0
@@ -600,6 +754,8 @@ def quality_screen_pool(
         LIMIT ?
         """,
         [
+            *meta.cte_params,
+            *meta.select_params,
             day,
             min_total_mv_wan,
             five_y_ago,
@@ -753,6 +909,7 @@ def yangjia_emotion_pool(
     top_n: int = 10,
     min_amount_qian: float = 200_000.0,
     lookback_days: int = 5,
+    point_in_time: bool = False,
 ) -> pl.DataFrame:
     """炒股养家候选池：情绪周期 + 涨停题材主线 + 人气龙头（分歧买龙 / 换手龙头 / 主线容量中军）。
 
@@ -829,10 +986,12 @@ def yangjia_emotion_pool(
         return pl.DataFrame(schema=_YANGJIA_EMPTY_SCHEMA)
 
     ph_codes = ",".join("?" for _ in cand_codes)
+    meta = _point_in_time_meta(con, day, point_in_time=point_in_time)
+    meta_cte_prefix = f"{meta.ctes}, " if meta.ctes else ""
     mkt_df = _q(
         con,
         f"""
-        WITH ma5 AS (
+        WITH {meta_cte_prefix}ma5 AS (
             SELECT ts_code, AVG(close_qfq) AS ma5
             FROM (
                 SELECT ts_code, close_qfq,
@@ -844,8 +1003,8 @@ def yangjia_emotion_pool(
             GROUP BY ts_code
         )
         SELECT f.ts_code,
-               b.name,
-               b.industry,
+               {meta.name_expr} AS name,
+               {meta.industry_expr} AS industry,
                f.open_qfq AS open,
                f.close_qfq AS close,
                f.pct_chg,
@@ -860,7 +1019,7 @@ def yangjia_emotion_pool(
                    ELSE NULL
                END AS dist_ma5_pct
         FROM stock_stk_factor_pro f
-        LEFT JOIN stock_basic b ON b.ts_code = f.ts_code
+        {meta.joins}
         LEFT JOIN ma5 m ON m.ts_code = f.ts_code
         WHERE f.trade_date = ?
           AND f.ts_code IN ({ph_codes})
@@ -868,16 +1027,16 @@ def yangjia_emotion_pool(
           AND f.amount >= ?
           AND f.ts_code NOT LIKE '%.BJ'
           AND (
-              b.name IS NULL
+              {meta.name_expr} IS NULL
               OR (
-                  UPPER(b.name) NOT LIKE 'ST%'
-                  AND UPPER(b.name) NOT LIKE '*ST%'
-                  AND UPPER(b.name) NOT LIKE 'SST%'
-                  AND b.name NOT LIKE '%退%'
+                  UPPER({meta.name_expr}) NOT LIKE 'ST%'
+                  AND UPPER({meta.name_expr}) NOT LIKE '*ST%'
+                  AND UPPER({meta.name_expr}) NOT LIKE 'SST%'
+                  AND {meta.name_expr} NOT LIKE '%退%'
               )
           )
         """,
-        [day, *cand_codes, day, *cand_codes, min_amount_qian],
+        [*meta.cte_params, day, *cand_codes, day, *cand_codes, min_amount_qian],
     )
     if mkt_df.height == 0:
         return pl.DataFrame(schema=_YANGJIA_EMPTY_SCHEMA)
@@ -1026,6 +1185,7 @@ def zuoshou_rebound_pool(
     top_n: int = 10,
     min_amount_qian: float = 300_000.0,
     lookback_days: int = 7,
+    point_in_time: bool = False,
 ) -> pl.DataFrame:
     """作手新一候选池：涨停题材主线 / 高人气连板票的多日弱转强反包。
 
@@ -1100,10 +1260,12 @@ def zuoshou_rebound_pool(
 
     ph_codes = ",".join("?" for _ in popular_codes)
     ph_win = ",".join("?" for _ in window_dates)
+    meta = _point_in_time_meta(con, day, point_in_time=point_in_time)
+    meta_cte_prefix = f"{meta.ctes}, " if meta.ctes else ""
     bars_df = _q(
         con,
         f"""
-        WITH ma5 AS (
+        WITH {meta_cte_prefix}ma5 AS (
             SELECT ts_code, AVG(close_qfq) AS ma5
             FROM (
                 SELECT ts_code, close_qfq,
@@ -1115,8 +1277,8 @@ def zuoshou_rebound_pool(
             GROUP BY ts_code
         )
         SELECT f.ts_code,
-               b.name,
-               b.industry,
+               {meta.name_expr} AS name,
+               {meta.industry_expr} AS industry,
                f.trade_date,
                f.open_qfq AS open,
                f.close_qfq AS close,
@@ -1128,24 +1290,24 @@ def zuoshou_rebound_pool(
                f.pe_ttm,
                m.ma5
         FROM stock_stk_factor_pro f
-        LEFT JOIN stock_basic b ON b.ts_code = f.ts_code
+        {meta.joins}
         LEFT JOIN ma5 m ON m.ts_code = f.ts_code
         WHERE f.trade_date IN ({ph_win})
           AND f.ts_code IN ({ph_codes})
           AND f.vol > 0
           AND f.ts_code NOT LIKE '%.BJ'
           AND (
-              b.name IS NULL
+              {meta.name_expr} IS NULL
               OR (
-                  UPPER(b.name) NOT LIKE 'ST%'
-                  AND UPPER(b.name) NOT LIKE '*ST%'
-                  AND UPPER(b.name) NOT LIKE 'SST%'
-                  AND b.name NOT LIKE '%退%'
+                  UPPER({meta.name_expr}) NOT LIKE 'ST%'
+                  AND UPPER({meta.name_expr}) NOT LIKE '*ST%'
+                  AND UPPER({meta.name_expr}) NOT LIKE 'SST%'
+                  AND {meta.name_expr} NOT LIKE '%退%'
               )
           )
         ORDER BY f.ts_code, f.trade_date ASC
         """,
-        [day, *popular_codes, *window_dates, *popular_codes],
+        [*meta.cte_params, day, *popular_codes, *window_dates, *popular_codes],
     )
     if bars_df.height == 0:
         return pl.DataFrame(schema=_ZUOSHOU_EMPTY_SCHEMA)

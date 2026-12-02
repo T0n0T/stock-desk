@@ -186,6 +186,7 @@ def _candidate(
     )
     if status is None:
         return None
+    started_on = max(created_on, evaluated_on or created_on)
     probation = store.save_probation(
         ProbationRecord(
             probation_id=f"prob-{key}",
@@ -194,13 +195,13 @@ def _candidate(
             advisory_id=advisory.advisory_id,
             request_id=request_id,
             scope=scope,
-            started_on=created_on,
+            started_on=started_on,
             target_trading_days=target_days,
         )
     )
-    _transition(store, probation, "observing", created_on)
+    _transition(store, probation, "observing", started_on)
     if status != "observing":
-        _transition(store, probation, status, max(created_on, DAY))
+        _transition(store, probation, status, max(started_on, DAY))
     return probation
 
 
@@ -249,7 +250,7 @@ def _observe(store, probation, day, effect, nav, *, code=CODE, settle_on=None):
         )
 
 
-def _seed_answered_request(state_db, *, investor="buffett", request_id="req-harness"):
+def _seed_pending_request(state_db, *, investor="buffett", request_id="req-harness"):
     definition = load_roles()[investor].definition()
     created_on = DAY - dt.timedelta(days=3)
     request = OptimizationRequest(
@@ -268,18 +269,30 @@ def _seed_answered_request(state_db, *, investor="buffett", request_id="req-harn
         ),
         questions=("请说明候选改动和验证方法。",),
     )
+    with StateStore(state_db) as store:
+        store.create_request(request)
+    return definition, request
+
+
+def _seed_answered_request(
+    state_db,
+    *,
+    investor="buffett",
+    request_id="req-harness",
+    submitted_on: dt.date | None = None,
+):
+    definition, request = _seed_pending_request(state_db, investor=investor, request_id=request_id)
     proposal = OptimizationProposal(
         request_id=request_id,
         investor=investor,
         strategy_version=definition.strategy_version,
         account_id=definition.account_id,
-        submitted_on=DAY - dt.timedelta(days=1),
+        submitted_on=submitted_on or (DAY - dt.timedelta(days=1)),
         analysis="检查当前策略假设。",
         changes=("评估候选技术因子",),
         validation_plan="按时间顺序划分训练、验证和锁定样本。",
     )
     with StateStore(state_db) as store:
-        store.create_request(request)
         store.answer(proposal)
     return definition, request
 
@@ -315,11 +328,43 @@ def _install_market_cache(monkeypatch, tmp_path, *, trading_days):
     return cache_path
 
 
-def _stub_harness_graphs(monkeypatch):
+def _stub_harness_graphs(
+    monkeypatch, *, answer_pending: bool = False, record_evolve_reject: bool = False
+):
     compiled = []
 
     class _StubGraph:
+        def __init__(self, role_name, tools, instruction, subagents):
+            self.role_name = role_name
+            self.tools = {tool.__name__: tool for tool in tools}
+            self.instruction = instruction
+            self.subagents = subagents
+
         def invoke(self, _payload, **_kwargs):
+            if answer_pending and self.role_name == "router" and "阶段 review" in self.instruction:
+                for child in self.subagents:
+                    child["runnable"].invoke({})
+            elif answer_pending and "respond_review" in self.tools:
+                state = self.tools["state"]()
+                for req in state.pending_requests:
+                    self.tools["respond_review"](
+                        req.request_id,
+                        "检查当前策略假设。",
+                        ["评估候选技术因子"],
+                        "按时间顺序划分训练、验证和锁定样本。",
+                    )
+            elif (
+                record_evolve_reject
+                and self.role_name == "router"
+                and "阶段 evolve" in self.instruction
+            ):
+                for child in self.subagents:
+                    child["runnable"].invoke({})
+            elif record_evolve_reject and "record_no_viable_candidate" in self.tools:
+                self.tools["record_no_viable_candidate"](
+                    style_fit_note="stub no viable candidate",
+                    summary="stub terminal advisory",
+                )
             return {"messages": [SimpleNamespace(text="stub summary")]}
 
     def compile(role, _model, tools, _budget, *, instruction="", subagents=()):
@@ -331,7 +376,7 @@ def _stub_harness_graphs(monkeypatch):
                 "subagents": tuple(subagents),
             }
         )
-        return _StubGraph()
+        return _StubGraph(role.name, tools, instruction, subagents)
 
     monkeypatch.setattr(runner, "compile_role", compile)
     return compiled
@@ -821,13 +866,13 @@ def test_harness_skips_evolve_when_no_new_proposals(tmp_path, monkeypatch):
 
 
 def test_harness_evolves_new_answered_request_once_experiments_exist(tmp_path, monkeypatch):
-    compiled = _stub_harness_graphs(monkeypatch)
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=100)
     state_db = tmp_path / "state.sqlite3"
-    definition, request = _seed_answered_request(state_db)
+    definition, request = _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
 
-    runner.run_harness(
+    report = runner.run_harness(
         DAY,
         investors=("buffett",),
         mode="review",
@@ -838,6 +883,7 @@ def test_harness_evolves_new_answered_request_once_experiments_exist(tmp_path, m
         temporary_replay=True,
     )
 
+    assert report.source_run.status.value == "done"
     researcher = next(item for item in compiled if item["role"] == "factor_researcher")
     assert researcher["tools"] == (
         "review_context",
@@ -873,10 +919,10 @@ def test_harness_evolves_new_answered_request_once_experiments_exist(tmp_path, m
 
 
 def test_harness_records_insufficient_data_without_waking_researcher(tmp_path, monkeypatch):
-    compiled = _stub_harness_graphs(monkeypatch)
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=15)
     state_db = tmp_path / "state.sqlite3"
-    _seed_answered_request(state_db)
+    _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
 
     report = runner.run_harness(
@@ -960,10 +1006,10 @@ def test_daily_harness_advances_probation_after_settlement_and_reports_progress(
 
 
 def test_harness_evolution_dry_run_leaves_source_databases_untouched(tmp_path, monkeypatch):
-    _stub_harness_graphs(monkeypatch)
+    _stub_harness_graphs(monkeypatch, answer_pending=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=15)
     state_db = tmp_path / "state.sqlite3"
-    _seed_answered_request(state_db)
+    _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
     with EvolutionStore(evolution_db):
         pass
@@ -1090,11 +1136,11 @@ def test_daily_harness_records_probation_error_when_calendar_table_missing(tmp_p
 def test_harness_evolve_skips_requests_with_existing_advisory_across_dates_and_rejections(
     tmp_path, monkeypatch
 ):
-    compiled = _stub_harness_graphs(monkeypatch)
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=15)
     state_db = tmp_path / "state.sqlite3"
-    definition, _req1 = _seed_answered_request(state_db, request_id="req-defer")
-    _seed_answered_request(state_db, request_id="req-reject")
+    definition, _req1 = _seed_pending_request(state_db, request_id="req-defer")
+    _seed_pending_request(state_db, request_id="req-reject")
     evolution_db = tmp_path / "evolution.sqlite3"
     scope = InvestorScope(
         investor=definition.investor,
@@ -1169,7 +1215,7 @@ def test_harness_evolve_skips_requests_with_existing_advisory_across_dates_and_r
 
 
 def test_harness_evolve_locks_universe_from_investor_historical_pool_union(tmp_path, monkeypatch):
-    compiled = _stub_harness_graphs(monkeypatch)
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
     cache_path = tmp_path / "pool_market.duckdb"
     con = duckdb.connect(str(cache_path))
     con.execute(
@@ -1223,7 +1269,7 @@ def test_harness_evolve_locks_universe_from_investor_historical_pool_union(tmp_p
     )
 
     state_db = tmp_path / "state.sqlite3"
-    _seed_answered_request(state_db)
+    _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
 
     runner.run_harness(
@@ -1311,6 +1357,12 @@ def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
             if "report_summary" in tool_names:
                 if last.type == "tool":
                     return AIMessage(content="router done")
+                if "阶段 review" in system:
+                    return _tc(
+                        "task",
+                        subagent_type="buffett",
+                        description="回答自身待答复盘追问。",
+                    )
                 if "阶段 evolve" in system:
                     return _tc(
                         "task",
@@ -1318,6 +1370,19 @@ def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
                         description="执行受控因子进化探索并提交终审。",
                     )
                 return _tc("report_summary")
+            if "respond_review" in tool_names:
+                if last.type == "human":
+                    return _tc("state")
+                if last.type == "tool" and last.name == "state":
+                    req_id = json.loads(last.text)["pending_requests"][0]["request_id"]
+                    return _tc(
+                        "respond_review",
+                        request_id=req_id,
+                        analysis="检查近期收益与风格适配。",
+                        changes=["评估候选技术因子 rsi_6"],
+                        validation_plan="按时间顺序切分 Train / Val / Locked Holdout 验证。",
+                    )
+                return AIMessage(content="已完成复盘回答。")
             if "run_explore_experiment" in tool_names:
                 if last.type == "human":
                     self.researcher_wakes += 1
@@ -1363,7 +1428,7 @@ def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
             return AIMessage(content="done")
 
     state_db = tmp_path / "state.sqlite3"
-    _seed_answered_request(state_db)
+    _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
     model = _RealEvolveModel()
 
@@ -1409,10 +1474,10 @@ def test_harness_evolve_real_graph_enrolls_probation_and_blocks_forbidden_tool(
 
 
 def test_harness_evolve_historical_replay_ignores_future_advisory(tmp_path, monkeypatch):
-    compiled = _stub_harness_graphs(monkeypatch)
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=100)
     state_db = tmp_path / "state.sqlite3"
-    definition, _req = _seed_answered_request(state_db, request_id="req-replay")
+    definition, _req = _seed_pending_request(state_db, request_id="req-replay")
     evolution_db = tmp_path / "evolution.sqlite3"
     scope = InvestorScope(
         investor=definition.investor,
@@ -1450,7 +1515,7 @@ def test_harness_evolve_historical_replay_ignores_future_advisory(tmp_path, monk
 
 
 def test_harness_evolve_pool_union_scans_full_window_without_early_cutoff(tmp_path, monkeypatch):
-    _stub_harness_graphs(monkeypatch)
+    _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=100)
 
     captured_sessions = []
@@ -1479,7 +1544,7 @@ def test_harness_evolve_pool_union_scans_full_window_without_early_cutoff(tmp_pa
     monkeypatch.setattr(runner, "quality_screen_pool", fake_quality_pool)
 
     state_db = tmp_path / "state.sqlite3"
-    _seed_answered_request(state_db)
+    _seed_pending_request(state_db)
     evolution_db = tmp_path / "evolution.sqlite3"
 
     runner.run_harness(
@@ -1498,3 +1563,188 @@ def test_harness_evolve_pool_union_scans_full_window_without_early_cutoff(tmp_pa
     assert len(universe) == 71
     assert "999999.SH" in universe
     assert call_idx["n"] == 90
+
+
+def test_harness_skips_evolve_for_prior_day_answered_request(tmp_path, monkeypatch):
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    state_db = tmp_path / "state.sqlite3"
+    _seed_answered_request(state_db, request_id="req-prior")
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "done"
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+    assert all("阶段 evolve" not in item["instruction"] for item in compiled)
+
+
+def test_harness_evolve_degrades_when_router_skips_task_and_writes_summary(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=False)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    state_db = tmp_path / "state.sqlite3"
+    _seed_pending_request(state_db, request_id="req-noop")
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "degraded"
+    assert any(
+        err == "evolve req-noop: no terminal advisory recorded" for err in report.source_run.errors
+    )
+    assert report.router_summary == "stub summary"
+
+
+def test_harness_temporary_replay_rejects_evolution_db_outside_temp_root(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch, answer_pending=True)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=15)
+    state_db = tmp_path / "state.sqlite3"
+    _seed_pending_request(state_db)
+    outside_dir = Path.cwd() / ".tmp_outside_evo_check"
+    outside_evo = outside_dir / "evolution.sqlite3"
+    try:
+        with pytest.raises(ValueError, match="temporary evolution store"):
+            runner.run_harness(
+                DAY,
+                investors=("buffett",),
+                mode="review",
+                state_db=state_db,
+                evolution_db=outside_evo,
+                research_data=SimpleNamespace(as_of=DAY),
+                model=object(),
+                temporary_replay=True,
+            )
+        assert not outside_evo.exists()
+    finally:
+        if outside_evo.exists():
+            outside_evo.unlink()
+        if outside_dir.exists():
+            outside_dir.rmdir()
+
+
+def test_harness_dry_run_replay_excludes_future_proposal_and_allows_answering(
+    tmp_path, monkeypatch
+):
+    _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    state_db = tmp_path / "state.sqlite3"
+    _seed_answered_request(
+        state_db,
+        request_id="req-future-proposal",
+        submitted_on=DAY + dt.timedelta(days=2),
+    )
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db):
+        pass
+    state_before = state_db.read_bytes()
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        dry_run=True,
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+    )
+
+    assert report.source_run.status.value == "done"
+    assert report.source_run.errors == ()
+    assert report.evolution_summary is not None
+    assert len(report.evolution_summary.recent_advisories) == 1
+    assert state_db.read_bytes() == state_before
+
+
+def test_daily_harness_rerun_on_enrollment_date_does_not_advance_probation(tmp_path, monkeypatch):
+    _stub_harness_graphs(monkeypatch)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=5)
+    definition = load_roles()["buffett"].definition()
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db) as evo:
+        prob = _candidate(
+            evo, "same-day", scope=scope, status="observing", created_on=DAY, target_days=1
+        )
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=tmp_path / "state.sqlite3",
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert not any(err.startswith("probation:") for err in report.source_run.errors)
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert evo.list_probation_observations(prob.probation_id, as_of=DAY) == ()
+        assert evo.latest_probation_status(prob.probation_id, as_of=DAY) == "observing"
+
+
+def test_daily_harness_records_probation_error_when_calendar_table_missing_trade_date(
+    tmp_path, monkeypatch
+):
+    _stub_harness_graphs(monkeypatch)
+    bad_db = tmp_path / "bad_cal.duckdb"
+    con = duckdb.connect(str(bad_db))
+    con.execute("CREATE TABLE stock_stk_factor_pro (ts_code VARCHAR)")
+    con.execute("INSERT INTO stock_stk_factor_pro VALUES (?)", [CODE])
+    con.close()
+
+    @contextmanager
+    def connect_bad(*_args, **_kwargs):
+        c = duckdb.connect(str(bad_db), read_only=True)
+        try:
+            yield c
+        finally:
+            c.close()
+
+    monkeypatch.setattr(stock_cache, "connect", connect_bad)
+    definition = load_roles()["buffett"].definition()
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    evolution_db = tmp_path / "evolution.sqlite3"
+    with EvolutionStore(evolution_db) as evo:
+        _candidate(evo, "bad-cal", scope=scope, status="observing", created_on=START)
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=tmp_path / "state.sqlite3",
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "degraded"
+    assert any(err.startswith("probation:") for err in report.source_run.errors)

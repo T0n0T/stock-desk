@@ -95,9 +95,14 @@ def _setup(
     started_on: dt.date = DAY0,
 ) -> ProbationRecord:
     scope = _scope()
+    enrolled_on = min(DAY0, started_on)
+    oos_end = enrolled_on - dt.timedelta(days=5)
+    oos_start = enrolled_on - dt.timedelta(days=55)
+    train_end = oos_start - dt.timedelta(days=1)
+    train_start = train_end - dt.timedelta(days=60)
     window = PerformanceWindow(
-        start_date=dt.date(2026, 10, 1),
-        end_date=dt.date(2026, 11, 20),
+        start_date=oos_start,
+        end_date=oos_end,
         intervals=2,
         total_return=-0.05,
         source_refs=("nav:1", "nav:2", "nav:3"),
@@ -106,7 +111,7 @@ def _setup(
         hypothesis_id=f"hyp_{probation_id}",
         request_id=f"req_{probation_id}",
         scope=scope,
-        created_on=DAY0,
+        created_on=enrolled_on,
         kind="factor_screen",
         summary="candidate factor",
         rationale="test rationale",
@@ -118,11 +123,11 @@ def _setup(
         hypothesis_id=hypothesis.hypothesis_id,
         request_id=hypothesis.request_id,
         scope=scope,
-        evaluated_on=DAY0,
-        train_start=dt.date(2026, 8, 1),
-        train_end=dt.date(2026, 9, 30),
-        oos_start=dt.date(2026, 10, 1),
-        oos_end=dt.date(2026, 11, 20),
+        evaluated_on=enrolled_on,
+        train_start=train_start,
+        train_end=train_end,
+        oos_start=oos_start,
+        oos_end=oos_end,
         expression_specs=expressions,
         verdict="pass",
         summary="passed",
@@ -133,7 +138,7 @@ def _setup(
         hypothesis_id=hypothesis.hypothesis_id,
         experiment_id=experiment.experiment_id,
         scope=scope,
-        created_on=DAY0,
+        created_on=enrolled_on,
         style_fit_note="test",
         attempt_stats=AttemptStats(total_experiments=1, val_passed=1, holdout_passed=1),
         recommended_action="observe",
@@ -680,19 +685,35 @@ def test_historical_rerun_after_delayed_settlement_does_not_conflict(tmp_path):
         assert len(settled) == 1
         assert settled[0].settled_on == tuesday
 
-        # Rerunning Monday after prices are backfilled must not raise settlement conflict
-        prices[(CODE, monday)] = 9.8
-        rerun = tracker.advance_day(
-            monday,
-            evidence_by_scope={probation.scope: {CODE: ()}},
-            actions_by_scope={probation.scope: ()},
-            nav_by_scope={probation.scope: 1.0},
-            price_lookup=lambda c, d: prices.get((c, d)),
-        )
-        assert len(rerun) == 1
-        all_settled = store.list_probation_settlements(probation.probation_id)
-        assert len(all_settled) == 1
-        assert all_settled[0].settled_on == tuesday
+        # Rerunning Monday on an as-of replay copy settles Monday without future suppression.
+        prices[(CODE, monday)] = 9.0
+        with EvolutionStore(tmp_path / "evo_replay.sqlite3") as replay_store:
+            store.copy_as_of(replay_store, monday)
+            replay_tracker = _tracker(replay_store, settlement_horizon_days=1)
+            rerun = replay_tracker.advance_day(
+                monday,
+                evidence_by_scope={probation.scope: {CODE: ()}},
+                actions_by_scope={probation.scope: ()},
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
+            assert len(rerun) == 1
+            replay_settled = replay_store.list_probation_settlements(
+                probation.probation_id, as_of=monday
+            )
+            assert len(replay_settled) == 1
+            assert replay_settled[0].settled_on == monday
+            assert replay_settled[0].realized_return_delta == pytest.approx(0.10)
+
+        # Attempting to overwrite the live store with a conflicting earlier settlement fails closed.
+        with pytest.raises(ValueError, match="settlement conflict"):
+            tracker.advance_day(
+                monday,
+                evidence_by_scope={probation.scope: {CODE: ()}},
+                actions_by_scope={probation.scope: ()},
+                nav_by_scope={probation.scope: 1.0},
+                price_lookup=lambda c, d: prices.get((c, d)),
+            )
 
 
 def test_action_outside_assigned_research_does_not_enter_cross_sectional_panel(tmp_path):
@@ -846,12 +867,12 @@ def test_trading_day_accounting_calendar_errors_weekend_history_and_skipped_day_
         (CODE, tuesday): 9.5,
     }
     with EvolutionStore(tmp_path / "evo.sqlite3") as store:
-        # 1. Missing DuckDB calendar table must not advance readiness on a weekday.
+        # 1. Missing DuckDB calendar table must raise to the caller and not advance readiness.
         prob_err = _setup(store, target_days=1, bindings=(binding,), probation_id="prob_cal_err")
         empty_con = duckdb.connect(":memory:")
         try:
             tracker = _tracker(store, settlement_horizon_days=2)
-            assert (
+            with pytest.raises(duckdb.Error):
                 tracker.advance_day(
                     friday,
                     evidence_by_scope={prob_err.scope: {CODE: _evidence(friday, bias_6=12.0)}},
@@ -862,8 +883,6 @@ def test_trading_day_accounting_calendar_errors_weekend_history_and_skipped_day_
                     price_lookup=lambda c, d: prices.get((c, d)),
                     duckdb_con=empty_con,
                 )
-                == []
-            )
             assert store.latest_probation_status(prob_err.probation_id, as_of=friday) == "observing"
         finally:
             empty_con.close()
@@ -1313,6 +1332,7 @@ def test_default_calendar_fixture_skips_holiday_and_retries_transient_errors(
         role="context_filter",
         interpretation="block overextended buys",
     )
+    sep29 = dt.date(2026, 9, 29)
     sep30 = dt.date(2026, 9, 30)
     oct01_holiday = dt.date(2026, 10, 1)  # Thursday, Chinese National Day holiday
     oct08 = dt.date(2026, 10, 8)
@@ -1329,7 +1349,7 @@ def test_default_calendar_fixture_skips_holiday_and_retries_transient_errors(
         cal_con.execute("CREATE TABLE cache_trade_calendar (trade_date DATE PRIMARY KEY)")
         cal_con.executemany(
             "INSERT INTO cache_trade_calendar VALUES (?)",
-            [(sep30,), (oct08,), (oct09,)],
+            [(sep29,), (sep30,), (oct08,), (oct09,)],
         )
     finally:
         cal_con.close()
@@ -1342,7 +1362,7 @@ def test_default_calendar_fixture_skips_holiday_and_retries_transient_errors(
             target_days=1,
             bindings=(binding,),
             probation_id="prob_holiday_1d",
-            started_on=sep30,
+            started_on=sep29,
         )
         # Uses default calendar loaded from temporary DuckDB fixture.
         tracker = ProbationTracker(store, settlement_horizon_days=2)
@@ -1396,7 +1416,7 @@ def test_default_calendar_fixture_skips_holiday_and_retries_transient_errors(
             target_days=5,
             bindings=(binding,),
             probation_id="prob_holiday_t2",
-            started_on=sep30,
+            started_on=sep29,
         )
         tracker.advance_day(
             sep30,
@@ -1665,3 +1685,122 @@ def test_direction_alone_does_not_block_or_highlight_generic_filters(tmp_path):
         )[0]
         effects = {d.ts_code: d.candidate_effect for d in obs.counterfactual_diffs}
         assert effects == {CODE: "aligned", peer: "aligned"}
+
+
+def test_save_probation_and_tracker_reject_future_linked_factor_definitions(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6",
+        role="context_filter",
+        interpretation="block overextended buys",
+    )
+    future_day = dt.date(2026, 12, 2)
+    replay_day = dt.date(2026, 11, 26)
+    scope = _scope()
+    window = PerformanceWindow(
+        start_date=dt.date(2026, 10, 1),
+        end_date=dt.date(2026, 11, 20),
+        intervals=2,
+        total_return=-0.05,
+        source_refs=("nav:1", "nav:2", "nav:3"),
+    )
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        hyp = store.save_hypothesis(
+            EvolutionHypothesis(
+                hypothesis_id="hyp_future",
+                request_id="req_future",
+                scope=scope,
+                created_on=future_day,
+                kind="factor_screen",
+                summary="future hypothesis",
+                rationale="future rationale",
+                source_window=window,
+                candidate_factors=(binding,),
+            )
+        )
+        exp = store.save_experiment(
+            EvolutionExperiment(
+                experiment_id="exp_future",
+                hypothesis_id=hyp.hypothesis_id,
+                request_id=hyp.request_id,
+                scope=scope,
+                evaluated_on=future_day,
+                train_start=dt.date(2026, 8, 1),
+                train_end=dt.date(2026, 9, 30),
+                oos_start=dt.date(2026, 10, 1),
+                oos_end=dt.date(2026, 11, 20),
+                verdict="pass",
+                summary="passed",
+            )
+        )
+        bad_prob = ProbationRecord(
+            probation_id="prob_backdated",
+            experiment_id=exp.experiment_id,
+            hypothesis_id=hyp.hypothesis_id,
+            advisory_id="adv_future",
+            request_id=hyp.request_id,
+            scope=scope,
+            started_on=DAY0,
+            target_trading_days=5,
+        )
+        with pytest.raises(ValueError, match="precedes experiment evaluated_on"):
+            store.save_probation(bad_prob)
+
+        # Even if a legacy row bypassed save_probation, tracker gates lookups by as_of.
+        store.con.execute(
+            "INSERT INTO evolution_probations "
+            "(id, experiment_id, request_id, investor, account, version, started_on, payload) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                bad_prob.probation_id,
+                bad_prob.experiment_id,
+                bad_prob.request_id,
+                bad_prob.scope.investor,
+                bad_prob.scope.account_id,
+                bad_prob.scope.strategy_version,
+                bad_prob.started_on.isoformat(),
+                bad_prob.model_dump_json(),
+            ),
+        )
+        store.con.commit()
+        store.save_probation_event(
+            ProbationStatusEvent(
+                event_id="ev_backdated",
+                probation_id=bad_prob.probation_id,
+                event_date=DAY0,
+                status="observing",
+                reason="legacy row",
+            )
+        )
+        tracker = _tracker(store)
+        obs = tracker.advance_day(
+            replay_day,
+            evidence_by_scope={scope: {CODE: _evidence(replay_day, bias_6=12.0)}},
+            actions_by_scope={
+                scope: (_action(scope, replay_day),),
+            },
+            nav_by_scope={scope: 1.0},
+            price_lookup=lambda _c, _d: None,
+        )[0]
+        assert obs.counterfactual_diffs[0].candidate_effect == "aligned"
+        assert any("missing" in note for note in obs.notes)
+
+
+def test_enrollment_date_is_not_counted_as_forward_observation(tmp_path):
+    binding = StrategyFactorBinding(
+        factor_id="bias_6", role="context_filter", interpretation="filter"
+    )
+    with EvolutionStore(tmp_path / "evo.sqlite3") as store:
+        probation = _setup(store, target_days=1, bindings=(binding,), started_on=DAY0)
+        tracker = _tracker(store)
+        same_day = tracker.advance_day(
+            DAY0,
+            evidence_by_scope={probation.scope: {CODE: _evidence(DAY0, bias_6=12.0)}},
+            actions_by_scope={
+                probation.scope: (_action(probation.scope, DAY0),),
+            },
+            nav_by_scope={probation.scope: 1.0},
+            price_lookup=lambda _c, _d: None,
+        )
+        assert same_day == []
+        assert store.list_probation_observations(probation.probation_id) == ()
+        assert store.latest_probation_status(probation.probation_id, as_of=DAY0) == "observing"

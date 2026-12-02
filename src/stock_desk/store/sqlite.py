@@ -80,6 +80,54 @@ class StateStore:
     def __exit__(self, *_):
         self.con.close()
 
+    def copy_as_of(self, target: StateStore, as_of: date) -> None:
+        """Copy only records visible on or before ``as_of`` into an empty writable target store."""
+        target._writable()
+        if self._missing:
+            return
+        cutoff = str(as_of)
+        with target.transaction():
+            for table, query, params in (
+                ("snapshots", "SELECT * FROM snapshots WHERE day <= ?", (cutoff,)),
+                ("requests", "SELECT * FROM requests WHERE day <= ?", (cutoff,)),
+                (
+                    "proposals",
+                    (
+                        "SELECT p.* FROM proposals p JOIN requests r ON r.id = p.request_id "
+                        "WHERE r.day <= ? AND p.day <= ?"
+                    ),
+                    (cutoff, cutoff),
+                ),
+                ("statuses", "SELECT * FROM statuses WHERE day <= ?", (cutoff,)),
+                ("paper_events", "SELECT * FROM paper_events WHERE day <= ?", (cutoff,)),
+                ("paper_marks", "SELECT * FROM paper_marks WHERE day <= ?", (cutoff,)),
+                (
+                    "analysis_briefs",
+                    "SELECT * FROM analysis_briefs WHERE business_date <= ? AND available_on <= ?",
+                    (cutoff, cutoff),
+                ),
+                (
+                    "research_events",
+                    "SELECT * FROM research_events WHERE business_date <= ? AND available_on <= ?",
+                    (cutoff, cutoff),
+                ),
+                (
+                    "evidence_packages",
+                    "SELECT * FROM evidence_packages WHERE business_date <= ? AND available_on <= ?",
+                    (cutoff, cutoff),
+                ),
+                (
+                    "action_audits",
+                    "SELECT * FROM action_audits WHERE business_date <= ? AND available_on <= ?",
+                    (cutoff, cutoff),
+                ),
+            ):
+                rows = self.con.execute(query, params).fetchall()
+                if not rows:
+                    continue
+                placeholders = ",".join("?" for _ in rows[0])
+                target.con.executemany(f"INSERT INTO {table} VALUES ({placeholders})", rows)
+
     def _writable(self):
         if self.read_only:
             raise ValueError("read-only state store")

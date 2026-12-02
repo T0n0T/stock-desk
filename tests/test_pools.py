@@ -664,6 +664,85 @@ def test_historical_pools_ignore_current_list_status_change(monkeypatch):
     assert pools.zuoshou_rebound_pool(con_e, DAY, top_n=10)["ts_code"].to_list() == before_z
 
 
+def test_point_in_time_pools_use_dated_metadata_and_ignore_later_stock_basic_changes(monkeypatch):
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    future_day = DAY + dt.timedelta(days=10)
+
+    con_q = _create_market_db()
+    _seed_quality_db(con_q)
+    con_q.execute(
+        "CREATE TABLE stock_namechange (ts_code VARCHAR, name VARCHAR, start_date DATE, end_date DATE)"
+    )
+    con_q.execute(
+        "CREATE TABLE index_sw_member (ts_code VARCHAR, l1_name VARCHAR, l2_name VARCHAR, l3_name VARCHAR, in_date DATE, out_date DATE)"
+    )
+    con_q.executemany(
+        "INSERT INTO stock_namechange VALUES (?, ?, ?, ?)",
+        [
+            ("600519.SH", "贵州茅台", dt.date(2001, 8, 27), future_day),
+            ("600519.SH", "*ST茅台", future_day, None),
+            ("000002.SZ", "ST风险股", dt.date(2020, 1, 1), None),
+        ],
+    )
+    con_q.executemany(
+        "INSERT INTO index_sw_member VALUES (?, ?, ?, ?, ?, ?)",
+        [
+            ("600519.SH", "食品饮料", "白酒", "白酒", dt.date(2001, 8, 27), future_day),
+            ("600519.SH", "煤炭", "煤炭开采", "煤炭开采", future_day, None),
+        ],
+    )
+    before_q = pools.quality_screen_pool(con_q, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600519.SH" in before_q
+    assert "000002.SZ" not in before_q
+    con_q.execute(
+        "UPDATE stock_basic SET name = '*ST茅台', industry = '煤炭开采', list_status = 'D' "
+        "WHERE ts_code = '600519.SH'"
+    )
+    after_q = pools.quality_screen_pool(con_q, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert after_q == before_q
+
+    con_e = _create_market_db()
+    _seed_emotion_and_rebound_db(con_e, ebb=False)
+    con_e.execute(
+        "CREATE TABLE stock_namechange (ts_code VARCHAR, name VARCHAR, start_date DATE, end_date DATE)"
+    )
+    con_e.executemany(
+        "INSERT INTO stock_namechange VALUES (?, ?, ?, ?)",
+        [
+            ("600410.SH", "华胜天成", dt.date(2004, 1, 1), future_day),
+            ("600410.SH", "*ST华胜", future_day, None),
+            ("002242.SZ", "九阳股份", dt.date(2008, 1, 1), future_day),
+            ("002242.SZ", "*ST九阳", future_day, None),
+            ("600999.SH", "ST算力", dt.date(2020, 1, 1), None),
+        ],
+    )
+    before_y = pools.yangjia_emotion_pool(con_e, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    before_z = pools.zuoshou_rebound_pool(con_e, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600410.SH" in before_y and "002242.SZ" in before_y
+    assert "600999.SH" not in before_y
+    assert "600410.SH" in before_z and "002242.SZ" in before_z
+    con_e.execute(
+        "UPDATE stock_basic SET name = '*ST变更', industry = '煤炭开采', list_status = 'D' "
+        "WHERE ts_code IN ('600410.SH', '002242.SZ')"
+    )
+    assert (
+        pools.yangjia_emotion_pool(con_e, DAY, top_n=10, point_in_time=True)["ts_code"].to_list()
+        == before_y
+    )
+    assert (
+        pools.zuoshou_rebound_pool(con_e, DAY, top_n=10, point_in_time=True)["ts_code"].to_list()
+        == before_z
+    )
+
+
 def test_yangjia_and_zuoshou_policies_enforce_gates():
     yj_scope = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
     yj_policy = get_policy(yj_scope)
