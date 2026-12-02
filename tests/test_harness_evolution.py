@@ -329,7 +329,12 @@ def _install_market_cache(monkeypatch, tmp_path, *, trading_days):
 
 
 def _stub_harness_graphs(
-    monkeypatch, *, answer_pending: bool = False, record_evolve_reject: bool = False
+    monkeypatch,
+    *,
+    answer_pending: bool = False,
+    record_evolve_reject: bool = False,
+    complete_research: bool = False,
+    evolve_handler=None,
 ):
     compiled = []
 
@@ -341,7 +346,20 @@ def _stub_harness_graphs(
             self.subagents = subagents
 
         def invoke(self, _payload, **_kwargs):
-            if answer_pending and self.role_name == "router" and "阶段 review" in self.instruction:
+            if (
+                complete_research
+                and self.role_name == "router"
+                and "阶段 research" in self.instruction
+            ):
+                for child in self.subagents:
+                    child["runnable"].invoke({})
+            elif complete_research and "candidate_pool" in self.tools:
+                for pool in ("quality_screen", "yangjia_emotion_pool", "zuoshou_rebound_pool"):
+                    if pool in self.instruction:
+                        self.tools["candidate_pool"](pool)
+            elif (
+                answer_pending and self.role_name == "router" and "阶段 review" in self.instruction
+            ):
                 for child in self.subagents:
                     child["runnable"].invoke({})
             elif answer_pending and "respond_review" in self.tools:
@@ -354,12 +372,14 @@ def _stub_harness_graphs(
                         "按时间顺序划分训练、验证和锁定样本。",
                     )
             elif (
-                record_evolve_reject
+                (record_evolve_reject or evolve_handler is not None)
                 and self.role_name == "router"
                 and "阶段 evolve" in self.instruction
             ):
                 for child in self.subagents:
                     child["runnable"].invoke({})
+            elif evolve_handler is not None and "review_context" in self.tools:
+                evolve_handler(self.tools)
             elif record_evolve_reject and "record_no_viable_candidate" in self.tools:
                 self.tools["record_no_viable_candidate"](
                     style_fit_note="stub no viable candidate",
@@ -949,7 +969,7 @@ def test_harness_records_insufficient_data_without_waking_researcher(tmp_path, m
 def test_daily_harness_advances_probation_after_settlement_and_reports_progress(
     tmp_path, monkeypatch
 ):
-    _stub_harness_graphs(monkeypatch)
+    _stub_harness_graphs(monkeypatch, complete_research=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=5)
     definition = load_roles()["buffett"].definition()
     scope = InvestorScope(
@@ -988,7 +1008,7 @@ def test_daily_harness_advances_probation_after_settlement_and_reports_progress(
         mode="daily",
         state_db=state_db,
         evolution_db=evolution_db,
-        research_data=SimpleNamespace(as_of=DAY),
+        research_data=SimpleNamespace(as_of=DAY, candidates=lambda _pool, **_kw: {}),
         model=object(),
         temporary_replay=True,
         settle_paper=settle_paper,
@@ -1036,7 +1056,7 @@ def test_harness_evolution_dry_run_leaves_source_databases_untouched(tmp_path, m
 
 
 def test_daily_harness_advances_only_selected_investor_probations(tmp_path, monkeypatch):
-    _stub_harness_graphs(monkeypatch)
+    _stub_harness_graphs(monkeypatch, complete_research=True)
     _install_market_cache(monkeypatch, tmp_path, trading_days=5)
     roles = load_roles()
     buffett_def = roles["buffett"].definition()
@@ -1083,7 +1103,7 @@ def test_daily_harness_advances_only_selected_investor_probations(tmp_path, monk
         mode="daily",
         state_db=state_db,
         evolution_db=evolution_db,
-        research_data=SimpleNamespace(as_of=DAY),
+        research_data=SimpleNamespace(as_of=DAY, candidates=lambda _pool, **_kw: {}),
         model=object(),
         temporary_replay=True,
     )
@@ -1614,30 +1634,31 @@ def test_harness_evolve_degrades_when_router_skips_task_and_writes_summary(tmp_p
 
 
 def test_harness_temporary_replay_rejects_evolution_db_outside_temp_root(tmp_path, monkeypatch):
+    import tempfile
+
+    allowed_tmp = tmp_path / "allowed_tmp"
+    outside_dir = tmp_path / "outside"
+    allowed_tmp.mkdir()
+    outside_dir.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(allowed_tmp))
+
     _stub_harness_graphs(monkeypatch, answer_pending=True)
-    _install_market_cache(monkeypatch, tmp_path, trading_days=15)
-    state_db = tmp_path / "state.sqlite3"
+    _install_market_cache(monkeypatch, allowed_tmp, trading_days=15)
+    state_db = allowed_tmp / "state.sqlite3"
     _seed_pending_request(state_db)
-    outside_dir = Path.cwd() / ".tmp_outside_evo_check"
     outside_evo = outside_dir / "evolution.sqlite3"
-    try:
-        with pytest.raises(ValueError, match="temporary evolution store"):
-            runner.run_harness(
-                DAY,
-                investors=("buffett",),
-                mode="review",
-                state_db=state_db,
-                evolution_db=outside_evo,
-                research_data=SimpleNamespace(as_of=DAY),
-                model=object(),
-                temporary_replay=True,
-            )
-        assert not outside_evo.exists()
-    finally:
-        if outside_evo.exists():
-            outside_evo.unlink()
-        if outside_dir.exists():
-            outside_dir.rmdir()
+    with pytest.raises(ValueError, match="temporary evolution store"):
+        runner.run_harness(
+            DAY,
+            investors=("buffett",),
+            mode="review",
+            state_db=state_db,
+            evolution_db=outside_evo,
+            research_data=SimpleNamespace(as_of=DAY),
+            model=object(),
+            temporary_replay=True,
+        )
+    assert not outside_evo.exists()
 
 
 def test_harness_dry_run_replay_excludes_future_proposal_and_allows_answering(
@@ -1748,3 +1769,220 @@ def test_daily_harness_records_probation_error_when_calendar_table_missing_trade
 
     assert report.source_run.status.value == "degraded"
     assert any(err.startswith("probation:") for err in report.source_run.errors)
+
+
+def test_harness_retries_stranded_proposal_after_cache_failure_and_preserves_split_budget(
+    tmp_path, monkeypatch
+):
+    state_db = tmp_path / "state.sqlite3"
+    _seed_pending_request(state_db, request_id="req-retry")
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    # Run 1: review answers proposal, then cache fails during evolve.
+    _stub_harness_graphs(monkeypatch, answer_pending=True)
+
+    @contextmanager
+    def broken_cache(*_args, **_kwargs):
+        raise OSError("transient cache outage")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(stock_cache, "connect", broken_cache)
+    first = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert first.source_run.status.value == "degraded"
+    assert any(err.startswith("evolve:") for err in first.source_run.errors)
+
+    # Run 2: cache recovers; evolve runs 1 explore experiment and stops before terminal advisory.
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    captured_splits: list[tuple[str, str, int]] = []
+
+    def explore_only(tools):
+        ctx = tools["review_context"]()
+        captured_splits.append((ctx["train_start"], ctx["val_end"], ctx["remaining_experiments"]))
+        tools["run_explore_experiment"](
+            "factor_screen",
+            "retry explore 1",
+            "test durable retry after partial exploration",
+            candidate_factors=[
+                {"factor_id": "rsi_6", "role": "context_filter", "interpretation": "overbought"}
+            ],
+        )
+
+    _stub_harness_graphs(monkeypatch, answer_pending=True, evolve_handler=explore_only)
+    second = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert second.source_run.status.value == "degraded"
+    assert any(
+        err == "evolve req-retry: no terminal advisory recorded" for err in second.source_run.errors
+    )
+    assert captured_splits == [(captured_splits[0][0], captured_splits[0][1], 6)]
+
+    # Run 3: retry reuses locked split with remaining budget (5) and records terminal advisory.
+    def finish_evolve(tools):
+        ctx = tools["review_context"]()
+        captured_splits.append((ctx["train_start"], ctx["val_end"], ctx["remaining_experiments"]))
+        assert len(ctx["prior_experiments"]) == 1
+        tools["record_no_viable_candidate"](
+            style_fit_note="completed on retry",
+            summary="terminal advisory after retry",
+        )
+
+    _stub_harness_graphs(monkeypatch, answer_pending=True, evolve_handler=finish_evolve)
+    third = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert third.source_run.status.value == "done"
+    assert third.source_run.errors == ()
+    assert captured_splits[1] == (captured_splits[0][0], captured_splits[0][1], 5)
+
+    # Run 4: completed work is not re-run.
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
+    fourth = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert fourth.source_run.status.value == "done"
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+
+
+def test_daily_harness_incomplete_research_leaves_probation_retryable_while_settling_prior(
+    tmp_path, monkeypatch
+):
+    _install_market_cache(monkeypatch, tmp_path, trading_days=10)
+    definition = load_roles()["buffett"].definition()
+    scope = InvestorScope(
+        investor=definition.investor,
+        account_id=definition.account_id,
+        strategy_version=definition.strategy_version,
+    )
+    state_db = tmp_path / "state.sqlite3"
+    evolution_db = tmp_path / "evolution.sqlite3"
+    prior_day = DAY - dt.timedelta(days=1)
+    with EvolutionStore(evolution_db) as evo:
+        probation = _candidate(
+            evo, "retry-prob", scope=scope, status="observing", created_on=START, target_days=2
+        )
+        evo.save_probation_observation(
+            ProbationObservation(
+                observation_id="obs-prior-retry",
+                probation_id=probation.probation_id,
+                trade_date=prior_day,
+                evaluated_codes=(CODE,),
+                counterfactual_diffs=(
+                    CounterfactualDiff(
+                        ts_code=CODE,
+                        baseline_action="buy",
+                        candidate_effect="would_block",
+                        factor_values={"bias_6": 10.0},
+                        reason="blocked",
+                        horizon_days=1,
+                    ),
+                ),
+                baseline_nav=1.0,
+            )
+        )
+
+    # Run 1: research misses candidate pool -> prior observation settles, DAY is NOT recorded.
+    _stub_harness_graphs(monkeypatch, complete_research=False)
+    first = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY, candidates=lambda _pool, **_kw: {}),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert first.source_run.status.value == "degraded"
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert [o.trade_date for o in evo.list_probation_observations(probation.probation_id)] == [
+            prior_day
+        ]
+        assert evo.latest_probation_status(probation.probation_id, as_of=DAY) == "observing"
+        assert len(evo.list_probation_settlements(probation.probation_id, as_of=DAY)) == 1
+
+    # Run 2: same-day retry with complete research records DAY and advances to ready_for_decision.
+    _stub_harness_graphs(monkeypatch, complete_research=True)
+    second = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="daily",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY, candidates=lambda _pool, **_kw: {}),
+        model=object(),
+        temporary_replay=True,
+    )
+    assert second.source_run.status.value == "done"
+    with EvolutionStore(evolution_db, read_only=True) as evo:
+        assert [o.trade_date for o in evo.list_probation_observations(probation.probation_id)] == [
+            prior_day,
+            DAY,
+        ]
+        assert (
+            evo.latest_probation_status(probation.probation_id, as_of=DAY) == "ready_for_decision"
+        )
+
+
+def test_harness_evolve_propagates_duckdb_io_error_with_pool_and_date(tmp_path, monkeypatch):
+    compiled = _stub_harness_graphs(monkeypatch, answer_pending=True, record_evolve_reject=True)
+    _install_market_cache(monkeypatch, tmp_path, trading_days=100)
+    state_db = tmp_path / "state.sqlite3"
+    _seed_pending_request(state_db, request_id="req-io-err")
+    evolution_db = tmp_path / "evolution.sqlite3"
+
+    seen_dates: list[dt.date] = []
+
+    def flaky_quality_pool(_con, day, top_n=10, point_in_time=False):
+        seen_dates.append(day)
+        if len(seen_dates) == 2:
+            raise duckdb.IOException("simulated disk I/O error")
+        return pl.DataFrame({"ts_code": [CODE]}, schema={"ts_code": pl.Utf8})
+
+    monkeypatch.setattr(runner, "quality_screen_pool", flaky_quality_pool)
+
+    report = runner.run_harness(
+        DAY,
+        investors=("buffett",),
+        mode="review",
+        state_db=state_db,
+        evolution_db=evolution_db,
+        research_data=SimpleNamespace(as_of=DAY),
+        model=object(),
+        temporary_replay=True,
+    )
+
+    assert report.source_run.status.value == "degraded"
+    assert not any(item["role"] == "factor_researcher" for item in compiled)
+    failing_day = seen_dates[1].isoformat()
+    assert any("quality_screen" in err and failing_day in err for err in report.source_run.errors)

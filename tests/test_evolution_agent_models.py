@@ -421,6 +421,12 @@ def test_evolution_store_advisory_probation_as_of_and_immutability(tmp_path):
         )
         assert store.save_probation_event(same_day) == same_day
         assert store.latest_probation_status("prob_s1", as_of=dt.date(2026, 12, 2)) == "closed"
+        store.save_work_event(
+            request_id="req_s1",
+            scope=scope,
+            event_date=dt.date(2026, 11, 25),
+            status="queued",
+        )
 
         for table in (
             "evolution_advisories",
@@ -428,6 +434,7 @@ def test_evolution_store_advisory_probation_as_of_and_immutability(tmp_path):
             "evolution_probation_observations",
             "evolution_probation_events",
             "evolution_probation_settlements",
+            "evolution_work_events",
         ):
             with pytest.raises(sqlite3.IntegrityError, match="immutable"):
                 store.con.execute(f"UPDATE {table} SET payload = payload")
@@ -543,7 +550,107 @@ def test_evolution_store_upgrades_v1_database(tmp_path):
             "evolution_probation_observations",
             "evolution_probation_events",
             "evolution_probation_settlements",
+            "evolution_work_events",
         } <= tables
         assert store.con.execute("SELECT version FROM evolution_metadata").fetchone()[0] == 1
         assert store.list_hypotheses() == (hyp,)
         assert store.list_experiments() == (exp,)
+
+
+def test_copy_as_of_holds_source_read_transaction_and_preserves_probation_event_order(tmp_path):
+    from stock_desk.store.sqlite import StateStore
+
+    evo_src_db = tmp_path / "evo_src.sqlite3"
+    evo_dst_db = tmp_path / "evo_dst.sqlite3"
+    scope = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
+    day = dt.date(2026, 11, 25)
+    with EvolutionStore(evo_src_db) as src:
+        hyp = src.save_hypothesis(
+            EvolutionHypothesis(
+                hypothesis_id="hyp_ord",
+                request_id="req_ord",
+                scope=scope,
+                created_on=day,
+                kind="factor_screen",
+                summary="order test",
+                rationale="verify rowid ordering",
+                source_window=PerformanceWindow(
+                    start_date=dt.date(2026, 10, 1),
+                    end_date=dt.date(2026, 11, 20),
+                    intervals=2,
+                    total_return=-0.03,
+                    source_refs=("p:1", "p:2", "p:3"),
+                ),
+            )
+        )
+        exp = src.save_experiment(
+            EvolutionExperiment(
+                experiment_id="exp_ord",
+                hypothesis_id=hyp.hypothesis_id,
+                request_id=hyp.request_id,
+                scope=scope,
+                evaluated_on=day,
+                train_start=dt.date(2026, 8, 1),
+                train_end=dt.date(2026, 9, 30),
+                oos_start=dt.date(2026, 10, 1),
+                oos_end=dt.date(2026, 11, 18),
+                verdict="pass",
+                summary="ord",
+            )
+        )
+        prob = src.save_probation(
+            ProbationRecord(
+                probation_id="prob_ord",
+                experiment_id=exp.experiment_id,
+                hypothesis_id=hyp.hypothesis_id,
+                advisory_id="adv_ord",
+                request_id=hyp.request_id,
+                scope=scope,
+                started_on=day,
+                target_trading_days=10,
+            )
+        )
+        for idx, status in enumerate(("observing", "ready_for_decision", "closed"), start=1):
+            src.save_probation_event(
+                ProbationStatusEvent(
+                    event_id=f"pev_ord_{idx}",
+                    probation_id=prob.probation_id,
+                    event_date=day,
+                    status=status,
+                    reason=f"step {idx}",
+                )
+            )
+
+    # Enable SQLite reverse_unordered_selects to prove ORDER BY rowid preserves same-day ties.
+    with EvolutionStore(evo_src_db, read_only=True) as src, EvolutionStore(evo_dst_db) as dst:
+        in_evo_tx: list[bool] = []
+        orig_evo_target_tx = dst.transaction
+
+        def _check_evo_tx(*args, **kwargs):
+            in_evo_tx.append(src.con.in_transaction)
+            return orig_evo_target_tx(*args, **kwargs)
+
+        dst.transaction = _check_evo_tx  # type: ignore[method-assign]
+        src.con.execute("PRAGMA reverse_unordered_selects = ON")
+        src.copy_as_of(dst, day)
+        assert in_evo_tx == [True]
+        assert src.latest_probation_status(prob.probation_id, as_of=day) == "closed"
+        assert dst.latest_probation_status(prob.probation_id, as_of=day) == "closed"
+        assert dst.list_probation_events(prob.probation_id, as_of=day) == src.list_probation_events(
+            prob.probation_id, as_of=day
+        )
+
+    # Verify source read transaction is held across StateStore.copy_as_of.
+    state_src_db = tmp_path / "state_src.sqlite3"
+    state_dst_db = tmp_path / "state_dst.sqlite3"
+    with StateStore(state_src_db) as src, StateStore(state_dst_db) as dst:
+        in_tx: list[bool] = []
+        orig_target_tx = dst.transaction
+
+        def _check_tx(*args, **kwargs):
+            in_tx.append(src.con.in_transaction)
+            return orig_target_tx(*args, **kwargs)
+
+        dst.transaction = _check_tx  # type: ignore[method-assign]
+        src.copy_as_of(dst, day)
+        assert in_tx == [True]

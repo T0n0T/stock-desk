@@ -86,7 +86,7 @@ class StateStore:
         if self._missing:
             return
         cutoff = str(as_of)
-        with target.transaction():
+        with self.transaction(write=False), target.transaction():
             for table, query, params in (
                 ("snapshots", "SELECT * FROM snapshots WHERE day <= ?", (cutoff,)),
                 ("requests", "SELECT * FROM requests WHERE day <= ?", (cutoff,)),

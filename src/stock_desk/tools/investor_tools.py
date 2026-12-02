@@ -653,6 +653,13 @@ class InvestorTools:
                 raise ValueError("proposal conflict")
             if not dry_run:
                 self._store.answer(proposal)
+                if self._evolution_store is not None and not self._evolution_store.read_only:
+                    self._evolution_store.save_work_event(
+                        request_id=request_id,
+                        scope=self.scope,
+                        event_date=self.as_of,
+                        status="queued",
+                    )
             return proposal
 
 

@@ -743,6 +743,59 @@ def test_point_in_time_pools_use_dated_metadata_and_ignore_later_stock_basic_cha
     )
 
 
+def test_live_pools_ignore_stale_limit_list_names_and_historical_uses_same_day_only(monkeypatch):
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
+    con = _create_market_db()
+    _seed_quality_db(con)
+    con.execute("ALTER TABLE stock_limit_list_ths ADD COLUMN name VARCHAR")
+    # Mark 600519.SH as currently *ST in stock_basic, with a month-old former name in limit list.
+    con.execute("UPDATE stock_basic SET name = '*ST茅台' WHERE ts_code = '600519.SH'")
+    con.execute(
+        "INSERT INTO stock_limit_list_ths (trade_date, ts_code, name, limit_type, tag, lu_desc, open_num) "
+        "VALUES (?, '600519.SH', '贵州茅台', '涨停池', '首板', '旧名', 0)",
+        [DAY - dt.timedelta(days=30)],
+    )
+    # Live screening must keep stock_basic authoritative and exclude current *ST stock.
+    live_codes = pools.quality_screen_pool(con, DAY, top_n=10)["ts_code"].to_list()
+    assert "600519.SH" not in live_codes
+
+    # Historical mode ignores month-old limit-list names, but honors same-day *ST limit-list names.
+    con.execute(
+        "INSERT INTO stock_limit_list_ths (trade_date, ts_code, name, limit_type, tag, lu_desc, open_num) "
+        "VALUES (?, '600036.SH', '*ST招行', '涨停池', '首板', '旧ST', 0)",
+        [DAY - dt.timedelta(days=30)],
+    )
+    pit_before = pools.quality_screen_pool(con, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600036.SH" in pit_before
+
+    con.execute(
+        "INSERT INTO stock_limit_list_ths (trade_date, ts_code, name, limit_type, tag, lu_desc, open_num) "
+        "VALUES (?, '600036.SH', '*ST招行', '涨停池', '首板', '当日ST', 0)",
+        [DAY],
+    )
+    pit_after = pools.quality_screen_pool(con, DAY, top_n=10, point_in_time=True)[
+        "ts_code"
+    ].to_list()
+    assert "600036.SH" not in pit_after
+
+
+def test_point_in_time_quality_screen_skips_live_tushare_fundamentals(monkeypatch):
+    con = _create_market_db()
+    _seed_quality_db(con)
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("live Tushare fundamentals must not be called in point_in_time mode")
+
+    monkeypatch.setattr(fundamentals, "_pro", _forbid)
+    monkeypatch.setattr(fundamentals, "fetch", _forbid)
+
+    df = pools.quality_screen_pool(con, DAY, top_n=10, point_in_time=True)
+    assert df.height > 0
+    assert set(df["quality_screen_status"].to_list()) == {"duckdb_only_point_in_time"}
+
+
 def test_yangjia_and_zuoshou_policies_enforce_gates():
     yj_scope = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
     yj_policy = get_policy(yj_scope)

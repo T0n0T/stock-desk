@@ -12,6 +12,8 @@ from typing import Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from duckdb import BinderException as DuckDBBinderException
+from duckdb import CatalogException as DuckDBCatalogException
 from duckdb import Error as DuckDBError
 from langgraph.errors import GraphRecursionError
 from openai import OpenAIError
@@ -29,7 +31,7 @@ from stock_desk.contracts import (
 )
 from stock_desk.evolution.models import AttemptStats, EvolutionAdvisory, evolution_id
 from stock_desk.evolution.probation import ProbationTracker
-from stock_desk.evolution.splits import resolve_three_way_split
+from stock_desk.evolution.splits import EvolutionSplit, resolve_three_way_split
 from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors.builtin import DEFAULT_REGISTRY
 from stock_desk.factors.models import FactorBundle, FactorCitation, FactorContext
@@ -157,8 +159,10 @@ def _pool_universe_for_window(
                 if supports_pit
                 else raw_pool_fn(con, day, top_n=10)
             )
-        except DuckDBError:
+        except (DuckDBCatalogException, DuckDBBinderException):
             return ()
+        except DuckDBError as exc:
+            raise RuntimeError(f"pool {pool_name} failed on {day.isoformat()}: {exc}") from exc
         if "ts_code" not in frame.columns:
             continue
         for raw in frame["ts_code"].to_list():
@@ -196,6 +200,7 @@ class _Run:
         self.follow_up_owners: dict[str, set[InvestorScope]] = {}
         self.follow_up_meta: dict[str, dict] = {}
         self.factor_bundles: dict[tuple[InvestorScope, str], FactorBundle] = {}
+        self.research_complete: dict[InvestorScope, bool] = {}
         self.errors = []
         self.investors = {
             definition.investor: InvestorTools(
@@ -512,9 +517,23 @@ class _Run:
             research_tools(self.data, pools, self._save_analysis, observed, follow_up=follow_up),
             f"研究日 {self.as_of}。先查询所有启用候选池 {sorted(pools)}，{follow_up_hint}再对每个池的全部候选及存量跟踪标的逐一调用 save_analysis；即使结论是回避，也要保存事实、理由与证据缺口。",
         )
-        self.phase("research", "调用 researcher 子角色生成并保存投研摘要。", [research])
+        research_result = self.phase(
+            "research", "调用 researcher 子角色生成并保存投研摘要。", [research]
+        )
         if unseen := pools - observed.keys():
             self.errors.append(f"research: missed candidate pools {', '.join(sorted(unseen))}")
+        for name, bound in self.investors.items():
+            pool = self.roles[name].pool
+            pool_codes = set(observed.get(pool, ()))
+            scope_follow_up = {
+                code for code, owners in self.follow_up_owners.items() if bound.scope in owners
+            }
+            expected_for_scope = pool_codes | scope_follow_up
+            self.research_complete[bound.scope] = (
+                research_result is not None
+                and pool in observed
+                and expected_for_scope.issubset(self.briefs.keys())
+            )
         expected_codes = {code for rows in observed.values() for code in rows} | set(follow_up)
         if not self.briefs:
             if expected_codes:
@@ -798,26 +817,32 @@ class _Run:
                     price_lookup=price_lookup,
                     duckdb_con=con,
                     scopes=selected_scopes,
+                    research_complete_by_scope=self.research_complete,
                 )
         except (ValueError, RuntimeError, OSError, sqlite3.Error, DuckDBError) as exc:
             self.errors.append(f"probation: {type(exc).__name__}: {exc}")
 
     def evolve(self, request_ids: Sequence[str] = ()):
-        if self.evolution_store is None or not request_ids:
+        if self.evolution_store is None:
             return
-        eligible_ids = frozenset(request_ids)
 
+        selected_scopes = {bound.scope for bound in self.investors.values()}
         try:
+            pending_ids = set(
+                self.evolution_store.list_pending_work_request_ids(
+                    as_of=self.as_of, scopes=selected_scopes
+                )
+            )
+            pending_ids.update(request_ids)
+            if not pending_ids:
+                return
             requests = [
                 request
                 for bound in self.investors.values()
                 for request in self.store.requests(bound.definition, self.as_of)
-                if request.request_id in eligible_ids
+                if request.request_id in pending_ids
                 and request.proposal is not None
                 and request.proposal.submitted_on <= self.as_of
-                and not self.evolution_store.list_experiments(
-                    request_id=request.request_id, as_of=self.as_of
-                )
                 and not self.evolution_store.list_advisories(
                     request_id=request.request_id, as_of=self.as_of
                 )
@@ -837,14 +862,20 @@ class _Run:
                             account_id=request.account_id,
                             strategy_version=request.strategy_version,
                         )
-                        base_split = resolve_three_way_split(
-                            con,
-                            as_of=self.as_of,
-                            window=request.window,
+                        role = self.roles[request.investor]
+                        locked_split = self.evolution_store.get_locked_split(
+                            request.request_id, as_of=self.as_of
                         )
-                        if base_split is None:
-                            self.evolution_store.save_advisory(
-                                EvolutionAdvisory(
+                        if locked_split is not None:
+                            split = EvolutionSplit.model_validate(locked_split)
+                        else:
+                            base_split = resolve_three_way_split(
+                                con,
+                                as_of=self.as_of,
+                                window=request.window,
+                            )
+                            if base_split is None:
+                                advisory = EvolutionAdvisory(
                                     advisory_id=evolution_id(
                                         "adv",
                                         {
@@ -866,20 +897,33 @@ class _Run:
                                         "Train / Val / Locked Holdout 样本。"
                                     ),
                                 )
-                            )
-                            continue
+                                self.evolution_store.save_advisory(advisory)
+                                self.evolution_store.save_work_event(
+                                    request_id=request.request_id,
+                                    scope=scope,
+                                    event_date=self.as_of,
+                                    status="completed",
+                                    advisory_id=advisory.advisory_id,
+                                )
+                                continue
 
-                        role = self.roles[request.investor]
-                        pool_codes = _pool_universe_for_window(
-                            con,
-                            role.pool,
-                            base_split.all_dates,
-                        )
-                        split = (
-                            base_split.model_copy(update={"universe": pool_codes})
-                            if pool_codes
-                            else base_split
-                        )
+                            pool_codes = _pool_universe_for_window(
+                                con,
+                                role.pool,
+                                base_split.all_dates,
+                            )
+                            split = (
+                                base_split.model_copy(update={"universe": pool_codes})
+                                if pool_codes
+                                else base_split
+                            )
+                            self.evolution_store.save_work_event(
+                                request_id=request.request_id,
+                                scope=scope,
+                                event_date=self.as_of,
+                                status="split_locked",
+                                split=split.model_dump(mode="json"),
+                            )
                         session = EvolutionToolSession(
                             request=request,
                             as_of=self.as_of,
@@ -901,9 +945,18 @@ class _Run:
                             "仅追加假设、实验和建议。",
                             [researcher],
                         )
-                        if not self.evolution_store.list_advisories(
+                        advisories = self.evolution_store.list_advisories(
                             request_id=request.request_id, as_of=self.as_of
-                        ):
+                        )
+                        if advisories:
+                            self.evolution_store.save_work_event(
+                                request_id=request.request_id,
+                                scope=scope,
+                                event_date=self.as_of,
+                                status="completed",
+                                advisory_id=advisories[-1].advisory_id,
+                            )
+                        else:
                             self.errors.append(
                                 f"evolve {request.request_id}: no terminal advisory recorded"
                             )

@@ -189,6 +189,7 @@ def evolution_tools(session: EvolutionToolSession):
         Locked Holdout dates are intentionally omitted from the returned payload.
         """
         experiments = session.experiments()
+        explore_count = sum(1 for item in experiments if item.stage == "explore")
         return {
             "request_id": session.request.request_id,
             "scope": session.scope.model_dump(mode="json"),
@@ -201,6 +202,7 @@ def evolution_tools(session: EvolutionToolSession):
             "val_start": session.split.val_start.isoformat(),
             "val_end": session.split.val_end.isoformat(),
             "universe_size": len(session.split.universe),
+            "remaining_experiments": max(0, session.max_experiments - explore_count),
             "prior_experiments": [
                 {
                     "experiment_id": item.experiment_id,

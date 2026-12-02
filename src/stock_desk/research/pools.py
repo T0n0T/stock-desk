@@ -137,13 +137,38 @@ def _point_in_time_meta(
     *,
     point_in_time: bool,
 ) -> _PointInTimeMeta:
-    """Resolve dated name/ST/industry metadata without leaking current stock_basic changes."""
+    """Resolve metadata: live screening trusts stock_basic; historical mode uses dated tables."""
     ctes: list[str] = []
     joins: list[str] = []
     cte_params: list[object] = []
     select_params: list[object] = []
     name_sources: list[str] = []
     industry_sources: list[str] = []
+
+    basic_cols = _table_columns(con, "stock_basic")
+    if not point_in_time:
+        if basic_cols:
+            joins.append("LEFT JOIN stock_basic b ON b.ts_code = f.ts_code")
+            if "name" in basic_cols:
+                name_sources.append("b.name")
+            if "industry" in basic_cols:
+                industry_sources.append("b.industry")
+        list_date_expr = (
+            "CASE WHEN b.list_date IS NOT NULL AND b.list_date <= ? THEN b.list_date ELSE NULL END"
+            if "list_date" in basic_cols
+            else "CAST(NULL AS DATE)"
+        )
+        if "list_date" in basic_cols:
+            select_params.append(day)
+        return _PointInTimeMeta(
+            ctes="",
+            joins=" ".join(joins),
+            name_expr=name_sources[0] if name_sources else "CAST(NULL AS VARCHAR)",
+            industry_expr=industry_sources[0] if industry_sources else "CAST(NULL AS VARCHAR)",
+            list_date_expr=list_date_expr,
+            cte_params=(),
+            select_params=tuple(select_params),
+        )
 
     nc_cols = _table_columns(con, "stock_namechange")
     if {"ts_code", "name", "start_date"} <= nc_cols:
@@ -175,9 +200,9 @@ def _point_in_time_meta(
                 SELECT ts_code, name
                 FROM (
                     SELECT ts_code, name,
-                           ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY trade_date DESC) AS rn
+                           ROW_NUMBER() OVER (PARTITION BY ts_code ORDER BY name) AS rn
                     FROM stock_limit_list_ths
-                    WHERE trade_date <= ? AND name IS NOT NULL AND TRIM(name) <> ''
+                    WHERE trade_date = ? AND name IS NOT NULL AND TRIM(name) <> ''
                 ) t
                 WHERE rn = 1
             )"""
@@ -213,15 +238,9 @@ def _point_in_time_meta(
         joins.append("LEFT JOIN pit_sw_industry sw ON sw.ts_code = f.ts_code")
         industry_sources.append("sw.industry")
 
-    basic_cols = _table_columns(con, "stock_basic")
-    need_basic = bool(basic_cols) and (not point_in_time or "list_date" in basic_cols)
+    need_basic = "list_date" in basic_cols
     if need_basic:
         joins.append("LEFT JOIN stock_basic b ON b.ts_code = f.ts_code")
-        if not point_in_time:
-            if "name" in basic_cols:
-                name_sources.append("b.name")
-            if "industry" in basic_cols:
-                industry_sources.append("b.industry")
 
     name_expr = (
         "CAST(NULL AS VARCHAR)"
@@ -237,7 +256,7 @@ def _point_in_time_meta(
         if len(industry_sources) == 1
         else f"COALESCE({', '.join(industry_sources)})"
     )
-    if need_basic and "list_date" in basic_cols:
+    if need_basic:
         list_date_expr = (
             "CASE WHEN b.list_date IS NOT NULL AND b.list_date <= ? THEN b.list_date ELSE NULL END"
         )
@@ -797,7 +816,7 @@ def quality_screen_pool(
     preselected = candidates[:pre_limit]
 
     fetcher = fundamentals_fetcher
-    if fetcher is None:
+    if fetcher is None and not point_in_time:
         try:
             fund_mod._pro()
             fetcher = fund_mod.fetch
@@ -808,9 +827,15 @@ def quality_screen_pool(
     for item in preselected:
         if fetcher is None:
             item.update(
-                quality_screen_status="unverified_tushare",
+                quality_screen_status=(
+                    "duckdb_only_point_in_time" if point_in_time else "unverified_tushare"
+                ),
                 quality_screen_passed=None,
-                quality_screen_note="TUSHARE_TOKEN 未配置，仅完成 DuckDB 多估值锚与产业穿透初筛",
+                quality_screen_note=(
+                    "历史时点回溯模式，仅使用 DuckDB 多估值锚与产业穿透初筛（跳过实时 Tushare 基本面）"
+                    if point_in_time
+                    else "TUSHARE_TOKEN 未配置，仅完成 DuckDB 多估值锚与产业穿透初筛"
+                ),
                 roe_10y_avg=None,
                 fcf_5y_sum=None,
                 interest_coverage=None,

@@ -8,11 +8,13 @@ and never disturb `data/router_state.sqlite3` schema v4.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 import tempfile
+from collections.abc import Collection
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from stock_desk.evolution.models import (
     ApprovalDecision,
@@ -23,7 +25,9 @@ from stock_desk.evolution.models import (
     ProbationRecord,
     ProbationSettlement,
     ProbationStatusEvent,
+    evolution_id,
 )
+from stock_desk.investor.models import InvestorScope
 
 EVOLUTION_SCHEMA_VERSION = 1
 
@@ -119,6 +123,18 @@ CREATE TABLE IF NOT EXISTS evolution_probation_settlements (
     PRIMARY KEY (probation_id, source_trade_date, ts_code, horizon_days)
 );
 CREATE INDEX IF NOT EXISTS evo_prob_settle ON evolution_probation_settlements (probation_id, settled_on);
+
+CREATE TABLE IF NOT EXISTS evolution_work_events (
+    id TEXT PRIMARY KEY,
+    request_id TEXT NOT NULL,
+    investor TEXT NOT NULL,
+    account TEXT NOT NULL,
+    version TEXT NOT NULL,
+    event_date TEXT NOT NULL,
+    status TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS evo_work_req ON evolution_work_events (request_id, event_date);
 """
 
 for _tbl in (
@@ -130,6 +146,7 @@ for _tbl in (
     "evolution_probation_observations",
     "evolution_probation_events",
     "evolution_probation_settlements",
+    "evolution_work_events",
 ):
     for _op in ("UPDATE", "DELETE"):
         EVOLUTION_SCHEMA += f"""
@@ -225,7 +242,7 @@ class EvolutionStore:
         if self._missing:
             return
         cutoff = as_of.isoformat()
-        with target.transaction():
+        with self.transaction(write=False), target.transaction():
             for table, query, params in (
                 (
                     "evolution_hypotheses",
@@ -286,7 +303,8 @@ class EvolutionStore:
                         "JOIN evolution_experiments e ON e.id = p.experiment_id "
                         "JOIN evolution_hypotheses h ON h.id = e.hypothesis_id "
                         "WHERE h.created_on <= ? AND e.evaluated_on <= ? "
-                        "AND p.started_on <= ? AND ev.event_date <= ?"
+                        "AND p.started_on <= ? AND ev.event_date <= ? "
+                        "ORDER BY ev.rowid ASC"
                     ),
                     (cutoff, cutoff, cutoff, cutoff),
                 ),
@@ -301,6 +319,14 @@ class EvolutionStore:
                         "AND p.started_on <= ? AND s.settled_on <= ?"
                     ),
                     (cutoff, cutoff, cutoff, cutoff),
+                ),
+                (
+                    "evolution_work_events",
+                    (
+                        "SELECT * FROM evolution_work_events "
+                        "WHERE event_date <= ? ORDER BY rowid ASC"
+                    ),
+                    (cutoff,),
                 ),
             ):
                 if not self._has_table(table):
@@ -842,6 +868,113 @@ class EvolutionStore:
             params,
         ).fetchall()
         return tuple(ProbationSettlement.model_validate_json(row[0]) for row in rows)
+
+    # ── Durable Evolution Work Events ──
+
+    def save_work_event(
+        self,
+        *,
+        request_id: str,
+        scope: InvestorScope,
+        event_date: dt.date,
+        status: Literal["queued", "split_locked", "completed"],
+        split: dict | None = None,
+        advisory_id: str | None = None,
+    ) -> str:
+        self._writable()
+        event_id = evolution_id("ewe", {"request_id": request_id, "status": status})
+        payload_obj = {
+            "request_id": request_id,
+            "scope": scope.model_dump(mode="json"),
+            "event_date": event_date.isoformat(),
+            "status": status,
+            "split": split,
+            "advisory_id": advisory_id,
+        }
+        payload = json.dumps(payload_obj, sort_keys=True, ensure_ascii=False)
+        with self.transaction():
+            row = self.con.execute(
+                "SELECT id FROM evolution_work_events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            if row is not None:
+                return str(row[0])
+            self.con.execute(
+                "INSERT INTO evolution_work_events "
+                "(id, request_id, investor, account, version, event_date, status, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event_id,
+                    request_id,
+                    scope.investor,
+                    scope.account_id,
+                    scope.strategy_version,
+                    event_date.isoformat(),
+                    status,
+                    payload,
+                ),
+            )
+        return event_id
+
+    def list_pending_work_request_ids(
+        self,
+        *,
+        as_of: dt.date,
+        scopes: Collection[InvestorScope] | None = None,
+    ) -> tuple[str, ...]:
+        if not self._has_table("evolution_work_events"):
+            return ()
+        cutoff = as_of.isoformat()
+        allowed_scopes = frozenset(scopes) if scopes is not None else None
+        rows = self.con.execute(
+            "SELECT request_id, investor, account, version "
+            "FROM evolution_work_events "
+            "WHERE event_date <= ? AND status IN ('queued', 'split_locked') "
+            "ORDER BY event_date ASC, rowid ASC",
+            (cutoff,),
+        ).fetchall()
+        completed_rows = self.con.execute(
+            "SELECT DISTINCT request_id FROM evolution_work_events "
+            "WHERE event_date <= ? AND status = 'completed'",
+            (cutoff,),
+        ).fetchall()
+        completed_ids = {str(row[0]) for row in completed_rows}
+        if self._has_table("evolution_advisories"):
+            adv_rows = self.con.execute(
+                "SELECT DISTINCT request_id FROM evolution_advisories WHERE created_on <= ?",
+                (cutoff,),
+            ).fetchall()
+            completed_ids.update(str(row[0]) for row in adv_rows)
+        pending: dict[str, None] = {}
+        for req_id, investor, account, version in rows:
+            req_key = str(req_id)
+            if req_key in completed_ids or req_key in pending:
+                continue
+            if allowed_scopes is not None:
+                scope = InvestorScope(
+                    investor=str(investor),
+                    account_id=str(account),
+                    strategy_version=str(version),
+                )
+                if scope not in allowed_scopes:
+                    continue
+            pending[req_key] = None
+        return tuple(pending)
+
+    def get_locked_split(self, request_id: str, *, as_of: dt.date) -> dict | None:
+        if not self._has_table("evolution_work_events"):
+            return None
+        row = self.con.execute(
+            "SELECT payload FROM evolution_work_events "
+            "WHERE request_id = ? AND status = 'split_locked' AND event_date <= ? "
+            "ORDER BY event_date ASC, rowid ASC LIMIT 1",
+            (request_id, as_of.isoformat()),
+        ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(row[0])
+        split = data.get("split")
+        return split if isinstance(split, dict) else None
 
     # ── Approvals ──
 

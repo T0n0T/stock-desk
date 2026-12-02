@@ -144,6 +144,7 @@ class ProbationTracker:
         price_lookup: Callable[[str, dt.date], float | None],
         duckdb_con: duckdb.DuckDBPyConnection | None = None,
         scopes: Collection[InvestorScope] | None = None,
+        research_complete_by_scope: Mapping[InvestorScope, bool] | None = None,
     ) -> list[ProbationObservation]:
         if not self._is_trading_day(as_of, duckdb_con):
             return []
@@ -165,6 +166,16 @@ class ProbationTracker:
                     )
                     continue
                 if status not in {"observing", "flagged_degraded"}:
+                    continue
+                if research_complete_by_scope is not None and not research_complete_by_scope.get(
+                    probation.scope, False
+                ):
+                    self._settle_ready_probation(
+                        probation,
+                        as_of,
+                        price_lookup=price_lookup,
+                        duckdb_con=duckdb_con,
+                    )
                     continue
                 results.append(
                     self._advance_probation(
