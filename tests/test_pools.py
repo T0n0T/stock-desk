@@ -829,6 +829,16 @@ def test_point_in_time_quality_screen_skips_live_tushare_fundamentals(monkeypatc
     assert set(df["quality_screen_status"].to_list()) == {"duckdb_only_point_in_time"}
 
 
+def test_q_infers_schema_across_all_rows():
+    con = duckdb.connect(":memory:")
+    con.execute("CREATE TABLE sparse (id INTEGER, note VARCHAR)")
+    rows = [(i, None if i < 120 else f"val-{i}") for i in range(130)]
+    con.executemany("INSERT INTO sparse VALUES (?, ?)", rows)
+    df = pools._q(con, "SELECT id, note FROM sparse ORDER BY id")
+    assert df.height == 130
+    assert df["note"][120] == "val-120"
+
+
 def test_yangjia_and_zuoshou_policies_enforce_gates():
     yj_scope = InvestorScope(investor="yangjia", account_id="yangjia-paper", strategy_version="1")
     yj_policy = get_policy(yj_scope)
