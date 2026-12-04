@@ -836,6 +836,11 @@ def investor_tools(
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
+        if premarket_brief is not None and action not in {"observe", "hold", "cancel"}:
+            raise ValueError(
+                "premarket only supports observe, hold, cancel, and update_plan_status; "
+                "new trade orders must be submitted in post-market daily"
+            )
         _ensure_allowed(ts_code)
         return bound.record_action(
             ts_code,

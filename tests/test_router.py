@@ -616,3 +616,117 @@ def test_compact_report_omits_full_evidence_and_stays_model_sized(tmp_path):
     assert compact["investors"][0]["decisions"][0]["evidence"] == 80
     assert "估值与盈利不匹配。" * 100 not in rendered
     assert len(rendered) < 20_000
+
+
+def test_compact_report_bounds_multi_day_action_and_plan_history(tmp_path):
+    from stock_desk.contracts import AnalysisBrief
+    from stock_desk.investor.models import InvestorScope
+    from stock_desk.router.models import RouterReport
+    from stock_desk.tools.router_tools import compact_report
+
+    definitions = [
+        definition().model_copy(
+            update={"investor": name, "display_name": name, "account_id": f"{name}-paper"}
+        )
+        for name in ("buffett", "yangjia", "zuoshou")
+    ]
+    briefs = tuple(
+        AnalysisBrief(
+            agent="researcher",
+            ts_code=f"{index:06d}.SH",
+            trade_date=DAY,
+            summary="当日研究结论。" * 120,
+            key_points=("关键观察。" * 40,) * 8,
+            llm_called=True,
+        )
+        for index in range(14)
+    )
+    source = run().model_copy(update={"briefs": briefs})
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        base = build_report(source, definitions, store, persist=False)
+
+    investors = []
+    for report_item in base.investors:
+        scope = InvestorScope(
+            investor=report_item.definition.investor,
+            account_id=report_item.definition.account_id,
+            strategy_version=report_item.definition.strategy_version,
+        )
+        actions = [
+            _compact_test_audit(scope, DAY - dt.timedelta(days=index + 1), f"history-{index}")
+            for index in range(120)
+        ]
+        if scope.investor == "buffett":
+            actions.extend(
+                _compact_test_audit(
+                    scope,
+                    DAY,
+                    action,
+                    action=action,
+                    ts_code=f"60000{index}.SH",
+                )
+                for index, action in enumerate(("observe", "hold", "buy", "exit"))
+            )
+        plans = tuple(
+            DailyPlan(
+                investor=scope.investor,
+                strategy_version=scope.strategy_version,
+                trade_date=DAY - dt.timedelta(days=index),
+                run_id=f"run-{index}",
+                ts_code=f"{index:06d}.SH",
+                observation_conditions=("条件描述。" * 40,) * 5,
+                invalidation_conditions=("失效条件。" * 40,) * 5,
+            )
+            for index in range(20)
+        )
+        investors.append(report_item.model_copy(update={"actions": tuple(actions), "plans": plans}))
+
+    report = RouterReport.model_validate(
+        base.model_copy(update={"investors": tuple(investors)}).model_dump(mode="python")
+    )
+    compact = compact_report(report)
+    rendered = json.dumps(compact, ensure_ascii=False)
+
+    assert len(rendered) < 25_000
+    buffett = next(item for item in compact["investors"] if item["investor"] == "buffett")
+    current_actions = [
+        action for action in buffett["actions"] if action["as_of"] == DAY.isoformat()
+    ]
+    assert {action["action"] for action in current_actions} >= {"buy", "exit", "hold"}
+    trade_actions = {action["action"]: action for action in current_actions}
+    assert trade_actions["buy"]["quantity"] == 100
+    assert trade_actions["buy"]["limit_price"] == 10.25
+    assert trade_actions["exit"]["quantity"] == 100
+    assert buffett["actions_total"] == 124
+    assert buffett["omitted_actions"] > 0
+    assert buffett["plans_total"] == 20
+    assert len(buffett["plans"]) <= 8
+
+
+def _compact_test_audit(scope, as_of, suffix, *, action="observe", ts_code="600000.SH"):
+    from stock_desk.investor.models import ActionAudit, ActionCheck, ActionIntent
+
+    action_id = f"action-{scope.investor}-{suffix}"
+    intent = ActionIntent(
+        action_id=action_id,
+        scope=scope,
+        ts_code=ts_code,
+        as_of=as_of,
+        action=action,
+        reason="保持审计记录简洁",
+        quantity=100 if action in {"buy", "exit"} else None,
+        limit_price=10.25 if action in {"buy", "exit"} else None,
+    )
+    return ActionAudit(
+        action=intent,
+        check=ActionCheck(
+            action_id=action_id,
+            strategy_version=scope.strategy_version,
+            checker_revision="test",
+            input_hash=f"input-{suffix}",
+            rules_hash=f"rules-{suffix}",
+            checked_at=as_of,
+            status="pass",
+        ),
+        recorded_at=dt.datetime.combine(as_of, dt.time(16), tzinfo=dt.UTC),
+    )

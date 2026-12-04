@@ -17,12 +17,13 @@ from stock_desk.broker.service import PaperBroker
 from stock_desk.broker.store import BrokerStore
 from stock_desk.cli import main
 from stock_desk.contracts import DbEvidence, FilterHit, JobStatus
-from stock_desk.harness.runner import run_harness
-from stock_desk.investor.models import InvestorScope
-from stock_desk.ledger.models import CashFlow
+from stock_desk.harness.runner import _Run, run_harness
+from stock_desk.investor.models import ActionAudit, ActionCheck, ActionIntent, InvestorScope
+from stock_desk.ledger.models import CashFlow, PaperFill
 from stock_desk.ledger.service import PaperLedger
 from stock_desk.policy.rules import POLICIES
 from stock_desk.roles.loader import load_roles
+from stock_desk.store.repository import InvestorRepository
 from stock_desk.store.sqlite import StateStore
 from stock_desk.tools.investor_tools import InvestorTools
 
@@ -31,6 +32,56 @@ CODE = OTHER_CODE
 INVESTOR = "yangjia"
 SCOPE = InvestorScope(investor=INVESTOR, account_id="yangjia-paper", strategy_version="1")
 BAR = MarketBar(open="9", low="8", high="11", close="10", volume=1000)
+
+
+def _append_exit_audit(repository, suffix: str, price: str) -> ActionAudit:
+    from stock_desk.investor.models import PolicyContext
+
+    action_id = f"action-{suffix}"
+    intent = ActionIntent(
+        action_id=action_id,
+        scope=SCOPE,
+        ts_code=CODE,
+        as_of=DAY,
+        action="exit",
+        reason=f"退出持仓，限价 {price}",
+        quantity=6300,
+        limit_price=float(price),
+    )
+    audit = ActionAudit(
+        action=intent,
+        check=ActionCheck(
+            action_id=action_id,
+            strategy_version=SCOPE.strategy_version,
+            checker_revision="test",
+            input_hash=f"input-{suffix}",
+            rules_hash=f"rules-{suffix}",
+            checked_at=DAY,
+            status="pass",
+        ),
+        recorded_at=clock(DAY),
+    )
+    return repository.append_action(
+        audit,
+        context=PolicyContext(scope=SCOPE, as_of=DAY),
+        idempotency_key=f"exit-{suffix}",
+        request={"action": intent, "supersedes_action_id": None},
+    )
+
+
+def _submission_run(day, bound, repository):
+    return _Run(
+        model=None,
+        roles={},
+        definitions=[bound.definition],
+        store=repository.store,
+        data=None,
+        as_of=day,
+        clock=lambda: clock(day),
+        max_calls=10,
+        dry_run=False,
+        broker_store=bound._broker.store if bound._broker else None,
+    )
 
 
 class BrokerResearch:
@@ -221,6 +272,77 @@ def test_daily_submits_after_investor_and_settles_before_next_daily(
         (receipt,) = store.receipts(NEXT)
         assert receipt.status == "filled" and receipt.ledger_key and receipt.trade_date == NEXT
         assert receipt.fill_price == Decimal(9)
+
+
+def test_submission_prefers_latest_same_day_exit_audit(tmp_path):
+    state_db, broker_db = tmp_path / "state.sqlite3", tmp_path / "broker.sqlite3"
+    prior_day = DAY - dt.timedelta(days=3)
+    with StateStore(state_db) as state, BrokerStore(broker_db) as broker_store:
+        ledger = PaperLedger(state)
+        ledger.cash(SCOPE, CashFlow(trade_date=prior_day, amount=200_000), key="seed")
+        ledger.fill(
+            SCOPE,
+            PaperFill(
+                trade_date=prior_day,
+                ts_code=CODE,
+                action="buy",
+                quantity=6300,
+                price=Decimal(10),
+            ),
+            key="position",
+        )
+        repository = InvestorRepository(state)
+        old = _append_exit_audit(repository, "old", "16.70")
+        new = _append_exit_audit(repository, "new", "16.15")
+        bound = InvestorTools(load_roles()[INVESTOR].definition(), DAY, state)
+        run = _submission_run(DAY, bound, repository)
+
+        run.submit_broker_orders(PaperBroker(broker_store, ledger), "gtc")
+
+        orders = broker_store.orders(DAY, scope=SCOPE)
+        assert len(orders) == 1
+        assert orders[0].action_id == new.action.action_id
+        assert orders[0].limit_price == Decimal("16.15")
+        assert orders[0].status == "working"
+        assert old.action.action_id != orders[0].action_id
+
+
+def test_submission_uses_new_exit_after_prior_same_day_order_is_cancelled(tmp_path):
+    state_db, broker_db = tmp_path / "state.sqlite3", tmp_path / "broker.sqlite3"
+    prior_day = DAY - dt.timedelta(days=3)
+    with StateStore(state_db) as state, BrokerStore(broker_db) as broker_store:
+        ledger = PaperLedger(state)
+        ledger.cash(SCOPE, CashFlow(trade_date=prior_day, amount=200_000), key="seed")
+        ledger.fill(
+            SCOPE,
+            PaperFill(
+                trade_date=prior_day,
+                ts_code=CODE,
+                action="buy",
+                quantity=6300,
+                price=Decimal(10),
+            ),
+            key="position",
+        )
+        repository = InvestorRepository(state)
+        old = _append_exit_audit(repository, "old", "16.70")
+        bound = InvestorTools(load_roles()[INVESTOR].definition(), DAY, state)
+        run = _submission_run(DAY, bound, repository)
+        broker = PaperBroker(broker_store, ledger)
+        run.submit_broker_orders(broker, "gtc")
+        (old_order,) = broker_store.orders(DAY, scope=SCOPE)
+        broker.cancel_order(old_order.order_id, DAY, reason="replaced")
+
+        new = _append_exit_audit(repository, "new", "16.15")
+        run.submit_broker_orders(broker, "gtc")
+
+        orders = broker_store.orders(DAY, scope=SCOPE)
+        assert len(orders) == 2
+        assert orders[0].action_id == old.action.action_id
+        assert orders[0].status == "cancelled"
+        assert orders[1].action_id == new.action.action_id
+        assert orders[1].limit_price == Decimal("16.15")
+        assert orders[1].status == "working"
 
 
 @pytest.mark.parametrize("expire_on_submission_day", (False, True))

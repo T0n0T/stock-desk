@@ -849,7 +849,7 @@ class _Run:
                     allowed_codes=self._allowed_codes_for,
                     premarket_brief=lambda b=brief_dict: b,
                 ),
-                f"盘前复核（业务日期 {self.as_of}，开盘前）。先调用 state 查看持仓、broker.working_orders、active_plans，再调用 overnight_brief 获取隔夜美股/外盘行情与财联社电报。对每条 active_plans 逐一判断是否维持（update_plan_status -> confirmed）、推迟（deferred）或失效（invalidated）；若决定撤回未成交挂单，可直接调用 record_action(action='cancel', supersedes_action_id=原动作ID) 或将对应预案标为 deferred/invalidated（宿主将自动撤销关联的未成交买入/加仓挂单）。严禁虚构盘中行情。",
+                f"盘前复核（业务日期 {self.as_of}，开盘前）。先调用 state 查看持仓、broker.working_orders、active_plans，再调用 overnight_brief 获取隔夜美股/外盘行情与财联社电报。对每条 active_plans 逐一判断是否维持（update_plan_status -> confirmed）、推迟（deferred）或失效（invalidated）；若决定撤回未成交挂单，可直接调用 record_action(action='cancel', supersedes_action_id=原动作ID) 或将对应预案标为 deferred/invalidated（宿主将自动撤销关联的未成交买入/加仓挂单）。盘前 record_action 仅允许 observe、hold、cancel，且可用 update_plan_status；禁止记录 buy、increase、reduce、exit 等新交易动作，新交易订单须在盘后 daily 提交。严禁虚构盘中行情。",
             )
             for name, bound in exposed
         ]
@@ -959,13 +959,16 @@ class _Run:
             submitted = {
                 order.action_id for order in broker.store.orders(self.as_of, scope=bound.scope)
             }
+            approved_audits = []
+            latest_approved_by_code = {}
             for audit in self.repository.actions(bound.scope, self.as_of, current=True):
                 intent = audit.action
-                if (
-                    intent.as_of != self.as_of
-                    or intent.action_id in submitted
-                    or intent.action not in {"buy", "increase", "reduce", "exit"}
-                ):
+                if intent.as_of != self.as_of or intent.action not in {
+                    "buy",
+                    "increase",
+                    "reduce",
+                    "exit",
+                }:
                     continue
                 approved = audit.check.status == "pass" or (
                     tacit_review_approval
@@ -973,6 +976,15 @@ class _Run:
                     and not any(rule.hard and rule.status != "pass" for rule in audit.check.results)
                 )
                 if not approved:
+                    continue
+                approved_audits.append(audit)
+                latest_approved_by_code[intent.ts_code] = audit
+            for audit in approved_audits:
+                intent = audit.action
+                if (
+                    audit is not latest_approved_by_code[intent.ts_code]
+                    or intent.action_id in submitted
+                ):
                     continue
                 reference_price = (
                     self._reference_price_for(bound.scope, intent.ts_code)

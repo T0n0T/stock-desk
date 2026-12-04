@@ -318,6 +318,62 @@ def test_cancel_revision_only_own_unimplemented_unwithdrawn_action(tmp_path):
         assert len(tools.history().actions) == 3
 
 
+def test_premarket_actions_allow_observe_hold_and_cancel(tmp_path):
+    from stock_desk.tools.investor_tools import investor_tools
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        bound = toolkit(store)
+        actions = {
+            tool.__name__: tool for tool in investor_tools(bound, None, None, premarket_brief=dict)
+        }
+
+        observed = actions["record_action"](
+            CODE, "observe", "开盘前继续观察", idempotency_key="premarket-observe"
+        )
+        held = actions["record_action"](
+            CODE, "hold", "维持现有判断", idempotency_key="premarket-hold"
+        )
+        cancelled = actions["record_action"](
+            CODE,
+            "cancel",
+            "撤销旧意图",
+            idempotency_key="premarket-cancel",
+            supersedes_action_id=observed.action.action_id,
+        )
+
+        assert held.action.action == "hold"
+        assert cancelled.action.action == "cancel"
+
+
+@pytest.mark.parametrize("action", ("buy", "exit"))
+def test_premarket_rejects_trade_order_actions(tmp_path, action):
+    from stock_desk.tools.investor_tools import investor_tools
+
+    with StateStore(tmp_path / "state.sqlite") as store:
+        bound = toolkit(store)
+        actions = {
+            tool.__name__: tool for tool in investor_tools(bound, None, None, premarket_brief=dict)
+        }
+
+        with pytest.raises(ValueError, match="premarket.*observe.*hold.*cancel"):
+            actions["record_action"](
+                CODE, action, "开盘前发出委托", idempotency_key=f"premarket-{action}"
+            )
+
+        result = actions["batch_record_actions"](
+            [
+                {
+                    "ts_code": CODE,
+                    "action": action,
+                    "reason": "开盘前发出委托",
+                    "idempotency_key": f"premarket-batch-{action}",
+                }
+            ]
+        )
+        assert result["summary"] == {"succeeded": 0, "failed": 1}
+        assert "premarket" in result["results"][0]["error"]
+
+
 def review_request():
     from stock_desk.router.models import OptimizationRequest, PerformanceWindow
 
