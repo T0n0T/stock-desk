@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import hashlib
+import sys
 from pathlib import Path
 
 from pydantic import TypeAdapter
 
 from stock_desk.contracts import RunReport
+from stock_desk.investor.models import ActionAudit
 from stock_desk.router.display import JsonDisplaySkill, MarkdownDisplaySkill
 from stock_desk.router.models import (
     DailyPlan,
     InvestorDefinition,
     OptimizationProposal,
     PerformanceSnapshot,
+    RouterReport,
 )
 from stock_desk.router.summary import build_report, builtin_definitions
 from stock_desk.store.sqlite import DEFAULT_DB, StateStore
@@ -72,6 +76,31 @@ def output_report(report, args):
     return 1 if run.status.value in {"failed", "degraded"} else 0
 
 
+_TRADE_ACTIONS = {"buy", "increase", "reduce", "exit"}
+
+
+def pending_review_trade_audits(report: RouterReport) -> list[tuple[str, ActionAudit]]:
+    """Current same-day trade audits that await explicit human review."""
+    trade_date = report.source_run.trade_date
+    return [
+        (item.definition.investor, audit)
+        for item in report.investors
+        for audit in item.actions
+        if audit.action.as_of == trade_date
+        and audit.action.action in _TRADE_ACTIONS
+        and audit.check.status == "review_required"
+        and not any(rule.hard and rule.status != "pass" for rule in audit.check.results)
+    ]
+
+
+def _format_quantity(value: float | None) -> str:
+    return "-" if value is None else f"{value:g}"
+
+
+def _format_limit_price(value: float | None) -> str:
+    return "open" if value is None else f"{value:g}"
+
+
 def cmd_harness(args):
     from stock_desk.broker.models import MarketBar
     from stock_desk.harness.runner import run_harness
@@ -95,10 +124,34 @@ def cmd_harness(args):
         market_bars=bars,
         submit_broker_orders=args.submit_broker_orders,
         order_tif=args.order_tif,
+        tacit_review_approval=args.tacit_review_approval,
         overnight_proxy=args.overnight_proxy,
         evolution_db=args.evolution_db,
+        parallel_investors=args.parallel_investors,
+        max_workers=args.max_parallel_investors,
+        delta_cache=args.delta_cache,
     )
-    return output_report(report, args)
+    code = output_report(report, args)
+    if code != 0 or not args.pause_on_review_required:
+        return code
+    pending = pending_review_trade_audits(report)
+    if not pending:
+        return code
+    print(
+        f"检测到 {len(pending)} 笔硬规则全部通过的待人工复核交易审计；"
+        "当日结果已输出，暂停继续回放。",
+        file=sys.stderr,
+    )
+    for investor, audit in pending:
+        intent = audit.action
+        print(
+            f"- 投资人 {investor} 标的 {intent.ts_code} 动作 {intent.action} "
+            f"数量 {_format_quantity(intent.quantity)} "
+            f"价格 {_format_limit_price(intent.limit_price)} "
+            f"审计 {intent.action_id}",
+            file=sys.stderr,
+        )
+    return 2
 
 
 def cmd_report(args) -> int:
@@ -168,6 +221,16 @@ def register_commands(sub):
     harness.add_argument(
         "--submit-broker-orders", action="store_true", help="由宿主提交当日策略通过的交易审计"
     )
+    harness.add_argument(
+        "--tacit-review-approval",
+        action="store_true",
+        help="将硬规则全部通过的 review_required 交易审计按宿主默许批准提交并记录复核留痕",
+    )
+    harness.add_argument(
+        "--pause-on-review-required",
+        action="store_true",
+        help="当日出现待人工复核交易审计时，输出结果后以退出码 2 暂停",
+    )
     harness.add_argument("--order-tif", choices=("day", "gtc"), default="gtc")
     harness.add_argument("--output-dir", type=Path, default=REPORT_DIR)
     harness.add_argument("--format", choices=("markdown", "json"), default="markdown")
@@ -182,6 +245,25 @@ def register_commands(sub):
         help="模型调用硬上限；未指定时按 top-n 与投资人数自动计算，最低 200 次",
     )
     harness.add_argument("--top-n", type=int, default=10)
+    harness.add_argument(
+        "--parallel-investors",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="并行运行每日与盘前投资人阶段（默认开启，最多三位）",
+    )
+    harness.add_argument(
+        "--max-parallel-investors",
+        type=int,
+        default=3,
+        help="每日与盘前投资人的最大并行数（默认 3）",
+    )
+    harness.add_argument(
+        "--disable-delta-cache",
+        dest="delta_cache",
+        action="store_false",
+        help="每日对所有已分配标的执行完整复核",
+    )
+    harness.set_defaults(delta_cache=True)
     harness.set_defaults(func=cmd_harness)
     report = sub.add_parser("router-report", help="离线汇总研究结果、投资人状态与优化追问")
     report.add_argument("--run", type=Path, required=True)

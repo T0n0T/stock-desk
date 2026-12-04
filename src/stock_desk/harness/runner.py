@@ -4,7 +4,9 @@ import datetime as dt
 import inspect
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
@@ -35,9 +37,16 @@ from stock_desk.evolution.splits import EvolutionSplit, resolve_three_way_split
 from stock_desk.evolution.store import EvolutionStore
 from stock_desk.factors.builtin import DEFAULT_REGISTRY
 from stock_desk.factors.models import FactorBundle, FactorCitation, FactorContext
+from stock_desk.harness.delta import REVIEW_FACT, DeltaEvaluator, PriorReview
 from stock_desk.harness.factory import CallBudget, compile_role
 from stock_desk.harness.model import resolve_model
-from stock_desk.investor.models import InvestorScope, PlanStatusUpdate, PolicyContext, ResearchEvent
+from stock_desk.investor.models import (
+    EvidenceFact,
+    InvestorScope,
+    PlanStatusUpdate,
+    PolicyContext,
+    ResearchEvent,
+)
 from stock_desk.ledger.service import PaperLedger
 from stock_desk.policy.evidence import context_from_decision, facts_from_evidence
 from stock_desk.research import stock_cache
@@ -57,9 +66,29 @@ from stock_desk.tools.investor_tools import InvestorTools, investor_tools
 from stock_desk.tools.research_tools import ResearchData, research_tools
 from stock_desk.tools.router_tools import router_tools
 
+_PHASE_ERRORS = (
+    ValueError,
+    RuntimeError,
+    OSError,
+    OpenAIError,
+    sqlite3.Error,
+    DuckDBError,
+    GraphRecursionError,
+)
+
 
 def market_now() -> dt.datetime:
     return dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+
+
+def _positive_price(value: float | str | None) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        price = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return price if price.is_finite() and price > 0 else None
 
 
 @contextmanager
@@ -187,12 +216,20 @@ class _Run:
         *,
         broker_store: BrokerStore | None = None,
         evolution_store: EvolutionStore | None = None,
+        parallel_investors: bool = True,
+        max_workers: int = 3,
+        delta_cache: bool = True,
     ):
         self.model, self.roles, self.definitions, self.store = model, roles, definitions, store
         self.data, self.as_of, self.clock = data, as_of, clock
         self.dry_run = dry_run
         self.evolution_store = evolution_store
+        self.parallel_investors = parallel_investors
+        self.max_workers = max_workers
+        self.delta_cache = delta_cache
+        self.delta_evaluator = DeltaEvaluator()
         self.budget = CallBudget(max_calls, RLock())
+        self._state_lock = RLock()
         self.repository = InvestorRepository(store)
         self.run_id = f"harness-{uuid4().hex}"
         self.started = self.clock().isoformat()
@@ -293,21 +330,22 @@ class _Run:
         return {"ts_code": brief.ts_code, "run_ref": run_ref}
 
     def _factor_bundle_for(self, scope: InvestorScope, code: str) -> FactorBundle | None:
-        key = (scope, code)
-        if key in self.factor_bundles:
-            return self.factor_bundles[key]
-        assigned = self.assigned.get(scope, {}).get(code)
-        if assigned is None:
-            return None
-        brief, _, _ = assigned
-        role = self.roles.get(scope.investor)
-        bindings = role.factors if role else ()
-        if not bindings:
-            return None
-        ctx = FactorContext(evidence=brief.db_evidence)
-        bundle = DEFAULT_REGISTRY.compute_bundle(bindings, ctx, code, self.as_of)
-        self.factor_bundles[key] = bundle
-        return bundle
+        with self._state_lock:
+            key = (scope, code)
+            if key in self.factor_bundles:
+                return self.factor_bundles[key]
+            assigned = self.assigned.get(scope, {}).get(code)
+            if assigned is None:
+                return None
+            brief, _, _ = assigned
+            role = self.roles.get(scope.investor)
+            bindings = role.factors if role else ()
+            if not bindings:
+                return None
+            ctx = FactorContext(evidence=brief.db_evidence)
+            bundle = DEFAULT_REGISTRY.compute_bundle(bindings, ctx, code, self.as_of)
+            self.factor_bundles[key] = bundle
+            return bundle
 
     def _factor_sheet_for(self, scope: InvestorScope, code: str) -> dict:
         available = self.assigned.get(scope, {})
@@ -365,20 +403,182 @@ class _Run:
         return allowed
 
     def _research_for(self, scope: InvestorScope) -> dict:
-        return {
-            code: {
+        assigned = self.assigned.get(scope, {})
+        if not assigned:
+            return {}
+        exposed = self._exposed_codes(self.investors[scope.investor])
+        result = {}
+        for code, (brief, hits, package_id) in assigned.items():
+            result[code] = {
                 "brief": brief.model_dump(mode="json"),
                 "filter_hits": [hit.model_dump(mode="json") for hit in hits],
                 "run_ref": f"run:{self.run_id}",
                 "package": f"evidence:{package_id}",
+                "delta": self._delta_for(scope, code, code in exposed).as_dict(),
                 "factor_sheet": self._factor_sheet_for(scope, code),
                 "source_observations": [
                     obs.model_dump(mode="json") for obs in brief.source_observations
                 ],
                 "evidence_sources": [src.model_dump(mode="json") for src in brief.evidence_sources],
             }
-            for code, (brief, hits, package_id) in self.assigned.get(scope, {}).items()
+        return result
+
+    @staticmethod
+    def _exposed_codes(bound):
+        state = bound.state()
+        exposed = set()
+        exposed.update(pos.ts_code for pos in (state.account.positions or ()))
+        exposed.update(plan.ts_code for plan in state.active_plans)
+        if state.broker is not None:
+            exposed.update(pos.ts_code for pos in state.broker.positions)
+            exposed.update(order.ts_code for order in state.broker.working_orders)
+        return exposed
+
+    def _delta_for(self, scope, code, exposed):
+        brief, hits, _ = self.assigned[scope][code]
+        prior = latest_full = None
+        events = self.repository.events(scope, self.as_of, code, current=True)
+        metadata = {
+            ref: fact.value
+            for package in self.repository.packages(scope, self.as_of, code)
+            if package.business_date < self.as_of
+            for fact in package.context.facts
+            if fact.field == REVIEW_FACT
+            for ref in package.source_refs
         }
+        for event in reversed(events):
+            if event.kind != "decision" or event.business_date >= self.as_of:
+                continue
+            decision = Decision.model_validate_json(event.body)
+            if decision.trade_date != event.business_date or not decision.llm_called:
+                continue
+            review = {}
+            for ref in event.source_refs:
+                if ref.startswith("run:"):
+                    review = metadata.get(f"review:decision:{ref[4:]}:{scope.investor}:{code}", {})
+                    break
+            previous = PriorReview(
+                as_of=decision.trade_date,
+                event_id=event.event_id,
+                stance=decision.stance.value,
+                conviction=decision.conviction,
+                thesis=decision.thesis,
+                evidence=decision.db_evidence,
+                pool_member=review.get("pool_member"),
+                review_mode=review.get("mode", "full"),
+            )
+            prior = prior or previous
+            if previous.review_mode == "full":
+                latest_full = previous
+                break
+        prior_actionable = prior is not None and any(
+            audit.action.action in {"buy", "increase", "reduce", "exit"}
+            and audit.action.as_of >= prior.as_of
+            for audit in self.repository.actions(scope, self.as_of, code)
+        )
+        return self.delta_evaluator.evaluate(
+            code,
+            self.as_of,
+            brief.db_evidence,
+            prior=prior,
+            latest_review=latest_full,
+            exposed=exposed,
+            prior_actionable=prior_actionable,
+            enabled=self.delta_cache,
+            pool_member=any(hit.passed for hit in hits),
+        )
+
+    def _carry_forward_decision(self, bound, code, prior_event_id):
+        if not self.delta_cache:
+            raise ValueError("carry-forward is disabled")
+        assigned = self.assigned.get(bound.scope, {}).get(code)
+        if assigned is None:
+            raise ValueError("security has no research assigned to this investor")
+        delta = self._delta_for(bound.scope, code, code in self._exposed_codes(bound))
+        if delta.review_mode != "carry_forward":
+            raise ValueError("stock is not eligible for carry-forward")
+        previous = delta.prior_review
+        if previous is None or previous["event_id"] != prior_event_id:
+            raise ValueError("prior decision does not match the host-eligible review")
+        if previous["stance"] not in {"neutral", "bearish"}:
+            raise ValueError("only neutral or bearish decisions may be carried forward")
+
+        brief, _, package_id = assigned
+        decision = Decision(
+            agent=bound.scope.investor,
+            ts_code=code,
+            trade_date=self.as_of,
+            stance=previous["stance"],
+            conviction=previous["conviction"],
+            thesis=f"沿用 {prior_event_id} 的判断：{previous['summary_excerpt']}",
+            db_evidence=brief.db_evidence,
+            llm_called=False,
+            degraded_reason="delta_cache: evidence unchanged",
+        )
+        provenance = (f"evidence:{package_id}", f"event:{prior_event_id}")
+        with self.store.transaction():
+            decision_ref, event = self._persist_decision(bound, decision, source_refs=provenance)
+            audit = bound.record_action(
+                code,
+                "observe",
+                "沿用时点未变化的中性/看空研究判断",
+                source_refs=(
+                    f"evidence:{package_id}",
+                    f"event:{prior_event_id}",
+                    f"event:{event.event_id}",
+                ),
+                idempotency_key=f"carry-forward:{self.run_id}:{code}",
+            )
+        with self._state_lock:
+            self.decisions[bound.scope, code] = decision
+        return {
+            "decision_ref": decision_ref,
+            "event_id": event.event_id,
+            "action_id": audit.action.action_id,
+            "check_status": audit.check.status,
+        }
+
+    def _persist_decision(self, bound, decision, *, review=None, source_refs=()):
+        code = decision.ts_code
+        scope = bound.scope
+        ref = f"decision:{self.run_id}:{scope.investor}:{code}"
+        context = context_from_decision(decision.model_copy(update={"db_evidence": ()}), scope)
+        if assessments := bound.assessment_facts(code):
+            context = context.model_copy(update={"assessments": assessments})
+        with self.store.transaction():
+            self.repository.import_evidence(
+                context,
+                code,
+                source_refs=(ref,),
+                idempotency_key=ref,
+                available_on=self.clock().date(),
+                clock=self.clock,
+            )
+            event = bound._event(
+                code,
+                "decision",
+                decision.model_dump_json(),
+                source_refs=(f"run:{self.run_id}", *source_refs),
+                idempotency_key=ref,
+            )
+            if review is not None:
+                review_ref = f"review:{ref}"
+                marker = EvidenceFact(
+                    field=REVIEW_FACT,
+                    value=review,
+                    source_ref=f"event:{event.event_id}",
+                    trade_date=self.as_of,
+                    available_on=event.available_on,
+                )
+                self.repository.import_evidence(
+                    PolicyContext(scope=scope, as_of=self.as_of, facts=(marker,)),
+                    code,
+                    source_refs=(review_ref,),
+                    idempotency_key=review_ref,
+                    available_on=event.available_on,
+                    clock=self.clock,
+                )
+        return ref, event
 
     def _save_decision(
         self,
@@ -398,7 +598,7 @@ class _Run:
                 "security has no research assigned to this investor; assigned: "
                 + (", ".join(sorted(available)) or "none")
             )
-        brief, _, _ = assigned
+        brief, hits, _ = assigned
         validated_citations: tuple[FactorCitation, ...] = tuple(
             c if isinstance(c, FactorCitation) else FactorCitation.model_validate(c)
             for c in (factor_citations or ())
@@ -422,34 +622,32 @@ class _Run:
             factor_citations=tuple(c.model_dump(mode="json") for c in validated_citations),
             llm_called=True,
         )
-        ref = f"decision:{self.run_id}:{bound.scope.investor}:{code}"
         scope = bound.scope
-        derived = context_from_decision(decision.model_copy(update={"db_evidence": ()}), scope)
-        if assessments := bound.assessment_facts(code):
-            derived = derived.model_copy(update={"assessments": assessments})
-        with self.store.transaction():
-            self.repository.import_evidence(
-                derived,
-                code,
-                source_refs=(ref,),
-                idempotency_key=ref,
-                available_on=self.clock().date(),
-                clock=self.clock,
-            )
-            event = bound._event(
-                code,
-                "decision",
-                decision.model_dump_json(),
-                source_refs=(f"run:{self.run_id}",),
-                idempotency_key=ref,
-            )
-        self.decisions[scope, code] = decision
+        with self._state_lock:
+            already_recorded = (scope, code) in self.decisions
+        review = None
+        if not already_recorded:
+            mode = self._delta_for(scope, code, code in self._exposed_codes(bound)).review_mode
+            review = {
+                "mode": "incremental" if mode == "incremental" else "full",
+                "pool_member": any(hit.passed for hit in hits),
+            }
+        ref, event = self._persist_decision(bound, decision, review=review)
+        with self._state_lock:
+            self.decisions[scope, code] = decision
         result = {"decision_ref": ref, "event_id": event.event_id}
         if uncovered_hard_gates:
             result["uncovered_hard_gate_factors"] = list(uncovered_hard_gates)
         return result
 
     def report(self, *, persist=False):
+        with self._state_lock:
+            decisions = tuple(
+                self.decisions[bound.scope, code]
+                for bound in self.investors.values()
+                for code in sorted(self.assigned.get(bound.scope, {}))
+                if (bound.scope, code) in self.decisions
+            )
         status = JobStatus.DEGRADED if self.errors else JobStatus.DONE
         run = RunReport(
             run_id=self.run_id,
@@ -458,8 +656,8 @@ class _Run:
             started_at=self.started,
             finished_at=self.clock().isoformat(),
             status=status,
-            briefs=tuple(self.briefs.values()),
-            decisions=tuple(self.decisions.values()),
+            briefs=tuple(self.briefs[code] for code in sorted(self.briefs)),
+            decisions=decisions,
             budget=Budget(max_llm_calls=self.budget.limit, used_llm_calls=self.budget.used),
             errors=tuple(self.errors),
         )
@@ -486,15 +684,7 @@ class _Run:
                 config={"recursion_limit": 80},
             )
             return result["messages"][-1].text.strip()
-        except (
-            ValueError,
-            RuntimeError,
-            OSError,
-            OpenAIError,
-            sqlite3.Error,
-            DuckDBError,
-            GraphRecursionError,
-        ) as exc:
+        except _PHASE_ERRORS as exc:
             self.errors.append(f"{stage}: {type(exc).__name__}: {exc}")
             return None
 
@@ -502,6 +692,35 @@ class _Run:
         role = self.roles[name]
         graph = compile_role(role, self.model, tools, self.budget, instruction=instruction)
         return {"name": name, "description": role.description, "runnable": graph}
+
+    def _run_children_parallel(self, stage, children):
+        if not children:
+            return
+
+        def invoke(child):
+            child["runnable"].invoke(
+                {
+                    "messages": [
+                        ("user", f"完成 {stage} 阶段的任务。请遵循当前阶段的工具与流程说明。")
+                    ]
+                },
+                config={"recursion_limit": 80},
+            )
+
+        with ThreadPoolExecutor(max_workers=min(len(children), self.max_workers)) as pool:
+            futures = [pool.submit(invoke, child) for child in children]
+            # Publish errors on the host thread in investor definition order.
+            for child, future in zip(children, futures, strict=True):
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001 - isolate each investor graph failure
+                    self.errors.append(f"{stage}/{child['name']}: {type(exc).__name__}: {exc}")
+
+    def _investor_phase(self, stage, instructions, children):
+        if self.parallel_investors:
+            self._run_children_parallel(stage, children)
+        else:
+            self.phase(stage, instructions, children)
 
     def daily(self):
         pools = {self.roles[name].pool for name in self.investors}
@@ -558,17 +777,18 @@ class _Run:
                     self._save_decision,
                     factor_sheet=self._factor_sheet_for,
                     allowed_codes=self._allowed_codes_for,
+                    carry_forward=self._carry_forward_decision,
                 ),
-                f"业务日期 {self.as_of}。先调用 state 查看持仓、挂单、关注清单、active_plans（未结案预案）和 recent_decisions，再读取 assigned_research 和 factor_sheet。对历史 active_plans 须按当日事实用 update_plan_status 显式结案或续期（triggered/invalidated/expired/deferred/confirmed）；再对新标的记录研究判断（附带基于宿主实算值的 factor_citations 解释）、条件预案和必要的动作自查及审计。条件预案使用 run_ref。动作可同时引用 run_ref 和 decision_ref。只能操作 assigned_research 返回的标的或自身持仓/挂单/关注清单/未结案预案标的。",
+                f"业务日期 {self.as_of}。先调用 state 查看持仓、挂单、关注清单、active_plans 和 recent_decisions，再读取 assigned_research 与 factor_sheet。按 delta.review_mode 完整分析 full 标的，对 incremental 标的只重审 reasons 指出的变化项；仅对 carry_forward 标的可调用 carry_forward_decision 或 batch_carry_forward 并提供 prior_review.event_id。常规 observe 判断/动作可批量调用 batch_record_decisions 与 batch_record_actions。所有交易动作仍须逐项完整分析，record_action 会重新运行确定性策略检查。历史 active_plans 须按当日事实调用 update_plan_status。条件预案引用 run_ref，动作可同时引用 run_ref 和 decision_ref。只能操作 assigned_research 返回的标的或自身持仓/挂单/关注清单/未结案预案标的。",
             )
             for name, bound in self.investors.items()
             if bound.scope in active_scopes
         ]
         if not children:
             return
-        self.phase(
+        self._investor_phase(
             "invest",
-            "对每个可用子角色调用 task，要求各自先复核历史持仓与 active_plans，再读取 assigned_research 完成判断、预案、动作自查与审计；任务描述不要复制其他投资人的候选清单。",
+            "对每个投资人子角色调用 task，要求各自读取 assigned_research，按 delta.review_mode 分析并记录判断与动作审计；不要复制其他投资人的候选清单。",
             children,
         )
         missing = {
@@ -633,7 +853,7 @@ class _Run:
             )
             for name, bound in exposed
         ]
-        self.phase(
+        self._investor_phase(
             "premarket",
             "为每个有持仓、挂单或未结案预案的投资人调用 task，要求读取 overnight_brief 并复核 active_plans 与挂单。",
             children,
@@ -705,7 +925,36 @@ class _Run:
                     cancelled_ids.append(order.order_id)
         return cancelled_ids
 
-    def submit_broker_orders(self, broker: PaperBroker, tif: TimeInForce):
+    def _reference_price_for(self, scope: InvestorScope, ts_code: str) -> Decimal | None:
+        """Resolve a market-buy reference price from assigned evidence or host quotes."""
+        assigned = self.assigned.get(scope, {}).get(ts_code)
+        if assigned is not None:
+            brief, _, _ = assigned
+            for evidence in brief.db_evidence:
+                if evidence.field == "close":
+                    price = _positive_price(evidence.value)
+                    if price is not None:
+                        return price
+        quote = getattr(self.data, "quote", None)
+        if callable(quote):
+            for evidence in quote(ts_code):
+                if evidence.field == "close":
+                    price = _positive_price(evidence.value)
+                    if price is not None:
+                        return price
+        return None
+
+    def submit_broker_orders(
+        self,
+        broker: PaperBroker,
+        tif: TimeInForce,
+        *,
+        tacit_review_approval: bool = False,
+    ):
+        review_note = (
+            f"tacit host approval on {self.as_of.isoformat()} "
+            "(hard rules passed; soft rules subject to human objection)"
+        )
         for bound in self.investors.values():
             submitted = {
                 order.action_id for order in broker.store.orders(self.as_of, scope=bound.scope)
@@ -713,12 +962,30 @@ class _Run:
             for audit in self.repository.actions(bound.scope, self.as_of, current=True):
                 intent = audit.action
                 if (
-                    intent.as_of == self.as_of
-                    and intent.action_id not in submitted
-                    and intent.action in {"buy", "increase", "reduce", "exit"}
-                    and audit.check.status == "pass"
+                    intent.as_of != self.as_of
+                    or intent.action_id in submitted
+                    or intent.action not in {"buy", "increase", "reduce", "exit"}
                 ):
-                    broker.submit_from_audit(audit, submitted_on=self.as_of, tif=tif)
+                    continue
+                approved = audit.check.status == "pass" or (
+                    tacit_review_approval
+                    and audit.check.status == "review_required"
+                    and not any(rule.hard and rule.status != "pass" for rule in audit.check.results)
+                )
+                if not approved:
+                    continue
+                reference_price = (
+                    self._reference_price_for(bound.scope, intent.ts_code)
+                    if intent.limit_price is None and intent.action in {"buy", "increase"}
+                    else None
+                )
+                broker.submit_from_audit(
+                    audit,
+                    submitted_on=self.as_of,
+                    tif=tif,
+                    review_note=review_note if audit.check.status == "review_required" else None,
+                    reference_price=reference_price,
+                )
 
     def review(self) -> tuple[str, ...]:
         prepared = self.report(persist=True)
@@ -988,16 +1255,21 @@ def run_harness(
     | None = None,
     submit_broker_orders: bool = False,
     order_tif: TimeInForce = "gtc",
+    tacit_review_approval: bool = False,
     expire_broker_orders: bool = False,
     overnight_brief: OvernightBrief | None = None,
     overnight_proxy: str | None = None,
     evolution_db: Path | None = None,
+    parallel_investors: bool = True,
+    max_workers: int = 3,
+    delta_cache: bool = True,
 ):
     """Run the daily, premarket, or review workflow with opt-in broker matching and host order submission."""
     if (
         mode not in ("daily", "review", "premarket")
         or (max_model_calls is not None and max_model_calls < 1)
         or top_n < 1
+        or not 1 <= max_workers <= 32
     ):
         raise ValueError("invalid harness mode, budget or pool limit")
     today = clock().date()
@@ -1055,6 +1327,9 @@ def run_harness(
             dry_run,
             broker_store=broker_store,
             evolution_store=evolution_store,
+            parallel_investors=parallel_investors,
+            max_workers=max_workers,
+            delta_cache=delta_cache,
         )
         broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
         if mode == "premarket":
@@ -1081,7 +1356,9 @@ def run_harness(
                     broker.expire_orders(as_of)
             run.daily()
             if broker is not None and submit_broker_orders:
-                run.submit_broker_orders(broker, order_tif)
+                run.submit_broker_orders(
+                    broker, order_tif, tacit_review_approval=tacit_review_approval
+                )
             if settle_paper is not None:
                 report = run.report()
                 with store.transaction():

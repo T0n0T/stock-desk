@@ -62,6 +62,24 @@ def test_default_model_call_budget_is_shared():
 
     args = parser.parse_args(["run-harness", "--date", "2026-11-27"])
     assert args.max_model_calls is None
+    assert args.parallel_investors is True
+    assert args.max_parallel_investors == 3
+    assert args.delta_cache is True
+
+    sequential = parser.parse_args(
+        [
+            "run-harness",
+            "--date",
+            "2026-11-27",
+            "--no-parallel-investors",
+            "--max-parallel-investors",
+            "2",
+            "--disable-delta-cache",
+        ]
+    )
+    assert sequential.parallel_investors is False
+    assert sequential.max_parallel_investors == 2
+    assert sequential.delta_cache is False
 
     overridden = parser.parse_args(
         ["run-harness", "--date", "2026-11-27", "--max-model-calls", "320"]

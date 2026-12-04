@@ -235,6 +235,107 @@ def test_intraday_limit_touch_fills_at_limit(broker, action, open_price, expecte
     assert receipt.fill_price == Decimal(expected)
 
 
+def test_market_buy_reserves_board_buffer_and_fills_at_next_open(broker):
+    market = audit(broker.ledger, "market-buy", limit_price=None)
+    order = broker.submit_from_audit(market, tif="gtc", reference_price=Decimal(10))
+    assert order.status == "working"
+    assert order.limit_price is None
+    # Main board: 10.00 x 1.10 = 11.00; 100 shares + minimum fee.
+    assert order.reserved_cash == Decimal("1105.00")
+    assert order.estimated_fee == Decimal(5)
+    view = broker.account_view(SCOPE, DAY)
+    assert view.available_cash == Decimal("895.00")
+    (receipt,) = broker.match_and_settle(NEXT, {CODE: bar(open="10.5")})
+    assert receipt.fill_price == Decimal("10.5")
+    assert broker.ledger.state(SCOPE, NEXT).cash == Decimal("945.00")
+
+
+@pytest.mark.parametrize(
+    ("code", "reserved_cash"),
+    (
+        ("000001.SZ", "1105.00"),
+        ("300001.SZ", "1205.00"),
+        ("301001.SZ", "1205.00"),
+        ("688001.SH", "1205.00"),
+        ("689001.SH", "1205.00"),
+        ("430001.BJ", "1305.00"),
+    ),
+)
+def test_market_buy_reservation_uses_board_limit_up_buffer(broker, code, reserved_cash):
+    order = broker.submit_from_audit(
+        audit(broker.ledger, f"market-{code}", code=code, limit_price=None),
+        reference_price=Decimal(10),
+    )
+    assert order.status == "working"
+    assert order.reserved_cash == Decimal(reserved_cash)
+
+
+def test_market_buy_skips_locked_limit_up_and_fills_at_unlocked_open(broker):
+    broker.submit_from_audit(
+        audit(broker.ledger, "market-buy", limit_price=None),
+        reference_price=Decimal(10),
+    )
+    assert (
+        broker.match_and_settle(
+            DAY, {CODE: bar(open="10", low="10", high="10", close="10", limit_up="10")}
+        )
+        == ()
+    )
+    (receipt,) = broker.match_and_settle(DAY, {CODE: bar(open="9.8", limit_up="10")})
+    assert receipt.fill_price == Decimal("9.8")
+
+
+def test_market_buy_requires_reference_price(broker):
+    order = broker.submit_from_audit(audit(broker.ledger, "market-buy", limit_price=None))
+    assert order.status == "rejected"
+    assert "reference price" in order.reason
+    assert order.reserved_cash == 0
+
+
+def test_market_buy_rejects_when_board_buffer_exceeds_available_cash(broker):
+    order = broker.submit_from_audit(
+        audit(broker.ledger, "market-buy", quantity=200, limit_price=None),
+        reference_price=Decimal(10),
+    )
+    # 10.00 x 1.10 x 200 shares + fee = 2205 exceeds the 2000 available.
+    assert order.status == "rejected"
+    assert "cash" in order.reason
+
+
+def test_market_order_reference_price_participates_in_idempotency(broker):
+    market = audit(broker.ledger, "market-buy", limit_price=None)
+    first = broker.submit_from_audit(market, reference_price=Decimal(10))
+    assert first.status == "working"
+    assert broker.submit_from_audit(market, reference_price=Decimal(10)) == first
+    with pytest.raises(ValueError, match="conflict"):
+        broker.submit_from_audit(market, reference_price=Decimal("10.5"))
+
+
+def test_market_sell_reserves_shares_and_fills_at_next_open(broker):
+    broker.ledger.fill(
+        SCOPE,
+        PaperFill(trade_date=DAY, ts_code=CODE, action="buy", quantity=200, price="5"),
+        key="seed",
+    )
+    order = broker.submit_from_audit(
+        audit(broker.ledger, "market-sell", day=NEXT, action="reduce", limit_price=None)
+    )
+    assert order.status == "working"
+    assert order.limit_price is None
+    assert order.reserved_shares == 100
+    assert order.reserved_cash == 0
+    assert order.estimated_fee == Decimal(5)
+    assert broker.account_view(SCOPE, NEXT).positions[0].available_sell_quantity == 100
+    assert (
+        broker.match_and_settle(
+            NEXT, {CODE: bar(open="9", high="9", low="9", close="9", limit_down="9")}
+        )
+        == ()
+    )
+    (receipt,) = broker.match_and_settle(NEXT, {CODE: bar(open="9.6")})
+    assert receipt.fill_price == Decimal("9.6")
+
+
 def test_deferred_receipt_uses_original_price_and_reservation_until_settled(broker):
     broker.submit_from_audit(audit(broker.ledger, "buy"))
     (preview,) = broker.match_and_settle(DAY, {CODE: bar()}, settle_to_ledger=False)

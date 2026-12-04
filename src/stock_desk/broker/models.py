@@ -85,7 +85,7 @@ class MarketBar(Frozen):
 
     def match_price(self, order: BrokerOrder) -> Decimal | None:
         limit = order.limit_price
-        if self.suspended or self.volume == 0 or limit is None:
+        if self.suspended or self.volume == 0:
             return None
         if order.is_buy:
             locked = (
@@ -93,6 +93,9 @@ class MarketBar(Frozen):
                 and self.open >= self.limit_up
                 and self.low >= self.limit_up
             )
+            if limit is None:
+                # Market-on-open: an unlocked bar fills at the open price.
+                return None if locked else self.open
             if self.low <= limit and not locked:
                 return min(limit, self.open)
         else:
@@ -101,6 +104,9 @@ class MarketBar(Frozen):
                 and self.open <= self.limit_down
                 and self.high <= self.limit_down
             )
+            if limit is None:
+                # Market-on-open: an unlocked bar fills at the open price.
+                return None if locked else self.open
             if self.high >= limit and not locked:
                 return max(limit, self.open)
         return None

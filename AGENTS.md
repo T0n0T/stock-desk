@@ -33,7 +33,7 @@ For structural codebase exploration, use the installed `codebase-memory` skill.
 - `src/stock_desk/router/`：收益健康评估、低收益追问、汇总与 DisplaySkill（`models.py`、`health.py`、`summary.py`、`display.py`、`commands.py`）。
 - `src/stock_desk/backtest/engine.py`：按需回测预留的 `akquant` 薄封装。
 - `src/stock_desk/cli.py` 提供统一 CLI 入口（`run-harness`、`router-report`、`factors`、`evolution`、`investor-*`、`ledger`、`broker`、`performance-import`、`review-*`）。
-- `skills/`：面向宿主 agent 的操作技能说明（`investor-router/SKILL.md`、`investor-tools/SKILL.md`）。
+- `skills/`：面向宿主 agent 的操作技能说明（`investor-router/SKILL.md`、`investor-tools/SKILL.md`、`stock-desk-ops/SKILL.md`）。
 
 ## 必须保持的领域边界
 

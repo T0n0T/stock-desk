@@ -1,6 +1,7 @@
 """Date-bound researcher tools. Facts are captured from host data sources."""
 
 import json
+import sqlite3
 from dataclasses import asdict
 from datetime import date
 from typing import Literal
@@ -11,6 +12,7 @@ from stock_desk.contracts import (
     EvidenceSource,
     EvidenceTier,
     FilterHit,
+    Frozen,
     KbClaim,
     SourceObservation,
 )
@@ -28,6 +30,13 @@ from stock_desk.research import (
 )
 
 Pool = Literal["quality_screen", "yangjia_emotion_pool", "zuoshou_rebound_pool"]
+
+
+class _AnalysisItem(Frozen):
+    ts_code: str
+    summary: str
+    key_points: list[str] | None = None
+    kb_claims: list[KbClaim] | None = None
 
 
 def _fact(
@@ -151,21 +160,18 @@ class ResearchData:
                     for key, field, note in fields
                     if row.get(key) is not None
                 ]
-                if pool == "yangjia_emotion_pool":
+                if cycle is not None:
                     facts.extend(
                         _fact(day, "stock_limit_list_ths", field, value, note)
-                        for field, value, note in (cycle.as_evidence() if cycle else ())
+                        for field, value, note in cycle.as_evidence()
                     )
+                if pool == "yangjia_emotion_pool":
                     hit = FilterHit(
                         condition="炒股养家情绪主线龙头池（非退潮期、近5日涨停主线/高辨识度连板、分歧承接或换手龙头）",
                         passed=True,
                         observed=row.get("emotion_score"),
                     )
                 elif pool == "zuoshou_rebound_pool":
-                    facts.extend(
-                        _fact(day, "stock_limit_list_ths", field, value, note)
-                        for field, value, note in (cycle.as_evidence() if cycle else ())
-                    )
                     hit = FilterHit(
                         condition="作手新一多日弱转强反包池（高人气连板/涨停主线、收盘反包前期收阴或收跌断板日开盘价、站上5日线）",
                         passed=True,
@@ -738,6 +744,25 @@ def research_tools(
         )
         return save(brief, matching, tuple(stock_facts))
 
+    def batch_save_analysis(items: list[dict]) -> dict:
+        """Save several analysis briefs independently in input order."""
+        if not isinstance(items, list):
+            raise TypeError("items must be a list")
+        results = []
+        for index, item in enumerate(items):
+            try:
+                args = _AnalysisItem.model_validate(item)
+                result = save_analysis(args.ts_code, args.summary, args.key_points, args.kb_claims)
+            except (TypeError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                results.append({"index": index, "error": str(exc)})
+            else:
+                results.append({"index": index, "result": result})
+        succeeded = sum("result" in result for result in results)
+        return {
+            "results": results,
+            "summary": {"succeeded": succeeded, "failed": len(results) - succeeded},
+        }
+
     tools = [
         market_environment,
         candidate_pool,
@@ -751,6 +776,7 @@ def research_tools(
         web_fetch_tool,
         macro_news,
         save_analysis,
+        batch_save_analysis,
     ]
     if follow_up_map:
         tools.insert(1, follow_up_targets)

@@ -1,6 +1,7 @@
 """Compile Deep Agents graphs with explicit model and execution allowlists."""
 
 from functools import wraps
+from threading import RLock
 
 from deepagents import SubAgentMiddleware, create_deep_agent
 from deepagents.backends import StateBackend
@@ -12,6 +13,9 @@ from pydantic_core import to_jsonable_python
 class CallBudget:
     def __init__(self, limit, lock):
         self.limit, self.lock, self.used = limit, lock, 0
+        # Tools share SQLite connections and researcher caches. Model calls only
+        # take the budget lock and can run while another role is using a tool.
+        self.tool_lock = RLock()
 
     def consume(self):
         with self.lock:
@@ -44,7 +48,7 @@ class ToolBoundary(AgentMiddleware):
             )
         if name == "task":
             return handler(request)
-        with self.budget.lock:
+        with self.budget.tool_lock:
             try:
                 return handler(request)
             except (ValueError, RuntimeError, OSError) as exc:

@@ -30,6 +30,18 @@ _DEFAULT_MIN_FEE = Decimal(5)
 _DEFAULT_STAMP_TAX_RATE = Decimal("0.0005")
 _CENT = Decimal("0.01")
 _TRADES = {"buy", "increase", "reduce", "exit"}
+_GROWTH_BOARD_PREFIXES = ("300", "301", "688", "689")
+
+
+def _market_buy_reserve_price(reference_price: Decimal, ts_code: str) -> Decimal:
+    """Conservative cash ceiling for a market buy using the board limit-up buffer."""
+    if ts_code.startswith(_GROWTH_BOARD_PREFIXES):
+        multiplier = Decimal("1.20")
+    elif ts_code.endswith(".BJ"):
+        multiplier = Decimal("1.30")
+    else:
+        multiplier = Decimal("1.10")
+    return (reference_price * multiplier).quantize(_CENT, rounding=ROUND_HALF_UP)
 
 
 class _TradingCosts(Frozen):
@@ -102,6 +114,7 @@ class PaperBroker:
         fee_rate: Decimal = _DEFAULT_FEE_RATE,
         min_fee: Decimal = _DEFAULT_MIN_FEE,
         review_note: str | None = None,
+        reference_price: Decimal | None = None,
     ) -> BrokerOrder:
         intent = audit.action
         if self.ledger.store.con.in_transaction:
@@ -125,9 +138,14 @@ class PaperBroker:
             status=OrderStatus.WORKING,
             review_note=review_note,
         )
-        request_hash = canonical_hash(
-            [audit, order.model_dump(mode="json"), costs.model_dump(mode="json")]
-        )
+        request = [audit, order.model_dump(mode="json"), costs.model_dump(mode="json")]
+        if order.limit_price is None:
+            # Market orders depend on the reference price used for cash reservation;
+            # limit orders keep their historical idempotency hash unchanged.
+            request.append(
+                {"reference_price": str(reference_price) if reference_price is not None else None}
+            )
+        request_hash = canonical_hash(request)
         with (
             self.store.transaction(),
             self.ledger.store.transaction(write=False),
@@ -138,12 +156,19 @@ class PaperBroker:
                 return old
             self.store.require_chronological(order.scope, day)
             self._expire(day, scope=order.scope, include_today=False)
-            order = self._reserve(audit, order, costs)
+            order = self._reserve(audit, order, costs, reference_price=reference_price)
             self.store.save_order(order, request_hash)
             self._transition(order, day, order.status, order.reason)
             return order
 
-    def _reserve(self, audit: ActionAudit, order: BrokerOrder, costs: _TradingCosts) -> BrokerOrder:
+    def _reserve(
+        self,
+        audit: ActionAudit,
+        order: BrokerOrder,
+        costs: _TradingCosts,
+        *,
+        reference_price: Decimal | None = None,
+    ) -> BrokerOrder:
         visible = self._audits.actions(order.scope, order.submitted_on, order.ts_code, current=True)
         if audit not in visible:
             return self._rejected(order, "a current persisted action audit must be visible")
@@ -156,17 +181,22 @@ class PaperBroker:
             return self._rejected(order, "a host review note is required")
         if order.action not in _TRADES:
             return self._rejected(order, "action is not a trade order")
-        if order.quantity is None or order.limit_price is None:
-            return self._rejected(
-                order, "explicit whole-share quantity and limit price are required"
-            )
+        if order.quantity is None:
+            return self._rejected(order, "explicit whole-share quantity is required")
 
         if order.is_buy and order.quantity % 100:
             return self._rejected(order, "buy quantity must be a multiple of 100 shares")
         view = self.account_view(order.scope, order.submitted_on)
-        gross = order.limit_price * order.quantity
-        fee = costs.fee(gross)
         if order.is_buy:
+            if order.limit_price is not None:
+                gross = order.limit_price * order.quantity
+            else:
+                if reference_price is None or reference_price <= 0:
+                    return self._rejected(
+                        order, "market buy order requires a reference price or limit price"
+                    )
+                gross = _market_buy_reserve_price(reference_price, order.ts_code) * order.quantity
+            fee = costs.fee(gross)
             if view.available_cash < gross + fee:
                 return self._rejected(order, "insufficient available cash including estimated fee")
             return order.model_copy(update={"reserved_cash": gross + fee, "estimated_fee": fee})
@@ -180,6 +210,11 @@ class PaperBroker:
             return self._rejected(order, "exit must close the full position")
         if order.action == "reduce" and order.quantity == position.quantity:
             return self._rejected(order, "reduce must leave a position")
+        fee = (
+            costs.min_fee
+            if order.limit_price is None
+            else costs.fee(order.limit_price * order.quantity)
+        )
         return order.model_copy(update={"reserved_shares": order.quantity, "estimated_fee": fee})
 
     @staticmethod

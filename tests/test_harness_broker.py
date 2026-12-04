@@ -54,8 +54,30 @@ class BrokerResearch:
         return {CODE: (CODE, evidence, (FilterHit(condition="sample", passed=True),))}
 
 
+class BrokerMarketResearch(BrokerResearch):
+    def candidates(self, pool):
+        result = super().candidates(pool)
+        code, evidence, hits = result[CODE]
+        return {
+            code: (
+                code,
+                (
+                    *evidence,
+                    DbEvidence(
+                        table="stock_stk_factor_pro",
+                        field="close",
+                        value=10.0,
+                        trade_date=self.as_of,
+                    ),
+                ),
+                hits,
+            )
+        }
+
+
 class BrokerScriptedModel(ScriptedModel):
     record_buy: bool = False
+    record_market_buy: bool = False
     _states: list[BrokerAccountView] = PrivateAttr(default_factory=list)
 
     def _generate(self, messages, stop=None, run_manager=None, stock_desk_tools=(), **kwargs):
@@ -116,7 +138,7 @@ class BrokerScriptedModel(ScriptedModel):
                         action="buy",
                         reason="通过入场规则",
                         quantity=100,
-                        limit_price="10",
+                        limit_price=None if self.record_market_buy else "10",
                         idempotency_key="buy",
                         source_refs=[assigned["package"], decision, f"plan:{plan}"],
                     )
@@ -236,6 +258,104 @@ def test_review_required_trade_never_creates_a_broker_order(databases):
         assert store.orders(DAY) == ()
 
 
+def test_tacit_review_approval_submits_review_required_trade(databases):
+    report, _ = run_day(
+        DAY, databases, record_buy=True, submit_broker_orders=True, tacit_review_approval=True
+    )
+    (audit,) = report.investors[0].actions
+    assert audit.check.status == "review_required"
+    assert all(rule.status == "pass" for rule in audit.check.results if rule.hard)
+    with BrokerStore(databases["broker_db"], read_only=True) as store:
+        (order,) = store.orders(DAY)
+        assert order.action_id == audit.action.action_id
+        assert order.status == "working"
+        assert order.review_note == (
+            f"tacit host approval on {DAY.isoformat()} "
+            "(hard rules passed; soft rules subject to human objection)"
+        )
+    _, model = run_day(NEXT, databases, market_bars={CODE: BAR})
+    (settled,) = model._states
+    assert settled.settled_cash == settled.available_cash == 1095
+    assert settled.positions[0].quantity == 100
+
+
+def test_tacit_review_approval_skips_hard_rule_failure(tmp_path):
+    state, broker_db = tmp_path / "state.sqlite3", tmp_path / "broker.sqlite3"
+    with StateStore(state) as store:
+        PaperLedger(store).cash(SCOPE, CashFlow(trade_date=DAY, amount="500"), key="seed")
+    databases = {"state_db": state, "broker_db": broker_db}
+    report, _ = run_day(
+        DAY, databases, record_buy=True, submit_broker_orders=True, tacit_review_approval=True
+    )
+    (audit,) = report.investors[0].actions
+    assert audit.check.status == "blocked"
+    assert any(rule.hard and rule.status == "fail" for rule in audit.check.results)
+    with BrokerStore(broker_db, read_only=True) as store:
+        assert store.orders(DAY) == ()
+
+
+def test_tacit_review_approval_skips_hard_rule_unknown(databases, monkeypatch):
+    key = (INVESTOR, "1")
+    policy = POLICIES[key]
+    rules = tuple(
+        rule.model_copy(update={"hard": True}) if rule.rule_id == "common.plan_conditions" else rule
+        for rule in policy.rules
+    )
+    monkeypatch.setitem(POLICIES, key, policy.model_copy(update={"rules": rules}))
+    report, _ = run_day(
+        DAY, databases, record_buy=True, submit_broker_orders=True, tacit_review_approval=True
+    )
+    (audit,) = report.investors[0].actions
+    assert audit.check.status == "needs_evidence"
+    assert any(rule.hard and rule.status == "unknown" for rule in audit.check.results)
+    with BrokerStore(databases["broker_db"], read_only=True) as store:
+        assert store.orders(DAY) == ()
+
+
+def test_market_buy_uses_assigned_close_for_conservative_reservation(
+    databases, passing_entry_policy
+):
+    report = run_harness(
+        DAY,
+        investors=(INVESTOR,),
+        model=BrokerScriptedModel(record_buy=True, record_market_buy=True),
+        research_data=BrokerMarketResearch(DAY),
+        clock=lambda: clock(DAY),
+        submit_broker_orders=True,
+        **databases,
+    )
+    assert report.source_run.status == JobStatus.DONE, report.source_run.errors
+    (audit,) = report.investors[0].actions
+    assert audit.action.limit_price is None and audit.check.status == "pass"
+    with BrokerStore(databases["broker_db"], read_only=True) as store:
+        (order,) = store.orders(DAY)
+        assert order.limit_price is None
+        # 10.00 x 1.10 = 11.00; 100 shares + minimum fee.
+        assert order.reserved_cash == Decimal("1105.00")
+        assert order.estimated_fee == Decimal(5)
+    _, model = run_day(NEXT, databases, market_bars={CODE: BAR})
+    (settled,) = model._states
+    assert settled.settled_cash == settled.available_cash == 1095
+    assert settled.positions[0].quantity == 100
+
+
+def test_market_buy_without_reference_price_is_rejected(databases, passing_entry_policy):
+    report = run_harness(
+        DAY,
+        investors=(INVESTOR,),
+        model=BrokerScriptedModel(record_buy=True, record_market_buy=True),
+        research_data=BrokerResearch(DAY),
+        clock=lambda: clock(DAY),
+        submit_broker_orders=True,
+        **databases,
+    )
+    assert report.source_run.status == JobStatus.DONE, report.source_run.errors
+    with BrokerStore(databases["broker_db"], read_only=True) as store:
+        (order,) = store.orders(DAY)
+        assert order.status == "rejected"
+        assert "reference price" in order.reason
+
+
 def test_investor_state_reads_broker_from_worker_thread(databases):
     with (
         StateStore(databases["state_db"], threaded=True) as state,
@@ -282,6 +402,7 @@ def test_cli_accepts_explicit_broker_and_market_bars(tmp_path, monkeypatch, caps
                 "--market-bars-file",
                 str(bars_file),
                 "--submit-broker-orders",
+                "--tacit-review-approval",
                 "--order-tif",
                 "day",
                 "--dry-run",
@@ -296,4 +417,83 @@ def test_cli_accepts_explicit_broker_and_market_bars(tmp_path, monkeypatch, caps
     assert received["broker_db"] == databases["broker_db"]
     assert received["market_bars"] == {CODE: BAR}
     assert received["submit_broker_orders"] is True and received["order_tif"] == "day"
+    assert received["tacit_review_approval"] is True
     assert not databases["broker_db"].exists()
+
+
+def test_cli_pauses_on_review_required_trade_with_stderr_notice(monkeypatch, capsys, databases):
+    from stock_desk.harness import runner
+
+    def capture(day, **options):
+        return run_harness(
+            day,
+            **options,
+            model=BrokerScriptedModel(record_buy=True),
+            research_data=BrokerResearch(day),
+            clock=lambda: clock(day),
+        )
+
+    monkeypatch.setattr(runner, "run_harness", capture)
+    code = main(
+        [
+            "run-harness",
+            "--date",
+            str(DAY),
+            "--investor",
+            INVESTOR,
+            "--state-db",
+            str(databases["state_db"]),
+            "--broker-db",
+            str(databases["broker_db"]),
+            "--pause-on-review-required",
+            "--dry-run",
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 2
+    report = json.loads(captured.out)
+    (audit,) = report["investors"][0]["actions"]
+    assert audit["check"]["status"] == "review_required"
+    intent = audit["action"]
+    assert intent["action_id"] in captured.err
+    assert INVESTOR in captured.err and CODE in captured.err
+    assert "动作 buy" in captured.err
+    assert "数量 100" in captured.err and "价格 10" in captured.err
+
+
+def test_cli_pause_flag_returns_zero_without_review_required(monkeypatch, capsys, databases):
+    from stock_desk.harness import runner
+
+    def capture(day, **options):
+        return run_harness(
+            day,
+            **options,
+            model=BrokerScriptedModel(),
+            research_data=BrokerResearch(day),
+            clock=lambda: clock(day),
+        )
+
+    monkeypatch.setattr(runner, "run_harness", capture)
+    code = main(
+        [
+            "run-harness",
+            "--date",
+            str(DAY),
+            "--investor",
+            INVESTOR,
+            "--state-db",
+            str(databases["state_db"]),
+            "--broker-db",
+            str(databases["broker_db"]),
+            "--pause-on-review-required",
+            "--dry-run",
+            "--format",
+            "json",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0
+    json.loads(captured.out)
+    assert captured.err == ""

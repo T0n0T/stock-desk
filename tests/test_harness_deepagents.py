@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+from threading import Barrier
 from uuid import uuid4
 
 from langchain_core.language_models import BaseChatModel
@@ -46,6 +47,7 @@ class ScriptedModel(BaseChatModel):
     late_assessment: bool = False
     _seen: list = PrivateAttr(default_factory=list)
     _summaries: list = PrivateAttr(default_factory=list)
+    _investor_start: Barrier | None = PrivateAttr(default=None)
 
     @property
     def _llm_type(self):
@@ -95,6 +97,8 @@ class ScriptedModel(BaseChatModel):
             calls = stages[len(previous) : len(previous) + 1]
         elif "assigned_research" in stock_desk_tools:
             if not last:
+                if self._investor_start is not None:
+                    self._investor_start.wait()
                 calls = [call("state")]
             elif last.name == "state":
                 calls = [call("ledger_fill")]
@@ -240,6 +244,7 @@ def test_real_deepagents_offline_daily_and_review(tmp_path):
             ]
         )
     model = ScriptedModel()
+    model._investor_start = Barrier(3, timeout=10)
 
     def settle(ledger, report):
         assert len(report.source_run.decisions) == 3

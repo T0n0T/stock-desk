@@ -23,6 +23,8 @@ from stock_desk.ledger.models import CashFlow
 from stock_desk.ledger.service import PaperLedger
 from stock_desk.policy.evidence import facts_from_evidence
 from stock_desk.research.overnight import (
+    ASIAN_INDEXES_ENABLED_FROM,
+    DEFAULT_GLOBAL_INDICES,
     GlobalIndexQuote,
     OvernightBrief,
     OvernightCollector,
@@ -556,6 +558,82 @@ def test_resolve_proxy_env_precedence(monkeypatch):
 
     monkeypatch.setenv("STOCK_DESK_HTTP_PROXY", "http://10.0.0.1:7890")
     assert resolve_proxy() == "http://10.0.0.1:7890"
+
+
+def test_deferred_asian_indices_start_on_next_monday():
+    symbols = {symbol for symbol, _ in DEFAULT_GLOBAL_INDICES}
+    assert {"XIN9.FGI", "FXI"} <= symbols
+
+    collector = OvernightCollector(indices=DEFAULT_GLOBAL_INDICES)
+    before_activation = collector._enabled_indices(
+        ASIAN_INDEXES_ENABLED_FROM - dt.timedelta(days=1)
+    )
+    after_activation = collector._enabled_indices(ASIAN_INDEXES_ENABLED_FROM)
+
+    assert {symbol for symbol, _ in before_activation}.isdisjoint({"XIN9.FGI", "FXI"})
+    assert {"XIN9.FGI", "FXI"} <= {symbol for symbol, _ in after_activation}
+
+
+def test_deferred_asian_indices_are_not_requested_before_activation():
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        symbol = request.url.path.rsplit("/", 1)[-1]
+        requested.append(symbol)
+        return httpx.Response(
+            200,
+            json={
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"exchangeTimezoneName": "America/New_York"},
+                            "timestamp": [
+                                int(dt.datetime(2026, 12, 3, 14, 30, tzinfo=dt.UTC).timestamp())
+                            ],
+                            "indicators": {"quote": [{"close": [100.0]}]},
+                        }
+                    ]
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    collector = OvernightCollector(http_client=client)
+    collector.fetch_global_indices(dt.date(2026, 12, 4))
+
+    assert "XIN9.FGI" not in requested
+    assert "FXI" not in requested
+
+
+def test_asian_indices_are_requested_on_activation_date():
+    requested: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(request.url.path.rsplit("/", 1)[-1])
+        return httpx.Response(
+            200,
+            json={
+                "chart": {
+                    "result": [
+                        {
+                            "meta": {"exchangeTimezoneName": "America/New_York"},
+                            "timestamp": [
+                                int(dt.datetime(2026, 12, 3, 14, 30, tzinfo=dt.UTC).timestamp()),
+                                int(dt.datetime(2026, 12, 4, 14, 30, tzinfo=dt.UTC).timestamp()),
+                            ],
+                            "indicators": {"quote": [{"close": [100.0, 101.0]}]},
+                        }
+                    ]
+                }
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    collector = OvernightCollector(http_client=client)
+    collector.fetch_global_indices(ASIAN_INDEXES_ENABLED_FROM)
+
+    assert "XIN9.FGI" in requested
+    assert "FXI" in requested
 
 
 def test_overnight_collector_filters_future_yahoo_bars_and_cls_news():

@@ -128,3 +128,58 @@ def test_read_only_tools_return_cached_results_without_refetching():
         ("microstructure", CODE, 5),
         "macro",
     ]
+
+
+def test_quality_screen_candidates_include_market_temperature_evidence(monkeypatch):
+    import contextlib
+
+    import polars as pl
+
+    from stock_desk.research import pools, sentiment_cycle, stock_cache
+
+    fake_cycle = sentiment_cycle.MarketCycle(
+        trade_date=DAY,
+        limit_up_count=87,
+        max_board=6,
+        limit_up_ma5=169.2,
+        above_ma5=False,
+        board_chg=0,
+        phase="launch",
+        breadth_note="退潮次日全市场强修复，情绪重新启动",
+        up_count=3802,
+        down_count=1598,
+        up_ratio=0.6821,
+        limit_down_count=1,
+        median_pct_chg=0.90,
+        prev_cold=False,
+    )
+    fake_df = pl.DataFrame(
+        [
+            {
+                "ts_code": CODE,
+                "name": "贵州茅台",
+                "close": 1481.78,
+                "pe_ttm": 20.5,
+                "valuation_score": 88.0,
+            }
+        ]
+    )
+
+    @contextlib.contextmanager
+    def _fake_connect():
+        yield object()
+
+    monkeypatch.setattr(stock_cache, "connect", _fake_connect)
+    monkeypatch.setattr(stock_cache, "data_is_ready", lambda con, day: True)
+    monkeypatch.setattr(sentiment_cycle, "assess", lambda con, day: fake_cycle)
+    monkeypatch.setattr(pools, "pool_for", lambda pool, con, day, top_n=10: fake_df)
+
+    cands = ResearchData(DAY, top_n=1).candidates("quality_screen")
+    assert CODE in cands
+    _, facts, _ = cands[CODE]
+    fields = {f.field: f.value for f in facts}
+    assert fields["mkt_phase"] == "launch"
+    assert fields["mkt_up_ratio"] == 0.6821
+    assert fields["mkt_limit_up_count"] == 87
+    assert fields["mkt_limit_down_count"] == 1
+    assert fields["mkt_median_pct_chg"] == 0.90

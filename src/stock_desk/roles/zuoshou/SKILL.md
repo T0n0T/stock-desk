@@ -1,7 +1,7 @@
 ---
 investor: zuoshou
-version: 1
-updated: 2026-11-30
+version: 2
+updated: 2026-12-03
 references:
   - UZI-Skill zuoshou（主线人气龙头 + 多日弱转强反包）
 ---
@@ -28,13 +28,22 @@ references:
    - 缺失 `dist_ma5_pct` → `conviction <= 50`；
    - `dist_ma5_pct < -0.03` → 必须 `bearish` 且 `conviction <= 35`（`< -0.10` 则 `<= 20`）。
 
-## 第三步：退出纪律（写入预案失效条件与持仓复核）
+## 第三步：市场水温 × 仓位配比依据（写进条件预案与动作理由）
+
+结合全市场水温证据（`mkt_phase`、`mkt_up_ratio`、`mkt_limit_up_count`、`mkt_limit_down_count`、`mkt_median_pct_chg`）与反包承接强度决定仓位，不强制重仓但禁止无依据地一味空仓观望：
+- **`ebb`（退潮 / 普跌）**：总仓 **0 成**，禁止开仓，持仓优先兑现；
+- **`launch`（冰点强修复 / 启动）** + 广度高（`mkt_up_ratio >= 60%`）+ 强反包放量换手：主攻窗口，单票参考 **2~3 成**（总仓 **4~6 成**）；
+- **`diffuse`（震荡 / 分化）** 或广度偏弱（`mkt_up_ratio` 30%~50%）：以 **1~1.5 成轻仓试错/防踏空**为主（总仓 **2~3 成**），锚定 `break_open` 严格止损；
+- **`climax`（高潮一致）**：禁止加仓，仅对低位首日反包保留至多 **1 成观察/试错仓**或直接等待分歧。
+- **仓位依据必填**：每条 `save_plan` 与 `record_action`（含 `buy`/`increase`/`observe`）必须结合账户可用现金、已有持仓、挂单占用与当日市场水温，明确写清**目标仓位（如 0 成 / 1 成 / 2 成 / 3 成）及市场水温与赔率依据**。
+
+## 第四步：退出纪律（写入预案失效条件与持仓复核）
 
 - 反包次日承接消失、收盘跌回 `break_open` 下方 → 视为假反包，触发退出；
 - 收盘跌破 5 日线（`dist_ma5_pct < 0`）或高位巨量换手封不住且次日低开弱势 → 触发止损/止盈退出；
 - 市场情绪转入 `ebb`（退潮）→ 持仓优先兑现。
 
-## 第四步：给出结论
+## 第五步：给出结论
 
 | 情况 | stance | conviction |
 |---|---|---|
@@ -49,5 +58,6 @@ references:
 当前研究与动作规则使用宿主绑定的 `strategy_version=1`。
 先调用 `state` 和 `assigned_research`：
 1. **跨日记忆与预案复核优先**：先检查 `state` 中的持仓、`broker.working_orders`、`watchlist`、`active_plans` 和 `recent_decisions`。对历史未结案的 `active_plans`，对照当日断板锚点 `break_open` 与 5 日线承接调用 `update_plan_status` 显式更新状态（`confirmed` / `deferred` / `triggered` / `invalidated` / `expired` / `superseded`）；在盘前 `premarket` 阶段结合 `overnight_brief`（外盘科技/题材映射、隔夜财联社电报与监管异动）复核昨日弱转强预案，若隔夜利空导致弱转强预期失效，标为 `deferred` 或 `invalidated`（宿主自动撤销关联未成交买单）或提交 `cancel` 审计。
-2. **新标的评估与审计**：用 `record_decision` 保存判断。保存条件预案（必须写明次日承接观察条件及跌破 `break_open`/5日线失效条件）后，以已保存的 `run_ref`、`decision_ref`、预案引用调用 `check_action`，再用 `record_action` 保存动作审计。
+2. **新标的评估与审计**：用 `record_decision` 保存判断。保存条件预案（必须写明次日承接观察条件及跌破 `break_open`/5日线失效条件）后，以已保存的 `run_ref`、`decision_ref`、预案引用调用 `check_action`，再用 `record_action` 保存动作审计。**凡涉及实际交易动作（`buy` / `increase` / `reduce` / `exit`），必须在 `check_action` 与 `record_action` 中按目标仓位和账户可用现金/可卖持仓换算并显式填写 100 股整数倍的 `quantity` 与合理的限价 `price`（`exit` 填当前持仓全部股数），不得留空，否则模拟盘 Broker 会拒单。**
+3. 查看 `assigned_research` 每只股票的 `delta.review_mode`。对 `full` 完整核验，对 `incremental` 聚焦 `delta.reasons` 标出的变化。仅 `carry_forward` 可用 `carry_forward_decision` / `batch_carry_forward` 延续中性或看空判断，且自动留下当日 observe 审计。常规中性观察可批量使用 `batch_record_decisions` 与 `batch_record_actions`。任何交易动作仍须逐项分析与完整确定性检查。
 工具参数 `source_refs` 只能填写已存在的 `evidence:`、`run:`、`event:`、`decision:`、`plan:` 引用；不得填写 `表名:字段名`。只处理 `assigned_research` 返回给你的标的（及自身已有持仓、挂单、关注清单或未结案预案标的）。

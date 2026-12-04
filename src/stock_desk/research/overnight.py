@@ -32,6 +32,12 @@ YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 DEFAULT_YAHOO_PROXY = "http://192.168.2.8:7890"
 DEFAULT_TIMEOUT_SEC = 15.0
 
+# These two symbols were deferred for the 2026-12-04 run and become active on
+# the following Monday. Keeping the date explicit also makes historical replay
+# deterministic and prevents pre-activation requests.
+ASIAN_INDEXES_ENABLED_FROM = dt.date(2026, 12, 7)
+DEFERRED_ASIAN_INDICES: frozenset[str] = frozenset({"XIN9.FGI", "FXI"})
+
 # 默认追踪的隔夜核心外盘标的（Yahoo Finance ticker -> 中文名）
 DEFAULT_GLOBAL_INDICES: tuple[tuple[str, str], ...] = (
     ("^IXIC", "纳斯达克综合"),
@@ -42,6 +48,8 @@ DEFAULT_GLOBAL_INDICES: tuple[tuple[str, str], ...] = (
     ("CNY=X", "美元/离岸在岸人民币"),
     ("GC=F", "COMEX黄金期货"),
     ("CL=F", "WTI原油期货"),
+    ("XIN9.FGI", "富时中国A50指数"),
+    ("FXI", "中国大盘股ETF(FXI)"),
 )
 
 
@@ -152,6 +160,15 @@ class OvernightCollector:
         self.indices = indices
         self._http_client = http_client
         self._search_service = search_service
+
+    def _enabled_indices(self, as_of: dt.date) -> tuple[tuple[str, str], ...]:
+        """Return symbols that were active for the requested replay date."""
+
+        if as_of >= ASIAN_INDEXES_ENABLED_FROM:
+            return self.indices
+        return tuple(
+            (symbol, name) for symbol, name in self.indices if symbol not in DEFERRED_ASIAN_INDICES
+        )
 
     def _fetch_yahoo_symbol(
         self, client: httpx.Client, symbol: str, name: str, as_of: dt.date
@@ -267,7 +284,7 @@ class OvernightCollector:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; stock-desk/1.0)"}
 
         def _run(client: httpx.Client) -> None:
-            for symbol, name in self.indices:
+            for symbol, name in self._enabled_indices(as_of):
                 quote, obs = self._fetch_yahoo_symbol(client, symbol, name, as_of)
                 observations.append(obs)
                 if quote is not None:

@@ -7,6 +7,8 @@ is exposed by these methods. This Python interface is not an OS sandbox.
 from __future__ import annotations
 
 import datetime as dt
+import sqlite3
+from collections.abc import Callable
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -98,6 +100,32 @@ class _ReviewAnswer(Frozen):
     validation_plan: Text
 
 
+class _DecisionItem(Frozen):
+    ts_code: str
+    stance: Stance
+    conviction: int = Field(ge=0, le=100)
+    thesis: str
+    risks: list[str] | None = None
+    kb_claims: list[KbClaim] | None = None
+    factor_citations: list[FactorCitation] | None = None
+
+
+class _ActionItem(Frozen):
+    ts_code: str
+    action: ActionKind
+    reason: str
+    idempotency_key: str
+    source_refs: list[str] | None = None
+    quantity: int | None = None
+    limit_price: Decimal | None = None
+    supersedes_action_id: str | None = None
+
+
+class _CarryForwardItem(Frozen):
+    ts_code: str
+    prior_event_id: str
+
+
 _CLOSED_PLAN_STATUSES = frozenset({"triggered", "invalidated", "expired", "superseded"})
 
 
@@ -122,6 +150,27 @@ class InvestorTools:
         self._store, self._repo, self._clock = store, InvestorRepository(store), clock
         self._broker = PaperBroker(broker_store, PaperLedger(store)) if broker_store else None
         self._evolution_store = evolution_store
+
+    @staticmethod
+    def record_batch(items: list[dict], item_type: type[Frozen], record: Callable) -> dict:
+        """Apply a single-item tool independently to each validated input in order."""
+        if not isinstance(items, list):
+            raise TypeError("items must be a list")
+        results = []
+        failed = 0
+        for index, item in enumerate(items):
+            try:
+                args = item_type.model_validate(item)
+                result = record(**args.model_dump(mode="python"))
+            except (TypeError, ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                results.append({"index": index, "error": str(exc)})
+                failed += 1
+            else:
+                results.append({"index": index, "result": result})
+        return {
+            "results": results,
+            "summary": {"succeeded": len(results) - failed, "failed": failed},
+        }
 
     @staticmethod
     def _project_active_plans(events: list[ResearchEvent]) -> tuple[ActivePlanView, ...]:
@@ -672,6 +721,7 @@ def investor_tools(
     allowed_codes=None,
     review_only: bool = False,
     premarket_brief=None,
+    carry_forward=None,
 ):
     def _ensure_allowed(ts_code: str) -> None:
         if allowed_codes is None:
@@ -798,6 +848,14 @@ def investor_tools(
             supersedes_action_id=supersedes_action_id,
         )
 
+    def batch_record_actions(items: list[dict]) -> dict:
+        """Record several action audits independently in input order, with full checks per item.
+
+        Each item uses record_action inputs: ts_code, action, reason, idempotency_key,
+        and optional source_refs, quantity, limit_price, supersedes_action_id.
+        """
+        return bound.record_batch(items, _ActionItem, record_action)
+
     if premarket_brief is not None:
 
         def overnight_brief() -> dict:
@@ -812,6 +870,7 @@ def investor_tools(
             append_note,
             check_action,
             record_action,
+            batch_record_actions,
         ]
 
     def assigned_research() -> dict:
@@ -852,6 +911,22 @@ def investor_tools(
         return save_decision(
             bound, ts_code, stance, conviction, thesis, risks or [], kb_claims or []
         )
+
+    def batch_record_decisions(items: list[dict]) -> dict:
+        """Record several assigned judgments independently in input order.
+
+        Each item uses record_decision inputs: ts_code, stance, conviction, thesis,
+        and optional risks, kb_claims, factor_citations.
+        """
+        return bound.record_batch(items, _DecisionItem, record_decision)
+
+    def carry_forward_decision(ts_code: str, prior_event_id: str) -> dict:
+        """Reuse an eligible neutral/bearish judgment and record a checked observe audit."""
+        return carry_forward(bound, ts_code, prior_event_id)
+
+    def batch_carry_forward(items: list[dict]) -> dict:
+        """Carry forward eligible items independently. Each takes ts_code and prior_event_id."""
+        return bound.record_batch(items, _CarryForwardItem, carry_forward_decision)
 
     def watch(
         ts_code: str,
@@ -918,12 +993,13 @@ def investor_tools(
             supersedes_id=supersedes_id,
         )
 
-    return [
+    tools = [
         state,
         history,
         assigned_research,
         read_factor_sheet,
         record_decision,
+        batch_record_decisions,
         append_note,
         watch,
         review_thesis,
@@ -932,5 +1008,9 @@ def investor_tools(
         update_plan_status,
         check_action,
         record_action,
+        batch_record_actions,
         respond_review,
     ]
+    if carry_forward is not None:
+        tools.extend((carry_forward_decision, batch_carry_forward))
+    return tools

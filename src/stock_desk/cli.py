@@ -42,9 +42,12 @@ def cmd_factors(args):
 
 def main(argv: list[str] | None = None) -> int:
     from stock_desk.broker.commands import register_commands as register_broker
+    from stock_desk.env import load_dotenv
     from stock_desk.evolution.commands import register_commands as register_evolution
     from stock_desk.ledger.commands import register_commands as register_ledger
     from stock_desk.tools.investor_commands import register_commands as register_investor
+
+    load_dotenv()
 
     parser = argparse.ArgumentParser(prog="stock-desk", description="A股量化投研系统")
     commands = parser.add_subparsers(dest="cmd", required=True)
