@@ -243,6 +243,10 @@ class PaperLedger:
             limit = Decimal(str(audit.action.limit_price))
             if (fill.is_buy and fill.price > limit) or (not fill.is_buy and fill.price < limit):
                 raise ValueError("fill violates audited limit price")
+        if audit.action.stop_price is not None and not fill.is_buy:
+            stop = Decimal(str(audit.action.stop_price))
+            if fill.price > stop:
+                raise ValueError("fill violates audited stop price")
 
     def recorded_fill(self, scope: InvestorScope, *, key: str) -> PaperFill | None:
         """Read a settled fill by its scoped idempotency key."""

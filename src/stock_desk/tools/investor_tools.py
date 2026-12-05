@@ -118,6 +118,7 @@ class _ActionItem(Frozen):
     source_refs: list[str] | None = None
     quantity: int | None = None
     limit_price: Decimal | None = None
+    stop_price: Decimal | None = None
     supersedes_action_id: str | None = None
 
 
@@ -575,6 +576,7 @@ class InvestorTools:
         source_refs,
         quantity,
         limit_price,
+        stop_price,
         idempotency_key,
         supersedes_action_id,
         dry_run,
@@ -594,8 +596,14 @@ class InvestorTools:
             source_refs=refs,
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
         )
-        request = {"action": intent, "supersedes_action_id": supersedes_action_id}
+        intent_payload = (
+            intent
+            if intent.stop_price is not None
+            else intent.model_dump(mode="json", exclude={"stop_price"})
+        )
+        request = {"action": intent_payload, "supersedes_action_id": supersedes_action_id}
         with self._store.transaction(write=persist and not dry_run):
             old = self._repo.existing("action_audits", self.scope, idempotency_key, request)
             if old and persist:
@@ -638,6 +646,7 @@ class InvestorTools:
         source_refs=(),
         quantity=None,
         limit_price=None,
+        stop_price=None,
         idempotency_key,
         supersedes_action_id=None,
     ):
@@ -648,6 +657,7 @@ class InvestorTools:
             source_refs=source_refs,
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
             idempotency_key=idempotency_key,
             supersedes_action_id=supersedes_action_id,
             dry_run=True,
@@ -663,6 +673,7 @@ class InvestorTools:
         source_refs=(),
         quantity=None,
         limit_price=None,
+        stop_price=None,
         idempotency_key,
         supersedes_action_id=None,
         dry_run=False,
@@ -674,6 +685,7 @@ class InvestorTools:
             source_refs=source_refs,
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
             idempotency_key=idempotency_key,
             supersedes_action_id=supersedes_action_id,
             dry_run=dry_run,
@@ -802,10 +814,13 @@ def investor_tools(
         source_refs: list[str] | None = None,
         quantity: int | None = None,
         limit_price: Decimal | None = None,
+        stop_price: Decimal | None = None,
         supersedes_action_id: str | None = None,
     ):
         """Recompute strategy checks on an intended action from scoped sources and account facts.
 
+        limit_price is optional (None = market-on-open); stop_price is optional for reduce/exit
+        intraday conditional stop-loss triggers (fills only if next-session low <= stop_price).
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
@@ -817,6 +832,7 @@ def investor_tools(
             source_refs=source_refs or (),
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
             idempotency_key=idempotency_key,
             supersedes_action_id=supersedes_action_id,
         )
@@ -829,10 +845,13 @@ def investor_tools(
         source_refs: list[str] | None = None,
         quantity: int | None = None,
         limit_price: Decimal | None = None,
+        stop_price: Decimal | None = None,
         supersedes_action_id: str | None = None,
     ) -> ActionAudit:
         """Append an intent audit, recomputing every rule using the supplied source references.
 
+        limit_price is optional (None = market-on-open); stop_price is optional for reduce/exit
+        intraday conditional stop-loss triggers (fills only if next-session low <= stop_price).
         source_refs must be existing evidence:/run:/event:/decision: references,
         never raw table:field names.
         """
@@ -849,6 +868,7 @@ def investor_tools(
             source_refs=source_refs or (),
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
             idempotency_key=idempotency_key,
             supersedes_action_id=supersedes_action_id,
         )
@@ -857,7 +877,7 @@ def investor_tools(
         """Record several action audits independently in input order, with full checks per item.
 
         Each item uses record_action inputs: ts_code, action, reason, idempotency_key,
-        and optional source_refs, quantity, limit_price, supersedes_action_id.
+        and optional source_refs, quantity, limit_price, stop_price, supersedes_action_id.
         """
         return bound.record_batch(items, _ActionItem, record_action)
 

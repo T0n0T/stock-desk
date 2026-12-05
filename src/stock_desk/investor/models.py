@@ -175,6 +175,7 @@ class ActionIntent(Frozen):
     source_refs: tuple[Text, ...] = ()
     quantity: Number | None = Field(default=None, gt=0)
     limit_price: Number | None = Field(default=None, gt=0)
+    stop_price: Number | None = Field(default=None, gt=0)
 
     @field_validator("ts_code")
     @classmethod
@@ -183,12 +184,21 @@ class ActionIntent(Frozen):
             raise ValueError("invalid security code")
         return value
 
-    @field_validator("quantity", "limit_price")
+    @field_validator("quantity", "limit_price", "stop_price")
     @classmethod
     def finite_number(cls, value: float | None) -> float | None:
         if value is not None and not math.isfinite(value):
             raise ValueError("number must be finite")
         return value
+
+    @model_validator(mode="after")
+    def valid_stop_price(self) -> ActionIntent:
+        if self.stop_price is not None:
+            if self.action not in {"reduce", "exit"}:
+                raise ValueError("stop_price is only supported for reduce or exit actions")
+            if self.limit_price is not None and self.limit_price > self.stop_price:
+                raise ValueError("sell stop-limit price cannot exceed stop_price")
+        return self
 
 
 class EvidenceFact(Frozen):

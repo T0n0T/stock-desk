@@ -133,12 +133,18 @@ class PaperBroker:
             limit_price=Decimal(str(intent.limit_price))
             if intent.limit_price is not None
             else None,
+            stop_price=Decimal(str(intent.stop_price)) if intent.stop_price is not None else None,
             submitted_on=day,
             tif=tif,
             status=OrderStatus.WORKING,
             review_note=review_note,
         )
-        request = [audit, order.model_dump(mode="json"), costs.model_dump(mode="json")]
+        order_payload = (
+            order.model_dump(mode="json")
+            if order.stop_price is not None
+            else order.model_dump(mode="json", exclude={"stop_price"})
+        )
+        request = [audit, order_payload, costs.model_dump(mode="json")]
         if order.limit_price is None:
             # Market orders depend on the reference price used for cash reservation;
             # limit orders keep their historical idempotency hash unchanged.
@@ -202,19 +208,29 @@ class PaperBroker:
             return order.model_copy(update={"reserved_cash": gross + fee, "estimated_fee": fee})
 
         position = next((pos for pos in view.positions if pos.ts_code == order.ts_code), None)
-        if position is None or order.quantity > position.available_sell_quantity:
+        if order.tif == "gtc":
+            # Overnight GTC sell/stop orders submitted on T can reserve T-day bought shares
+            # because they unlock under T+1 on the next trading day (match_and_settle skips
+            # same-day matching until T+1 shares are sellable).
+            reservable_shares = (
+                max(0, position.quantity - position.reserved_sell_quantity)
+                if position is not None
+                else 0
+            )
+            odd_lot_full_qty = position.quantity if position is not None else 0
+        else:
+            reservable_shares = position.available_sell_quantity if position is not None else 0
+            odd_lot_full_qty = position.sellable_quantity if position is not None else 0
+        if position is None or order.quantity > reservable_shares:
             return self._rejected(order, "insufficient available T+1 sellable shares")
-        if order.quantity % 100 and order.quantity != position.sellable_quantity:
+        if order.quantity % 100 and order.quantity != odd_lot_full_qty:
             return self._rejected(order, "an odd lot sale must close the full sellable position")
         if order.action == "exit" and order.quantity != position.quantity:
             return self._rejected(order, "exit must close the full position")
         if order.action == "reduce" and order.quantity == position.quantity:
             return self._rejected(order, "reduce must leave a position")
-        fee = (
-            costs.min_fee
-            if order.limit_price is None
-            else costs.fee(order.limit_price * order.quantity)
-        )
+        est_price = order.limit_price if order.limit_price is not None else order.stop_price
+        fee = costs.min_fee if est_price is None else costs.fee(est_price * order.quantity)
         return order.model_copy(update={"reserved_shares": order.quantity, "estimated_fee": fee})
 
     @staticmethod
@@ -321,6 +337,19 @@ class PaperBroker:
                 bar = market_bars.get(order.ts_code)
                 if not order.is_working or order.order_id in matched or bar is None:
                     continue
+                if not order.is_buy and order.tif == "gtc" and order.submitted_on == as_of:
+                    state = self.ledger.state(order.scope, as_of)
+                    pos = (
+                        next((p for p in state.positions if p.ts_code == order.ts_code), None)
+                        if state is not None
+                        else None
+                    )
+                    if (
+                        pos is None
+                        or order.quantity is None
+                        or order.quantity > pos.sellable_quantity
+                    ):
+                        continue
                 price = bar.match_price(order)
                 if price is None:
                     continue

@@ -29,6 +29,7 @@ class ActionSubmission(Frozen):
     source_refs: tuple[Text, ...] = ()
     quantity: Number | None = Field(default=None, gt=0)
     limit_price: Number | None = Field(default=None, gt=0)
+    stop_price: Number | None = Field(default=None, gt=0)
     supersedes_action_id: Text | None = None
 
 

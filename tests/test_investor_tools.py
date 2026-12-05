@@ -822,3 +822,49 @@ def test_assessment_facts_use_latest_value_per_field(tmp_path):
 
     assert facts["ability_circle_understood"] is False
     assert facts["ability_circle_explanation"] == "latest"
+
+
+def test_stop_price_validation_and_tool_roundtrip(tmp_path):
+    from stock_desk.store.repository import InvestorRepository
+
+    with StateStore(tmp_path / "state.sqlite3") as store:
+        tools = toolkit(store)
+        imported_run(InvestorRepository(store), tools.scope)
+        run_ref = f"run:r-{DAY}"
+
+        with pytest.raises(ValueError, match="reduce or exit"):
+            tools.check_action(
+                CODE,
+                "buy",
+                "invalid stop on buy",
+                source_refs=(run_ref,),
+                quantity=100,
+                stop_price=10.0,
+                idempotency_key="bad-buy-stop",
+            )
+        with pytest.raises(ValueError, match="cannot exceed stop_price"):
+            tools.check_action(
+                CODE,
+                "exit",
+                "limit above stop",
+                source_refs=(run_ref,),
+                quantity=100,
+                limit_price=10.5,
+                stop_price=10.1,
+                idempotency_key="bad-stop-limit",
+            )
+
+        recorded = tools.record_action(
+            CODE,
+            "exit",
+            "protective stop at break_open",
+            source_refs=(run_ref,),
+            quantity=100,
+            limit_price=None,
+            stop_price=10.10,
+            idempotency_key="valid-stop-exit",
+        )
+        assert recorded.action.stop_price == 10.10
+        assert recorded.action.limit_price is None
+        reloaded = tools.history(CODE).actions[-1]
+        assert reloaded.action.stop_price == 10.10

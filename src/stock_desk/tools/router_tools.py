@@ -99,6 +99,7 @@ def _action(audit):
         "source_refs": list(audit.action.source_refs[:3]),
         "quantity": audit.action.quantity,
         "limit_price": audit.action.limit_price,
+        **({"stop_price": audit.action.stop_price} if audit.action.stop_price is not None else {}),
         "check": {
             "status": audit.check.status,
             "failed": [

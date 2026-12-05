@@ -102,6 +102,7 @@ export_working_bars() {
 import datetime as dt
 import json
 import sys
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import duckdb
@@ -124,26 +125,52 @@ if not cache_db.exists():
     print(f"[desk.sh] 警告: stock-cache 不存在 ({cache_db})，跳过自动导出行情", file=sys.stderr)
     sys.exit(0)
 
+def _limit_ratio(ts_code: str, name: str | None) -> Decimal:
+    if name and "ST" in name.upper():
+        return Decimal("0.05")
+    if ts_code.startswith(("300", "301", "688", "689")):
+        return Decimal("0.20")
+    if ts_code.endswith(".BJ"):
+        return Decimal("0.30")
+    return Decimal("0.10")
+
 bars = {}
 with duckdb.connect(str(cache_db), read_only=True) as con:
+    names = {}
+    has_basic = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'stock_basic'"
+    ).fetchone()[0]
+    if has_basic:
+        for ts_code, name in con.execute(
+            "SELECT ts_code, name FROM stock_basic WHERE ts_code IN (SELECT unnest(?))",
+            [sorted(symbols)],
+        ).fetchall():
+            names[ts_code] = name
     rows = con.execute(
         """
-        SELECT ts_code, open, high, low, close, vol
+        SELECT ts_code, open, high, low, close, pre_close, vol
         FROM stock_stk_factor_pro
         WHERE trade_date = ? AND ts_code IN (SELECT unnest(?))
         """,
         [day, sorted(symbols)],
     ).fetchall()
-    for ts_code, op, hi, lo, cl, vol in rows:
+    cent = Decimal("0.01")
+    for ts_code, op, hi, lo, cl, pre_cl, vol in rows:
         if None in (op, hi, lo, cl, vol):
             continue
-        bars[ts_code] = {
+        item = {
             "open": str(op),
             "high": str(hi),
             "low": str(lo),
             "close": str(cl),
             "volume": str(vol),
         }
+        if pre_cl is not None and pre_cl > 0:
+            ratio = _limit_ratio(ts_code, names.get(ts_code))
+            base = Decimal(str(pre_cl))
+            item["limit_up"] = str((base * (Decimal(1) + ratio)).quantize(cent, rounding=ROUND_HALF_UP))
+            item["limit_down"] = str((base * (Decimal(1) - ratio)).quantize(cent, rounding=ROUND_HALF_UP))
+        bars[ts_code] = item
 
 if bars:
     out_file.write_text(json.dumps(bars, ensure_ascii=False), encoding="utf-8")

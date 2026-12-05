@@ -32,6 +32,7 @@ class BrokerOrder(Frozen):
     action: ActionKind
     quantity: int | None = Field(gt=0, strict=True)
     limit_price: Price | None
+    stop_price: Price | None = None
     submitted_on: date
     tif: TimeInForce
     reserved_cash: Money = ZERO
@@ -104,6 +105,15 @@ class MarketBar(Frozen):
                 and self.open <= self.limit_down
                 and self.high <= self.limit_down
             )
+            if order.stop_price is not None:
+                if locked or self.low > order.stop_price:
+                    return None
+                # Protective stop triggers intraday when low <= stop_price;
+                # a gap below stop_price fills at open, otherwise at stop_price.
+                trigger_fill = min(self.open, order.stop_price)
+                if limit is None:
+                    return trigger_fill
+                return trigger_fill if trigger_fill >= limit else None
             if limit is None:
                 # Market-on-open: an unlocked bar fills at the open price.
                 return None if locked else self.open

@@ -97,7 +97,11 @@ def _format_quantity(value: float | None) -> str:
     return "-" if value is None else f"{value:g}"
 
 
-def _format_limit_price(value: float | None) -> str:
+def _format_limit_price(value: float | None, stop_price: float | None = None) -> str:
+    if stop_price is not None:
+        return (
+            f"stop<={stop_price:g}" if value is None else f"stop<={stop_price:g}/limit>={value:g}"
+        )
     return "open" if value is None else f"{value:g}"
 
 
@@ -147,7 +151,7 @@ def cmd_harness(args):
         print(
             f"- 投资人 {investor} 标的 {intent.ts_code} 动作 {intent.action} "
             f"数量 {_format_quantity(intent.quantity)} "
-            f"价格 {_format_limit_price(intent.limit_price)} "
+            f"价格 {_format_limit_price(intent.limit_price, intent.stop_price)} "
             f"审计 {intent.action_id}",
             file=sys.stderr,
         )

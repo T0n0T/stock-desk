@@ -48,6 +48,7 @@ def audit(
     action="buy",
     quantity=100,
     limit_price=10,
+    stop_price=None,
     status="pass",
     supersedes=None,
     available=None,
@@ -63,6 +64,7 @@ def audit(
             reason="test intent",
             quantity=quantity,
             limit_price=limit_price,
+            stop_price=stop_price,
         ),
         check=ActionCheck(
             action_id=action_id,
@@ -523,3 +525,177 @@ def test_cli_smoke(broker, capsys, tmp_path):
     assert invoke("cancel", "--order-id", order.order_id)["status"] == "cancelled"
     again = broker.submit_from_audit(audit(broker.ledger, "remaining"))
     assert invoke("expire")[0]["order_id"] == again.order_id
+
+
+def test_stop_loss_sell_triggers_intraday_and_holds_when_not_breached(broker):
+    broker.ledger.fill(
+        SCOPE,
+        PaperFill(trade_date=DAY, ts_code=CODE, action="buy", quantity=100, price="10.73"),
+        key="seed",
+    )
+    order = broker.submit_from_audit(
+        audit(
+            broker.ledger,
+            "stop-exit",
+            day=NEXT,
+            action="exit",
+            quantity=100,
+            limit_price=None,
+            stop_price=10.10,
+        ),
+        tif="gtc",
+    )
+    assert order.status == "working"
+    assert order.stop_price == Decimal("10.10")
+    assert order.limit_price is None
+    assert order.reserved_shares == 100
+
+    # Low stays above 10.10 -> not triggered, position remains held.
+    assert (
+        broker.match_and_settle(
+            NEXT,
+            {CODE: bar(open="10.35", high="10.60", low="10.15", close="10.40")},
+        )
+        == ()
+    )
+    # One-word limit-down -> cannot exit even though low <= stop_price.
+    assert (
+        broker.match_and_settle(
+            NEXT,
+            {CODE: bar(open="9.35", high="9.35", low="9.35", close="9.35", limit_down="9.35")},
+        )
+        == ()
+    )
+    # Opened at 10.33 above stop 10.10 and broke intraday to 9.35 -> fills at 10.10.
+    (receipt,) = broker.match_and_settle(
+        NEXT,
+        {CODE: bar(open="10.33", high="10.39", low="9.35", close="9.35", limit_down="9.35")},
+    )
+    assert receipt.status == "filled"
+    assert receipt.fill_price == Decimal("10.10")
+    assert broker.ledger.state(SCOPE, NEXT).positions == ()
+
+
+def test_stop_loss_sell_fills_at_open_on_gap_down_and_respects_stop_limit(broker):
+    broker.ledger.fill(
+        SCOPE,
+        PaperFill(trade_date=DAY, ts_code=CODE, action="buy", quantity=200, price="5"),
+        key="seed",
+    )
+    gap_order = broker.submit_from_audit(
+        audit(
+            broker.ledger,
+            "stop-gap",
+            day=NEXT,
+            action="reduce",
+            quantity=100,
+            limit_price=None,
+            stop_price=10.10,
+        ),
+        tif="gtc",
+    )
+    assert gap_order.status == "working"
+    (receipt,) = broker.match_and_settle(
+        NEXT,
+        {CODE: bar(open="9.80", high="10.00", low="9.50", close="9.60", limit_down="9.35")},
+    )
+    assert receipt.fill_price == Decimal("9.80")
+
+    # Stop-limit sell (stop=10.10, limit=9.90) does not fill when gapped open at 9.80 < 9.90.
+    stop_limit = broker.submit_from_audit(
+        audit(
+            broker.ledger,
+            "stop-limit-exit",
+            day=NEXT,
+            action="exit",
+            quantity=100,
+            limit_price=9.90,
+            stop_price=10.10,
+        ),
+        tif="gtc",
+    )
+    assert stop_limit.status == "working"
+    assert broker.match_and_settle(
+        NEXT,
+        {CODE: bar(open="9.80", high="10.00", low="9.50", close="9.60", limit_down="9.35")},
+    ) == (receipt,)
+    _, limit_receipt = broker.match_and_settle(
+        NEXT,
+        {CODE: bar(open="10.20", high="10.30", low="9.95", close="10.00", limit_down="9.35")},
+    )
+    assert limit_receipt.order_id == stop_limit.order_id
+    assert limit_receipt.fill_price == Decimal("10.10")
+
+
+def test_overnight_gtc_sell_and_stop_loss_submitted_on_buy_day_match_on_t_plus_one(broker):
+    broker.ledger.fill(
+        SCOPE,
+        PaperFill(trade_date=DAY, ts_code=CODE, action="buy", quantity=100, price="10.73"),
+        key="seed",
+    )
+    # Same-day tif="day" still enforces T+1 rejection.
+    day_exit = broker.submit_from_audit(
+        audit(broker.ledger, "day-exit", day=DAY, action="exit", quantity=100, limit_price=None),
+        tif="day",
+    )
+    assert day_exit.status == "rejected"
+    assert "sellable" in day_exit.reason
+
+    # Overnight tif="gtc" protective stop submitted post-market on buy day is accepted,
+    # cannot match on buy day (T+1), and matches cleanly on NEXT.
+    gtc_stop = broker.submit_from_audit(
+        audit(
+            broker.ledger,
+            "overnight-stop",
+            day=DAY,
+            action="exit",
+            quantity=100,
+            limit_price=None,
+            stop_price=10.10,
+        ),
+        tif="gtc",
+    )
+    assert gtc_stop.status == "working"
+    assert gtc_stop.reserved_shares == 100
+    assert (
+        broker.match_and_settle(
+            DAY, {CODE: bar(open="10.00", high="10.20", low="9.80", close="9.90")}
+        )
+        == ()
+    )
+    (receipt,) = broker.match_and_settle(
+        NEXT, {CODE: bar(open="10.33", high="10.39", low="9.35", close="9.35")}
+    )
+    assert receipt.status == "filled"
+    assert receipt.fill_price == Decimal("10.10")
+    assert broker.ledger.state(SCOPE, NEXT).positions == ()
+
+
+def test_ledger_rejects_sell_fill_above_audited_stop_price(broker):
+    broker.ledger.fill(
+        SCOPE,
+        PaperFill(trade_date=DAY, ts_code=CODE, action="buy", quantity=100, price="10.73"),
+        key="seed",
+    )
+    stop_audit = audit(
+        broker.ledger,
+        "stop-check",
+        day=NEXT,
+        action="exit",
+        quantity=100,
+        limit_price=None,
+        stop_price=10.10,
+    )
+    with pytest.raises(ValueError, match="stop price"):
+        broker.ledger.fill(
+            SCOPE,
+            PaperFill(
+                trade_date=NEXT,
+                ts_code=CODE,
+                action="exit",
+                quantity=100,
+                price="10.25",
+                action_id=stop_audit.action.action_id,
+            ),
+            key="bad-stop-fill",
+        )
